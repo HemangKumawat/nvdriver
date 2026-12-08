@@ -29,10 +29,28 @@ class C9CoreDefaults(unittest.TestCase):
                           "CONTEXT_DMA_CRC (+0x180) emitted without a C9+ guard")
 
     def test_vram_offset_zero_is_scanout_capable(self):
+        # Resolved VRAM offset 0 must scan out; unresolved vidmem and sysmem 0 must not.
         self.assertRegex(
             self.src,
-            r"window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL\)\s*goto out_cursor_imm;",
+            r"window_channel_class >= 0xc97eU &&\s*\(is_vid \? !commit->primary_mem->vram_resolved"
+            r" : addr == 0ULL\)\)\s*goto out_cursor_imm;",
         )
+
+    def test_vram_resolved_set_only_where_offset_is_resolved(self):
+        abi = (SRC.parent / "nv_rs_kms_abi.h").read_text()
+        self.assertRegex(abi, r"u32 refcount;\s*/\*[^*]*\*[^/]*\*/\s*u8\s+vram_resolved;")
+        assigns = re.findall(r"entry->mem\.vram_offset = [^;]+;\s*entry->mem\.vram_resolved = 1;",
+                             self.src)
+        all_assigns = re.findall(r"entry->mem\.vram_offset = ", self.src)
+        self.assertEqual(len(assigns), len(all_assigns))
+        self.assertGreaterEqual(len(assigns), 3)
+        # The userspace-controlled import flag must not mark the offset as resolved.
+        self.assertNotRegex(self.src, r"vram_resolved = is_vidmem")
+
+    def test_crc32_reported_unsupported_on_c9(self):
+        m = re.search(r"static int kms_get_crc32\(.*?\n\}", self.src, re.S)
+        assert m is not None, "kms_get_crc32 not found"
+        self.assertRegex(m.group(0), r"if \(nvdisp_core_is_c9plus\(dev\)\)\s*return -EOPNOTSUPP;")
 
 
 if __name__ == "__main__":

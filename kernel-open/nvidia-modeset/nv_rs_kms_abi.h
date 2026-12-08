@@ -165,6 +165,10 @@ struct nv_rs_kms_memory {
 	struct page **pages;
 	void *kmap_addr;
 	u32 refcount;
+	/* 1 once vram_offset was resolved from RM/the VRAM allocator. is_vidmem alone can
+	 * come from userspace on import, and vram_offset 0 is a valid scanout address. */
+	u8  vram_resolved;
+	u8  pad_resolved[3];
 };
 
 struct nv_rs_kms_head_commit {

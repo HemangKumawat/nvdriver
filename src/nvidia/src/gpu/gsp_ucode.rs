@@ -32,6 +32,8 @@ pub struct GspBootUcode {
     pub manifest_offset: u32,
     /// `RM_RISCV_UCODE_DESC.version`.
     pub version: u32,
+    /// RM_RISCV_UCODE_DESC.appVersion; written to FALCON_OS on checked resume.
+    pub app_version: u32,
 }
 
 /// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
@@ -43,6 +45,7 @@ const TU10X: GspBootUcode = GspBootUcode {
     data_offset: 0,
     manifest_offset: 0,
     version: 4,
+    app_version: 0,
 };
 
 /// GA100: `g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c` at tag 580.178.04 (MIT, the notice in
@@ -62,6 +65,7 @@ const GA10X: GspBootUcode = GspBootUcode {
     data_offset: 0x800,
     manifest_offset: 0,
     version: 5,
+    app_version: 0,
 };
 
 /// GA102 Booter Load / Unload (SEC2 heavy-secure ucode), as `nvfw_bin_hdr` + `nvfw_hs_header_v2` +
@@ -108,6 +112,68 @@ const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
     ),
 ];
 
+// Generated from the exact MIT-licensed 620.85.02 bindata sources by
+// tools/stage_gsp_620_boot_assets.py. The adjacent manifest binds all source and
+// output hashes; licenses/gsp-620-boot-assets-mit.txt accompanies these bytes.
+// Generated images may be identical to earlier releases, but each descriptor
+// and signed Booter is reconstructed from this release, never selected by age.
+const BOOTERS_620_85: [(&[u8], &[u8]); 3] = [
+    (
+        include_bytes!("ucode/620.85.02/booter_load_tu102.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_tu102.bin"),
+    ),
+    (
+        include_bytes!("ucode/620.85.02/booter_load_tu116.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_tu116.bin"),
+    ),
+    (
+        include_bytes!("ucode/620.85.02/booter_load_ga102.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_ga102.bin"),
+    ),
+];
+const BOOT_620_TU: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/620.85.02/gsp_rm_boot_tu102.bin"),
+    ..TU10X
+};
+const BOOT_620_GA: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/620.85.02/gsp_rm_boot_ga102.bin"),
+    ..GA10X
+};
+
+/// Checked TU/GA boot-event implementation and assets reviewed for this exact
+/// release. This selects an implementation, not hardware admission or readiness.
+pub fn has_checked_gmc_boot(
+    profile: &crate::profile::DriverProfile,
+    family: GspFirmwareChipFamily,
+) -> bool {
+    core::ptr::eq(profile, &crate::profile::v620_85_02::PROFILE)
+        && matches!(
+            family,
+            GspFirmwareChipFamily::Tu10x
+                | GspFirmwareChipFamily::Tu11x
+                | GspFirmwareChipFamily::Ga10x
+        )
+}
+
+/// Exact release selection for newly integrated TU/GA boot inputs. Existing
+/// legacy callers keep bootloader_for; unknown new releases do not reuse 580.
+pub const fn bootloader_for_release(
+    family: GspFirmwareChipFamily,
+    release: GspFwRelease,
+) -> Option<GspBootUcode> {
+    match release {
+        GspFwRelease::V620_85_02 => match family {
+            GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(BOOT_620_TU),
+            GspFirmwareChipFamily::Ga10x => Some(BOOT_620_GA),
+            _ => None,
+        },
+        GspFwRelease::V580_178_04 | GspFwRelease::V580_196_07 => bootloader_for(family),
+        _ => None,
+    }
+}
+
+pub const FALCON_BL_620_TU102: &[u8] = include_bytes!("ucode/620.85.02/falcon_bl_tu102.bin");
+
 /// Booter Load and Unload for a firmware family and GSP-RM release, or `None` when none is bundled.
 pub const fn booters_for(
     family: GspFirmwareChipFamily,
@@ -131,6 +197,7 @@ pub const fn booters_for(
             ][i],
         ),
         GspFwRelease::V580_196_07 => Some(BOOTERS_580_196[i]),
+        GspFwRelease::V620_85_02 => Some(BOOTERS_620_85[i]),
         _ => None,
     }
 }
@@ -216,6 +283,49 @@ pub const fn scrubber_firmware_name(family: GspFirmwareChipFamily) -> Option<&'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_gmc_assets_are_exact_release_and_family() {
+        use GspFirmwareChipFamily::*;
+        use GspFwRelease::*;
+        for profile in crate::profile::PROFILES {
+            for family in [Tu10x, Tu11x, Ga10x, Ga100, Ad10x, Gh100, Gb10x, Gb20x, Null] {
+                let expected = core::ptr::eq(profile, &crate::profile::v620_85_02::PROFILE)
+                    && matches!(family, Tu10x | Tu11x | Ga10x);
+                assert_eq!(has_checked_gmc_boot(profile, family), expected);
+            }
+        }
+        for family in [Tu10x, Tu11x, Ga10x] {
+            let (load, unload) = booters_for(family, V620_85_02).unwrap();
+            super::super::ga10x_gsp::parse_booter(load).unwrap();
+            super::super::ga10x_gsp::parse_booter(unload).unwrap();
+            let old = booters_for(family, V580_178_04).unwrap();
+            assert_ne!(load, old.0);
+            assert_ne!(unload, old.1);
+            assert!(bootloader_for_release(family, V620_73_04).is_none());
+            let u = bootloader_for_release(family, V620_85_02).unwrap();
+            let d: &[u8] = if family == Ga10x {
+                include_bytes!("ucode/620.85.02/gsp_rm_boot_ga102.desc.bin")
+            } else {
+                include_bytes!("ucode/620.85.02/gsp_rm_boot_tu102.desc.bin")
+            };
+            let read = |off| crate::le::idx::u32(d, off);
+            assert_eq!(
+                (
+                    u.version,
+                    u.app_version,
+                    u.manifest_offset,
+                    u.data_offset,
+                    u.code_offset
+                ),
+                (read(0), read(28), read(32), read(40), read(48))
+            );
+            assert_eq!(u.image, bootloader_for(family).unwrap().image);
+        }
+        assert!(booters_for(Ga100, V620_85_02).is_none());
+        assert!(bootloader_for_release(Ga100, V620_85_02).is_none());
+        assert_eq!(FALCON_BL_620_TU102, FALCON_BL_TU102);
+    }
 
     #[test]
     fn turing_bootloader_matches_580_bindata() {

@@ -27,7 +27,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
-use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
+use nv_rs_core::gpu::{gmcapi_boot, gsp_gmc, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_pci_resizable_bar_enabled() -> bool;
@@ -128,6 +128,15 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
+    }
+}
+
+impl gmcapi_boot::BootIo for PciRegIo<'_> {
+    fn now_us(&self) -> u64 {
+        now_ns() / 1000
+    }
+    fn delay_us(&mut self, us: u32) {
+        sleep_us(us);
     }
 }
 
@@ -655,6 +664,7 @@ pub(crate) struct Ga10xGsp {
     boot_code: u32,
     boot_data: u32,
     boot_manifest: u32,
+    boot_app_version: u32,
     sig: DmaBuf,
     sig_len: u64,
     radix3: Radix3,
@@ -690,6 +700,8 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    /// Observed notification only; no GC6 recovery is synthesized by cold boot.
+    gmc_resume_flags: Option<u64>,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
@@ -860,6 +872,11 @@ impl Ga10xGsp {
     /// Turing falcons, Booters, LibOS2 and a V2 FWSEC: Turing and GA100 (`fw::uses_tu_falcons`).
     fn tu_falcons(&self) -> bool {
         fw::uses_tu_falcons(self.fw_family)
+    }
+
+    fn checked_gmc_boot(&self) -> bool {
+        self.gmc && nv_rs_core::gpu::gsp_ucode::has_checked_gmc_boot(
+            nv_rs_core::profile::current(), self.fw_family)
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -1500,12 +1517,19 @@ impl Ga10xGsp {
     // ---- GSP-RM image, bootloader, LibOS, queues ----
     #[inline(never)]
     fn bootloader_load(&mut self) -> Result<(), i32> {
-        if let Some(u) = nv_rs_core::gpu::gsp_ucode::bootloader_for(self.fw_family) {
+        let bundled = if self.checked_gmc_boot() {
+            Some(nv_rs_core::gpu::gsp_ucode::bootloader_for_release(self.fw_family, self.release)
+                .ok_or(EOPNOTSUPP)?)
+        } else {
+            nv_rs_core::gpu::gsp_ucode::bootloader_for(self.fw_family)
+        };
+        if let Some(u) = bundled {
             self.boot.alloc_into(&mut self.dma, u.image.len() as u64)?;
             self.boot.write(&mut self.dma, 0, u.image)?;
             self.boot_code = u.code_offset;
             self.boot_data = u.data_offset;
             self.boot_manifest = u.manifest_offset;
+            self.boot_app_version = u.app_version;
             self.observe_aux(0, 0, u.image);
             return Ok(());
         }
@@ -1650,9 +1674,17 @@ impl Ga10xGsp {
     /// to GSP-RM under a radix3 table (`kgspCreateRadix3(pExternalBindata)`, `bindataArgs`).
     #[inline(never)]
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.gsp_ga10x)).inspect_err(|&e| {
+        let paths = if self.checked_gmc_boot() {
+            let files = nv_rs_core::gpu::gsp_image::FirmwareFiles::for_family(
+                self.fw_family, self.release).ok_or(EOPNOTSUPP)?;
+            (files.image_cstr, files.ucodes_cstr.ok_or(EOPNOTSUPP)?)
+        } else {
+            let f = &nv_rs_core::profile::current().firmware;
+            (f.gsp_ga10x, f.ucodes_ga10x)
+        };
+        let (data, size, handle) = self.request_fw_bytes(profile_fw(paths.0)).inspect_err(|&e| {
             self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/gsp_ga10x.bin (error)\0",
+                b"gmc: GSP image for selected profile/family (error)\0",
                 e as u64,
                 0,
                 0,
@@ -1665,9 +1697,9 @@ impl Ga10xGsp {
         }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.ucodes_ga10x)).inspect_err(|&e| {
+        let (data, size, handle) = self.request_fw_bytes(profile_fw(paths.1)).inspect_err(|&e| {
             self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/ucodes_ga10x.bin (error)\0",
+                b"gmc: external ucodes for selected profile/family (error)\0",
                 e as u64,
                 0,
                 0,
@@ -3200,7 +3232,11 @@ impl Ga10xGsp {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
-        self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
+        self.release = if self.checked_gmc_boot() {
+            nv_rs_core::gpu::gsp_image::GspFwRelease::V620_85_02
+        } else {
+            nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n])
+        };
         // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
         // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
         // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
@@ -3211,8 +3247,8 @@ impl Ga10xGsp {
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
         }
         self.note(
-            b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
-            u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
+            b"GSP boot bundle (0=580.178.04, 1=580.196.07, 4=620.85.02)\0",
+            self.release as u64,
             0,
             0,
             0,
@@ -4437,11 +4473,12 @@ const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEA
 struct GspHs<'a>(&'a mut Ga10xGsp);
 
 impl gsp_gmc::HsFalconIo for GspHs<'_> {
-    fn rd(&mut self, addr: u32) -> u32 {
-        self.0.rd(addr)
+    fn rd(&mut self, addr: u32) -> Result<u32, u32> {
+        Ok(self.0.rd(addr))
     }
-    fn wr(&mut self, addr: u32, value: u32) {
-        self.0.wr(addr, value)
+    fn wr(&mut self, addr: u32, value: u32) -> Result<(), u32> {
+        self.0.wr(addr, value);
+        Ok(())
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
         let g = &*self.0;
@@ -4462,12 +4499,13 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn falcon_reset(&mut self) -> Result<(), u32> {
         self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
-    fn start_cpu(&mut self) {
+    fn start_cpu(&mut self) -> Result<(), u32> {
         if self.0.frd(GSP, 0x100) & 0x40 != 0 {
             self.0.fwr(GSP, 0x130, 2);
         } else {
             self.0.fwr(GSP, 0x100, 2);
         }
+        Ok(())
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
         let g = &*self.0;
@@ -4799,6 +4837,12 @@ impl Ga10xGsp {
     /// transport stops as when the binary's execution fails.
     #[cold]
     fn refused_gmc_event(&mut self, command: u32) -> Result<(), i32> {
+        if self.checked_gmc_boot() {
+            self.running = false;
+            self.error(b"gmc: checked boot event refused; transport stopped (command)\0",
+                       u64::from(command), 0, 0, 0);
+            return Err(ENODEV);
+        }
         if command != nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY {
             return Ok(());
         }
@@ -4867,6 +4911,59 @@ impl Ga10xGsp {
         self.event(&m)
     }
 
+    /// Checked R620 TU/GA event path on the current queue transport. It never
+    /// receives recursively or sends a response to a fire-and-forget event.
+    /// A rejected request, failed loader or unconsumed MMU fault stops transport;
+    /// the owner retains responsibility for checked teardown/quarantine.
+    #[inline(never)]
+    fn gmc_event_checked(&mut self, command: u32, size: u32) -> Result<(), i32> {
+        let result = (|| {
+            if !self.checked_gmc_boot()
+                || self.release != nv_rs_core::gpu::gsp_image::GspFwRelease::V620_85_02
+            {
+                return Err(EOPNOTSUPP);
+            }
+            let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+            let (header, event) = gmcapi_boot::parse_record(status_payload(elem), self.turing())
+                .map_err(fw_errno)?;
+            if header.command != command || header.size != size {
+                return Err(EINVAL);
+            }
+            self.note(b"gmc: checked event (command, bytes, full sequence)\0",
+                      u64::from(command), u64::from(size), header.sequence, 0);
+            match event {
+                gmcapi_boot::Event::Generic(_) | gmcapi_boot::Event::Hs(_) => {
+                    let turing = self.turing();
+                    let libos = self.libos.addr();
+                    let app_version = self.boot_app_version;
+                    let loader = nv_rs_core::gpu::gsp_ucode::FALCON_BL_620_TU102;
+                    gmcapi_boot::execute(
+                        &mut PciRegIo(self.pci, self.teardown_writes()), turing,
+                        event, libos, app_version, &loader[..FALCON_BL_CODE_SIZE as usize],
+                        FALCON_BL_START_TAG,
+                    ).map_err(|s| if s.0 == NV_ERR_TIMEOUT { ETIMEDOUT } else { EIO })?;
+                }
+                gmcapi_boot::Event::ResumeDone(flags) => {
+                    self.gmc_resume_flags = Some(flags);
+                    self.note(b"gmc: resume-done notification; no GC6 recovery claimed\0",
+                              flags, 0, 0, 0);
+                }
+                gmcapi_boot::Event::MmuFaultQueued => {
+                    self.error(b"gmc: MMU fault queued without a consumer; transport stopped\0",
+                               0, 0, 0, 0);
+                    return Err(EIO);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.running = false;
+            self.error(b"gmc: checked event failed; transport stopped (command, errno)\0",
+                       u64::from(command), e as u64, 0, 0);
+        }
+        result
+    }
+
     /// A GMCAPI request from GSP-RM (`gmcapiCommand(pGpu, cmd, data, size, NULL, NULL)`): `EXEC_HS_BINARY` runs; other
     /// kernel-side commands are only logged in this boot-only mode; refusals are logged as the reference does.
     ///
@@ -4877,6 +4974,9 @@ impl Ga10xGsp {
     /// otherwise wait out its timeout under `nv_rs_rmapi_lock`.
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
+        if self.checked_gmc_boot() {
+            return self.gmc_event_checked(command, size);
+        }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the GMCAPI header's data length must fit the event's own record (and so the element)
         let room = status_payload(elem)

@@ -1,0 +1,180 @@
+{
+  "artifact_format_version": 1,
+  "nvidia_version": "620.85.02",
+  "sources": [
+    {
+      "source_relative_name": "version.mk",
+      "sha256": "96d17e854aac6cc8620ad31e2a91b9fa50de8b554e2d008c4e3e3160543a014f"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterLoadUcode_GA102.c",
+      "sha256": "3a7ecfc2aa9734ebbabb0b93c36a5ca4d33512df0aad7d4664e1ceab50fcd1b5"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterUnloadUcode_GA102.c",
+      "sha256": "06946feb06f39dcbf16759842c67334190a92cb2af60913d62ffdbc5d7c0e25c"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterLoadUcode_TU102.c",
+      "sha256": "8e56dc5f1df31c77ea31c0d727af1c99e4d8cdc1154a130a4bc474a67035a69b"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterUnloadUcode_TU102.c",
+      "sha256": "ec93c713507366337a56685fc66f0a3aa88842d0857621523253dd7d11643be5"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterLoadUcode_TU116.c",
+      "sha256": "328005b7076451ef0e835a9ef939b4883eb39a0943a59fa074588f12e95ee55d"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveBooterUnloadUcode_TU116.c",
+      "sha256": "4960f4abe5d0c7d759580e14b007519bdf838a3e6a398aa347e538617147e2ac"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_TU102.c",
+      "sha256": "2a04e2de0baece97c8737020cfedfc2945aa1b2e503c6204264c0e7e6f7353ed"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c",
+      "sha256": "e538d210a1c6e141e96b5c0fc096c4e721477cba805fbb931d193b5f81073404"
+    },
+    {
+      "source_relative_name": "src/nvidia/generated/g_bindata_ksec2GetBinArchiveBlUcode_TU102.c",
+      "sha256": "a22ffe160845dcc3ff489f3b73ef06024974f14b2c8410667822f1a378612102"
+    },
+    {
+      "source_relative_name": "src/nvidia/arch/nvalloc/common/inc/rmRiscvUcode.h",
+      "sha256": "8961731a927c6cea66b4753e45a0a78e39974bc51d999ef9ddabe670cec95457"
+    }
+  ],
+  "artifacts": [
+    {
+      "relative_name": "booter_load_ga102.bin",
+      "bytes": 61816,
+      "sha256": "ad36e2044f76df6d0715031acb665c20cfcc70b0611748e41391b733a0d1db50"
+    },
+    {
+      "relative_name": "booter_unload_ga102.bin",
+      "bytes": 42616,
+      "sha256": "8f68eb5bc034009f5b874aa0aa5da81ecc1fdad8e892c16afd862d78cf34fdc2"
+    },
+    {
+      "relative_name": "booter_load_tu102.bin",
+      "bytes": 59784,
+      "sha256": "e82757eb138b502c0bd5306cae1435f59a63ef007db0f9993212bf479f336b8b"
+    },
+    {
+      "relative_name": "booter_unload_tu102.bin",
+      "bytes": 40328,
+      "sha256": "9082a45aab532e1bfeab75a39e6bee3704571d2af82faf84558e5d23cc1ef298"
+    },
+    {
+      "relative_name": "booter_load_tu116.bin",
+      "bytes": 59784,
+      "sha256": "3207573d8ee7135870c1c5c275a20f493f45f8728115fbff5784dccb9c93b25b"
+    },
+    {
+      "relative_name": "booter_unload_tu116.bin",
+      "bytes": 40328,
+      "sha256": "4ff30d561eae45cef6cf0ab296ade09d5534c243305e6ed1ef8ad336150f9c07"
+    },
+    {
+      "relative_name": "gsp_rm_boot_tu102.bin",
+      "bytes": 4096,
+      "sha256": "8765694cd38beaa4e2b8b1b83a31fb7aee6cb9d8b7c6bc7a86e6d931a3a056c2"
+    },
+    {
+      "relative_name": "gsp_rm_boot_tu102.desc.bin",
+      "bytes": 76,
+      "sha256": "9e7cca2cfdc5ce601b0adba39967850046108df6c2d23fff95578ca3f0ccbe01"
+    },
+    {
+      "relative_name": "gsp_rm_boot_ga102.bin",
+      "bytes": 24576,
+      "sha256": "3df651acb174fd5f5561a1996965b192f50c5d763168446ed0d4ead19d895768"
+    },
+    {
+      "relative_name": "gsp_rm_boot_ga102.desc.bin",
+      "bytes": 84,
+      "sha256": "cc5a3fc1f4c47f2fe107b1b68f0176d8a448e6dec84b575e5560ccef5262bf15"
+    },
+    {
+      "relative_name": "falcon_bl_tu102.bin",
+      "bytes": 768,
+      "sha256": "f21f1cfbb8fffa8067685314367fc4c50f3f84dd99eda7c19db4292d9269b9d9"
+    }
+  ],
+  "bootloader_descriptors": {
+    "TU102": {
+      "version": 4,
+      "manifest_offset": 0,
+      "data_offset": 0,
+      "code_offset": 0,
+      "descriptor_words": [
+        4,
+        0,
+        1160,
+        1160,
+        16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "GA102": {
+      "version": 5,
+      "manifest_offset": 0,
+      "data_offset": 2048,
+      "code_offset": 6144,
+      "descriptor_words": [
+        5,
+        20480,
+        2176,
+        22656,
+        16,
+        0,
+        0,
+        0,
+        0,
+        2048,
+        2048,
+        4096,
+        6144,
+        10496,
+        1,
+        0,
+        0,
+        0,
+        0,
+        24576,
+        0
+      ]
+    }
+  },
+  "baseline_comparisons": {
+    "gsp_rm_boot_tu102.bin": {
+      "same_as_base_580_asset": true,
+      "base_asset_sha256": "8765694cd38beaa4e2b8b1b83a31fb7aee6cb9d8b7c6bc7a86e6d931a3a056c2"
+    },
+    "gsp_rm_boot_ga102.bin": {
+      "same_as_base_580_asset": true,
+      "base_asset_sha256": "3df651acb174fd5f5561a1996965b192f50c5d763168446ed0d4ead19d895768"
+    },
+    "falcon_bl_tu102.bin": {
+      "same_as_base_580_asset": true,
+      "base_asset_sha256": "f21f1cfbb8fffa8067685314367fc4c50f3f84dd99eda7c19db4292d9269b9d9"
+    }
+  },
+  "scope": "Exact build inputs; extraction does not establish runtime selection or hardware qualification"
+}

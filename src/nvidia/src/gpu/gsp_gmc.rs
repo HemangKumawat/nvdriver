@@ -1937,19 +1937,54 @@ pub mod hs_regs {
 /// The operations of `kgspLoadAndExecuteHsBinary_GA102` that are whole HAL calls of their own, plus register access.
 /// `poll` is `gpuTimeoutCondWait` on `(rd(addr) & mask) == value` and returns the timeout status.
 pub trait HsFalconIo {
-    fn rd(&mut self, addr: u32) -> u32;
-    fn wr(&mut self, addr: u32, value: u32);
+    fn rd(&mut self, addr: u32) -> core::result::Result<u32, u32>;
+    fn wr(&mut self, addr: u32, value: u32) -> core::result::Result<(), u32>;
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> core::result::Result<(), u32>;
     /// `kgspWaitForProcessorSuspend_HAL(..., NV_FALSE)`: `MAILBOX0 & 0x80000000` without processing RPCs.
     fn wait_processor_suspend(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnReset_HAL`
     fn falcon_reset(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnStartCpu_HAL`
-    fn start_cpu(&mut self);
+    fn start_cpu(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnWaitForHalt_HAL(GPU_TIMEOUT_DEFAULT, 0)`
     fn wait_for_halt(&mut self) -> core::result::Result<(), u32>;
     /// `kgspExecuteCoreResume_HAL` (`kgspExecuteCoreResume_TU102`)
     fn core_resume(&mut self) -> core::result::Result<(), u32>;
+    /// Diagnostic boundary after the optional TU aperture restore. This is a
+    /// no-op for existing hosts and does not change their execution ordering.
+    fn aperture_restored(&mut self) {}
+}
+
+/// Common prefix of the published generic and HS loader paths. Access errors
+/// propagate before another device operation; a transport failure is not a
+/// reason to perform a best-effort mailbox read through the same failed mapping.
+pub(super) fn prepare_falcon_binary(io: &mut impl HsFalconIo) -> core::result::Result<(), u32> {
+    use hs_regs::*;
+    if let Err(s) = io.wait_processor_suspend() {
+        if s == 0x65 {
+            io.rd(MAILBOX0)?; // reference timeout diagnostic, checked access
+        }
+        return Err(s);
+    }
+    io.falcon_reset()?;
+    let ctl = io.rd(FBIF_CTL)?;
+    io.wr(FBIF_CTL, ctl | (1 << 7))?;
+    io.wr(DMACTL, 0)
+}
+
+/// Common start/halt/resume suffix. Only the generic TU loader restores an
+/// aperture; HS passes None. A failed halt must not restore or resume.
+pub(super) fn finish_falcon_binary(
+    io: &mut impl HsFalconIo,
+    restore: Option<(u32, u32)>,
+) -> core::result::Result<(), u32> {
+    io.start_cpu()?;
+    io.wait_for_halt()?;
+    if let Some((reg, value)) = restore {
+        io.wr(reg, value)?;
+    }
+    io.aperture_restored();
+    io.core_resume()
 }
 
 /// The largest IMEM or DMEM transfer `exec_hs_binary` accepts. Not in the reference: falcon memories are far
@@ -1971,14 +2006,14 @@ fn hs_dma_transfer(
         return Err(0x1f);
     }
     io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
-    io.wr(DMATRFBASE, (src >> 8) as u32);
-    io.wr(DMATRFBASE1, ((src >> 8) >> 32) as u32 & 0x1ff);
+    io.wr(DMATRFBASE, (src >> 8) as u32)?;
+    io.wr(DMATRFBASE1, ((src >> 8) >> 32) as u32 & 0x1ff)?;
     let mut done = 0u32;
     while done < size {
         io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
-        io.wr(DMATRFMOFFS, dest & 0x00ff_ffff);
-        io.wr(DMATRFFBOFFS, mem_off);
-        io.wr(DMATRFCMD, cmd);
+        io.wr(DMATRFMOFFS, dest & 0x00ff_ffff)?;
+        io.wr(DMATRFFBOFFS, mem_off)?;
+        io.wr(DMATRFCMD, cmd)?;
         done += BLK;
         dest = dest.wrapping_add(BLK);
         mem_off = mem_off.wrapping_add(BLK);
@@ -1999,18 +2034,10 @@ pub fn exec_hs_binary(
     if p.ucode_imem_size > HS_DMA_MAX || p.ucode_dmem_size > HS_DMA_MAX {
         return Err(0x1f);
     }
-    if let Err(s) = io.wait_processor_suspend() {
-        let _ = io.rd(MAILBOX0); // printed by the reference
-        return Err(s);
-    }
-    io.falcon_reset()?;
-    // kflcnDisableCtxReq_TU102
-    let ctl = io.rd(FBIF_CTL);
-    io.wr(FBIF_CTL, ctl | (1 << 7)); // ALLOW_PHYS_NO_CTX
-    io.wr(DMACTL, 0);
+    prepare_falcon_binary(io)?;
     // TRANSCFG(0): TARGET LOCAL_FB, MEM_TYPE PHYSICAL, ENGINE_ID_FLAG BAR2_FN0
-    let cfg = io.rd(FBIF_TRANSCFG0);
-    io.wr(FBIF_TRANSCFG0, (cfg & !0x0001_0007) | (1 << 2));
+    let cfg = io.rd(FBIF_TRANSCFG0)?;
+    io.wr(FBIF_TRANSCFG0, (cfg & !0x0001_0007) | (1 << 2))?;
     // DMATRFCMD: WRITE false, SIZE 256B, CTXDMA 0; IMEM true, SEC 1
     let imem_cmd = (6 << 8) | (1 << 4) | (1 << 2);
     hs_dma_transfer(
@@ -2037,15 +2064,13 @@ pub fn exec_hs_binary(
         dmem_cmd,
     )?;
     // _kgspSetupPkcParams
-    io.wr(BROM_PARAADDR0, p.hs_sig_dmem_addr);
-    io.wr(BROM_ENGIDMASK, p.engine_id_mask);
-    io.wr(BROM_CURR_UCODE_ID, p.ucode_id & 0xff);
-    io.wr(MOD_SEL, 1); // ALGO RSA3K
-    io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED);
-    io.wr(BOOTVEC, p.ucode_imem_va);
-    io.start_cpu();
-    io.wait_for_halt()?;
-    io.core_resume()
+    io.wr(BROM_PARAADDR0, p.hs_sig_dmem_addr)?;
+    io.wr(BROM_ENGIDMASK, p.engine_id_mask)?;
+    io.wr(BROM_CURR_UCODE_ID, p.ucode_id & 0xff)?;
+    io.wr(MOD_SEL, 1)?; // ALGO RSA3K
+    io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED)?;
+    io.wr(BOOTVEC, p.ucode_imem_va)?;
+    finish_falcon_binary(io, None)
 }
 
 /// A GMCAPI event after the checks of `gmcapiDispatch` (called with no output buffer).

@@ -32,12 +32,49 @@ ENTRY = re.compile(
     r'static BINDATA_CONST NvU8 \w+\[\] = \s*\{([^}]*)\}'
 )
 
+ALIGNED_ENTRY = re.compile(
+    r'// FUNCTION: \w+\("(\w+)"\)\n((?://[^\n]*\n)+)'
+    r'static BINDATA_CONST NV_DECLARE_ALIGNED\(NvU64, 8\) \w+\[\] =\s*\{([^}]*)\}'
+)
+
 
 def labels(path):
     out = {}
-    for m in ENTRY.finditer(path.read_text()):
+    source = path.read_text()
+    for m in ENTRY.finditer(source):
         raw = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(3)))
         out[m.group(1)] = zlib.decompress(raw, -15) if m.group(2) == "YES" else raw
+    # R620 stores little-endian NvU64 arrays, including padding beyond the
+    # declared compressed byte count. Do not treat each literal as a single byte.
+    for m in ALIGNED_ENTRY.finditer(source):
+        label, metadata, values = m.groups()
+        if label in out:
+            raise ValueError(f"duplicate bindata label {label} in {path}")
+        compressed = re.search(r"// COMPRESSION: (YES|NO)\n", metadata)[1] == "YES"
+        size = int(re.search(r"// DATA SIZE \(bytes\): (\d+)\n", metadata)[1])
+        packed_size = int(re.search(r"// COMPRESSED SIZE \(bytes\): (\d+)\n", metadata)[1]) if compressed else size
+        tokens = re.findall(r"0x([0-9a-fA-F]{1,16})ULL", values)
+        if re.sub(r"0x[0-9a-fA-F]{1,16}ULL|[\s,]", "", values):
+            raise ValueError(f"unsupported bindata initializer for {label} in {path}")
+        raw = b"".join(struct.pack("<Q", int(value, 16)) for value in tokens)
+        if len(raw) != (packed_size + 7) // 8 * 8 or any(raw[packed_size:]):
+            raise ValueError(f"bindata length/padding mismatch for {label} in {path}")
+        raw = raw[:packed_size]
+        if compressed:
+            decoder = zlib.decompressobj(-15)
+            data = decoder.decompress(raw) + decoder.flush()
+            # NVIDIA's raw-deflate resources may retain the gzip CRC32/ISIZE
+            # trailer. Verify it instead of discarding arbitrary trailing data.
+            trailer = struct.pack("<II", zlib.crc32(data), len(data) & 0xffffffff)
+            if not decoder.eof or decoder.unused_data not in (b"", trailer) or decoder.unconsumed_tail:
+                raise ValueError(f"invalid deflate stream for {label} in {path}")
+        else:
+            data = raw
+        if len(data) != size:
+            raise ValueError(f"bindata decoded size mismatch for {label} in {path}")
+        out[label] = data
+    if not out:
+        raise ValueError(f"no supported bindata arrays in {path}")
     return out
 
 

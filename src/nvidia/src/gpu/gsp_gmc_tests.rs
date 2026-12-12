@@ -543,7 +543,7 @@ impl HsLog {
 }
 
 impl HsFalconIo for HsLog {
-    fn rd(&mut self, a: u32) -> u32 {
+    fn rd(&mut self, a: u32) -> core::result::Result<u32, u32> {
         let mut v = self.regs[((a - 0x110000) / 4) as usize];
         if a == hs_regs::DMATRFCMD {
             self.dma_reads += 1;
@@ -555,15 +555,16 @@ impl HsFalconIo for HsLog {
             };
         }
         self.log.push(format!("R {a} {v}"));
-        v
+        Ok(v)
     }
-    fn wr(&mut self, a: u32, v: u32) {
+    fn wr(&mut self, a: u32, v: u32) -> core::result::Result<(), u32> {
         self.log.push(format!("W {a} {v}"));
         self.regs[((a - 0x110000) / 4) as usize] = v;
+        Ok(())
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> core::result::Result<(), u32> {
         for _ in 0..3 {
-            if self.rd(addr) & mask == value {
+            if self.rd(addr)? & mask == value {
                 return Ok(());
             }
         }
@@ -575,8 +576,8 @@ impl HsFalconIo for HsLog {
     fn falcon_reset(&mut self) -> core::result::Result<(), u32> {
         self.op("RESET")
     }
-    fn start_cpu(&mut self) {
-        let _ = self.op("START");
+    fn start_cpu(&mut self) -> core::result::Result<(), u32> {
+        self.op("START")
     }
     fn wait_for_halt(&mut self) -> core::result::Result<(), u32> {
         self.op("HALT")

@@ -1015,6 +1015,29 @@ impl Ga10xGpu {
         }
     }
 
+    /// `gpuConstructUserRegisterAccessMap_IMPL` (gpu_register_access_map.c:217, 615.71.09): the size GSP-RM reports
+    /// with `NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP` (0x20800a41, 20492 B, `userRegisterAccessMapSize`
+    /// at 0), rounded up to 4 bytes. The stock CPU-RM reserves it in its heap (`memmgrCalcReservedFbSpaceHal_GM107`),
+    /// so it is part of the heap size it reports. Stock fails the GPU's construction when the control fails; here the
+    /// failure is noted and the size stays 0, as before the query existed.
+    #[inline(never)]
+    fn user_register_access_map(&mut self) -> u64 {
+        const CMD: u32 = 0x2080_0a41;
+        const LEN: usize = 20492;
+        let r = self
+            .scratch_subdev_control_status(CMD, LEN, |_| {})
+            .map(|b| u64::from(fw::rd32(b, 0).unwrap_or(0)).next_multiple_of(4));
+        ga10x_gsp::note(
+            self.pci,
+            b"user register access map (bytes, refused)\0",
+            *r.as_ref().unwrap_or(&0),
+            u64::from(r.is_err()),
+            0,
+            0,
+        );
+        r.unwrap_or(0)
+    }
+
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
     /// array, zero heap allocation). Distinguishes transport failures (e.g. GSP RPC timeout)
     /// from permanent RM unsupported statuses vs transient RM failures.
@@ -1891,6 +1914,9 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        if self.mem.info.pma != Default::default() {
+            self.mem.access_map = self.user_register_access_map();
+        }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
             || matches!(
@@ -1909,11 +1935,11 @@ impl Ga10xGpu {
             self.mem.int_floor,
             self.mem.int_top,
         );
-        if self.mem.info.pma_total != 0 {
+        if self.mem.pma_total() != 0 {
             ga10x_gsp::note(
                 self.pci,
                 b"heap split: stock CPU-RM heap size (GMCAPI release)\0",
-                self.mem.info.pma_total,
+                self.mem.pma_total(),
                 0,
                 0,
                 0,

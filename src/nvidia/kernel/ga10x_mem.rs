@@ -134,6 +134,9 @@ pub(crate) struct Ga10xMem {
     pub vram_limit_bytes: u64,
     pub int_floor: u64,
     pub int_top: u64,
+    /// GSP-RM 615: the user register access map GSP-RM reports, which the stock CPU-RM's reserved heap includes
+    /// (`Ga10xGpu::user_register_access_map`); 0 before the query or when GSP-RM reports none.
+    pub access_map: u64,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -156,6 +159,12 @@ pub(crate) struct Ga10xMem {
 }
 
 impl Ga10xMem {
+    /// The heap size the stock CPU-RM reports for GSP-RM's region table (615: `HEAP_SIZE`, CUDA's total memory);
+    /// 0 when the region table is not known (580).
+    pub fn pma_total(&self) -> u64 {
+        self.info.pma.total(self.access_map)
+    }
+
     #[inline(never)]
     pub fn init(
         &mut self,

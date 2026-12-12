@@ -2775,9 +2775,9 @@ pub struct StaticInfo {
     /// The client heap: the largest region that is not protected, less its reserved part.
     pub heap_base: u64,
     pub heap_limit: u64,
-    /// GSP-RM 615: the heap size the stock CPU-RM reports for this region table (`fb_heap_gmc::pma_total`); 0 when
-    /// not known (580).
-    pub pma_total: u64,
+    /// GSP-RM 615: what the heap size the stock CPU-RM reports depends on in this region table
+    /// (`fb_heap_gmc::PmaRegions::total`); all zero when not known (580).
+    pub pma: crate::gpu::fb_heap_gmc::PmaRegions,
     /// GSP-RM 615: `BRANDING_IS_TESLA` of the static config (`bIsTesla`, `gpuIsTeslaBranded`); false when not
     /// decoded (580).
     pub is_tesla: bool,

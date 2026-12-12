@@ -2624,9 +2624,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     {
         return Err(EBUSY);
     }
-    let slot = SLOTS
+    let (runtime_instance, slot) = SLOTS
         .iter()
-        .find(|s| s.state.load(Ordering::Acquire) == FREE)
+        .enumerate()
+        .find(|(_, s)| s.state.load(Ordering::Acquire) == FREE)
         .ok_or(-28)?;
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.dma_leaked.store(false, Ordering::Relaxed);
@@ -2665,7 +2666,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             ga10x_gsp::free(g.scratch);
             return Err((ENOMEM, false, 0));
         };
-        g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen) {
+        g.gsp = match ga10x_gsp::boot(state, pci, suspend_gen, runtime_instance as u32) {
             Ok(gsp) => gsp.into_raw(),
             Err(failed) => {
                 firmware_started =

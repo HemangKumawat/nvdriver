@@ -487,6 +487,27 @@ pub(crate) struct DmaBuf {
 }
 
 impl DmaBuf {
+    /// Allocate whole boot-input pages, initialize every byte, and complete the
+    /// coherent CPU publication fence before any argument may expose the address.
+    /// Failed allocation/write/fence remains owned by the existing DMA context.
+    #[inline(never)]
+    fn alloc_zeroed_boot_into(
+        &mut self,
+        dma: &mut LinuxDma,
+        bytes: u64,
+        page: &mut [u8],
+    ) -> Result<(), i32> {
+        if bytes == 0 || !bytes.is_multiple_of(GSP_PAGE) || page.len() != GSP_PAGE as usize {
+            return Err(EINVAL);
+        }
+        self.alloc_into(dma, bytes)?;
+        fw::zero(page);
+        for offset in (0..bytes).step_by(GSP_PAGE as usize) {
+            self.write(dma, offset, page)?;
+        }
+        dma.flush_backing(&self.backing).map_err(|e| e.0)
+    }
+
     /// Allocates into `self` (no move of the descriptor: large moves lower to `memcpy`).
     #[inline(never)]
     pub fn alloc_into(&mut self, dma: &mut LinuxDma, bytes: u64) -> Result<(), i32> {
@@ -641,6 +662,8 @@ pub(crate) struct Ga10xGsp {
     dma_open: bool,
     bus_master: BootBusMaster,
     suspend_gen: u64,
+    /// Reserved native runtime slot, matching the firmware's gpuInstance input.
+    runtime_instance: u32,
     provenance_id: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
@@ -1890,21 +1913,15 @@ impl Ga10xGsp {
         {
             return Ok(());
         }
-        self.oom_report
-            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
         // Preserve the argument page while initializing every byte. Publish only
         // after the coherent backing's full fence succeeds. Partial allocations
         // remain owned by self.dma and use the existing checked fini path.
         let zeros = unsafe {
             core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
         };
-        fw::zero(zeros);
-        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
-            self.oom_report.write(&mut self.dma, offset, zeros)?;
-        }
-        self.dma
-            .flush_backing(&self.oom_report.backing)
-            .map_err(|e| e.0)?;
+        self.oom_report.alloc_zeroed_boot_into(
+            &mut self.dma, fw::GSP_OOM_REPORT_BYTES, zeros,
+        )?;
         fw::write_libos_arg(
             args,
             index,
@@ -1953,7 +1970,7 @@ impl Ga10xGsp {
             |hdr| {
                 let head = &mut elem[..GSP_PAGE as usize];
                 fw::zero(head);
-                head[..msgq_gmc::TX_HEADER_BYTES].copy_from_slice(hdr);
+                nv_rs_core::le::idx::copy(&mut head[..msgq_gmc::TX_HEADER_BYTES], hdr);
                 shm.write(dma, pt_bytes, head).is_ok()
             },
         );
@@ -1969,17 +1986,16 @@ impl Ga10xGsp {
             page_table_bytes: pt_bytes,
             command_queue_bytes: gsp_gmc::queue::command_queue_bytes(),
             stack_in_dmem: true,
-            gpu_instance: 0,
+            gpu_instance: self.runtime_instance,
         };
         gsp_gmc::write_rm_args(rm, &a).map_err(fw_errno)?;
-        // kgspAllocRmStateMonitorBuffer: 4 KiB, zeroed
-        self.rm_state_monitor.alloc_into(&mut self.dma, GSP_PAGE)?;
+        // kgspAllocRmStateMonitorBuffer: 4 KiB, fully initialized and fenced
+        // before its physical address is copied into the firmware arguments.
         {
             let zero_page = unsafe {
                 core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
             };
-            fw::zero(zero_page);
-            self.rm_state_monitor.write(&mut self.dma, 0, zero_page)?;
+            self.rm_state_monitor.alloc_zeroed_boot_into(&mut self.dma, GSP_PAGE, zero_page)?;
         }
         fw::wr64(
             rm,
@@ -5617,10 +5633,12 @@ pub(crate) fn boot(
     mut h: Heap<Ga10xGsp>,
     pci: *mut c_void,
     suspend_gen: u64,
+    runtime_instance: u32,
 ) -> Result<Heap<Ga10xGsp>, BootFailure> {
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     g.suspend_gen = suspend_gen;
+    g.runtime_instance = runtime_instance;
     g.gmc = gmc_active();
     if g.gmc {
         note(

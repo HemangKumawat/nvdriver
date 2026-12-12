@@ -151,6 +151,8 @@ impl Msgq {
     /// is reset, and that store must be visible to the peer before the register write (the reference's
     /// `portAtomicMemoryFenceStore`; a Linux `writel` orders it). A failed header write returns -1 without touching
     /// the register; the queue state is then left as the reference leaves it (linked).
+    /// A refused host register write also returns -1, retaining that state. The
+    /// caller cannot continue initialization after a removed/suspend-revoked BAR.
     #[allow(clippy::too_many_arguments)]
     pub fn tx_create(
         &mut self,
@@ -200,7 +202,9 @@ impl Msgq {
         if !write_header(&self.tx.to_bytes()) {
             return -1;
         }
-        regs.write(reg_head, 0);
+        if !regs.try_write(reg_head, 0) {
+            return -1;
+        }
         0
     }
 

@@ -19,11 +19,17 @@ def main():
     if method is None or logs is None:
         raise RuntimeError('Actual native LibOS method/log table missing')
     extra = re.search(r'^    fn append_oom_report\([^{}]*\{.*?^    \}', text, re.M | re.S)
+    queues = re.search(r'^    fn queues_init_gmc\([^{}]*\{.*?^    \}', text, re.M | re.S)
+    zero = re.search(r'^    fn alloc_zeroed_boot_into\([^{}]*\{.*?^    \}', text, re.M | re.S)
+    if queues is None:
+        raise RuntimeError('Actual native queue/RMARGS builder missing')
     # Absence is allowed only to execute the original missing-buffer regression.
-    code = logs[0] + '\nimpl Ga10xGsp {\n' + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n'
+    code = logs[0] + '\nimpl Ga10xGsp {\n' + method[0] + '\n' + (extra[0] if extra else '') + '\n' + queues[0] + '\n}\n'
+    if zero:
+        code += '\nimpl DmaBuf {\n' + zero[0] + '\n}\n'
     return run_fixture(root, fixture, {'libos_oom_production.inc': code},
                        [source, Path(__file__).resolve()], args.output,
-                       'Actual native LibOS builder with CPU DMA boundary faults. No device or native retirement execution.')
+                       'Actual native LibOS/queue/RMARGS builder with CPU DMA and queue-register boundary faults. No device or native retirement execution.')
 
 
 

@@ -30,6 +30,7 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, msgq_gmc};
 
 unsafe extern "C" {
+    fn nv_rs_pci_resizable_bar_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -3379,7 +3380,7 @@ impl Ga10xGsp {
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
         let reg_opts = fw::BootRegistryOptions {
-            enable_resizable_bar: true,
+            enable_resizable_bar: unsafe { nv_rs_pci_resizable_bar_enabled() },
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
@@ -4353,22 +4354,6 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 
 // ---- GSP-RM 615.71.09: transport, GSP_INIT, events, GSP_SUSPEND ----
 
-/// The registry of the 580 path (`fw::REGISTRY`) as 615 NVKV registry entries.
-const REGISTRY_GMC: [gsp_gmc::RegEntry<'static>; 3] = [
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[0].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[0].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[1].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[1].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[2].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[2].1),
-    },
-];
-
 /// Offsets in the element scratch: the element header, then the NVDM payload (RM RPC header or `GMCAPI_HEADER`),
 /// then the GMCAPI data.
 const ELEM_PAYLOAD: usize = 0x18;
@@ -5019,6 +5004,8 @@ impl Ga10xGsp {
         let bdf = (u64::from(info.domain) << 32)
             | u64::from(info.dev_id & 0xff00)
             | u64::from((info.dev_id >> 3) & 0x1f);
+        let registry =
+            gsp_gmc::native_boot_registry(unsafe { nv_rs_pci_resizable_bar_enabled() });
         let s = gsp_gmc::SystemInfo {
             pci_device_id: u32::from(info.device) << 16 | u32::from(info.vendor),
             pci_sub_device_id: u32::from(info.subsystem_device) << 16
@@ -5054,7 +5041,7 @@ impl Ga10xGsp {
             is_primary: primary,
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
-            registry: &REGISTRY_GMC,
+            registry: &registry,
             ..gsp_gmc::SystemInfo::default()
         };
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI

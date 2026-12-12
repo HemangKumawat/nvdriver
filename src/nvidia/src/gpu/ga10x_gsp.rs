@@ -2625,6 +2625,18 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// Base native boot keys plus the explicit host resize policy, including zero.
+/// The Linux reference registry producer writes every module parameter; omitting
+/// zero would instead leave the firmware's default in control of a prepared BAR.
+pub const fn boot_registry_with_resize_policy(enabled: bool) -> [(&'static [u8], u32); 4] {
+    [
+        REGISTRY[0],
+        REGISTRY[1],
+        REGISTRY[2],
+        (b"EnableResizableBar\0", enabled as u32),
+    ]
+}
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -2656,12 +2668,8 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
     let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
     let mut n = 0usize;
-    for &(name, val) in REGISTRY.iter() {
+    for &(name, val) in boot_registry_with_resize_policy(opts.enable_resizable_bar).iter() {
         entries[n] = (name, val);
-        n += 1;
-    }
-    if opts.enable_resizable_bar {
-        entries[n] = (b"EnableResizableBar\0", 1);
         n += 1;
     }
     if opts.enable_dyn_bar1_p2p {
@@ -4034,6 +4042,39 @@ mod tests {
         assert_eq!(len, MAX_ELEMENT_BYTES);
         let too_big = vec![0u8; max_rpc_payload(GspAbiVersion::R620) + 1];
         assert!(frame_element_abi(&mut buf, 76, &too_big, 0, 0, GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn boot_registry_encodes_explicit_resize_policy() {
+        for enabled in [false, true] {
+            let options = BootRegistryOptions {
+                enable_resizable_bar: enabled,
+                enable_dyn_bar1_p2p: false,
+                unpriv_profiling: false,
+                disable_ecc: false,
+            };
+            let mut output = [0xa5; 512];
+            let used = write_registry_with_options(&mut output, &options).unwrap();
+            let count = rd32(&output, 4).unwrap() as usize;
+            let mut resize_entries = 0;
+            for i in 0..count {
+                let entry = 8 + i * 16;
+                let name = rd32(&output, entry).unwrap() as usize;
+                let length = output[name..used].iter().position(|&b| b == 0).unwrap();
+                if &output[name..name + length] == b"EnableResizableBar" {
+                    assert_eq!(rd8(&output, entry + 4).unwrap(), 1);
+                    assert_eq!(rd32(&output, entry + 8).unwrap(), u32::from(enabled));
+                    assert_eq!(rd32(&output, entry + 12).unwrap(), 4);
+                    resize_entries += 1;
+                }
+            }
+            assert_eq!(
+                resize_entries, 1,
+                "missing or duplicate explicit resize policy"
+            );
+            assert_eq!(count, REGISTRY.len() + 1);
+            assert!(output[used..].iter().all(|&byte| byte == 0xa5));
+        }
     }
 
     #[test]

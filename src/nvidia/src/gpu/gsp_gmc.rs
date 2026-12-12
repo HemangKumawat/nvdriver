@@ -476,6 +476,53 @@ mod tests {
     }
 
     #[test]
+    fn native_boot_registry_encodes_explicit_resize_policy() {
+        use crate::gpu::nvkv::Value;
+        for &(profile, _) in SYSINFO_PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            for enabled in [false, true] {
+                let registry = native_boot_registry(enabled);
+                let mut output = [0xa5; 4096];
+                let words = encode_system_info(&mut output, &full_system_info(&[], &[], &registry))
+                    .unwrap();
+                let keys = &profile.keys.si;
+                let mut name = None;
+                let mut decoded = std::vec::Vec::new();
+                crate::gpu::nvkv::decode(&output, words, |item| {
+                    match (item.key, item.value) {
+                        (key, Value::Array8(bytes)) if key == keys.regkey_name => {
+                            assert!(name.is_none());
+                            name = Some(bytes.to_vec());
+                        }
+                        (key, Value::U32(value)) if key == keys.regkey_value_u32 => {
+                            decoded.push((name.take().expect("registry name"), value));
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .unwrap();
+                assert!(name.is_none());
+                assert_eq!(
+                    decoded,
+                    std::vec![
+                        (b"RMSecBusResetEnable\0".to_vec(), 1),
+                        (b"RMForcePcieConfigSave\0".to_vec(), 1),
+                        (b"RMDevidCheckIgnore\0".to_vec(), 1),
+                        (b"EnableResizableBar\0".to_vec(), u32::from(enabled)),
+                    ],
+                    "{}",
+                    profile.version
+                );
+                assert!(output[words as usize * 8..]
+                    .iter()
+                    .all(|&byte| byte == 0xa5));
+            }
+        }
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
     fn system_info_registry_and_bounds_rules() {
         let long = [b'a'; 300];
         let empty: [RegEntry<'_>; 0] = [];
@@ -741,6 +788,17 @@ pub struct RegEntry<'a> {
     /// NUL-terminated name.
     pub name: &'a [u8],
     pub value: RegValue<'a>,
+}
+
+/// Native boot's base keys and resize policy in the GMC registry representation.
+/// Other legacy unlock options are deliberately not added to this allowlist.
+pub fn native_boot_registry(enable_resizable_bar: bool) -> [RegEntry<'static>; 4] {
+    crate::gpu::ga10x_gsp::boot_registry_with_resize_policy(enable_resizable_bar).map(
+        |(name, value)| RegEntry {
+            name,
+            value: RegValue::Dword(value),
+        },
+    )
 }
 
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.

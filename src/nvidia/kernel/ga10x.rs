@@ -1018,24 +1018,42 @@ impl Ga10xGpu {
     /// `gpuConstructUserRegisterAccessMap_IMPL` (gpu_register_access_map.c:217, 615.71.09): the size GSP-RM reports
     /// with `NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP` (0x20800a41, 20492 B, `userRegisterAccessMapSize`
     /// at 0), rounded up to 4 bytes. The stock CPU-RM reserves it in its heap (`memmgrCalcReservedFbSpaceHal_GM107`),
-    /// so it is part of the heap size it reports. Stock fails the GPU's construction when the control fails; here the
-    /// failure is noted and the size stays 0, as before the query existed.
+    /// so it is part of the heap size it reports. Stock fails the GPU's construction when the control fails
+    /// (gpu.c:2187, `NV_ASSERT_OK_OR_RETURN(gpuConstructUserRegisterAccessMap(pGpu))`); so does this: the error is
+    /// returned to `boot_rm`, whose caller tears the GPU down. Zero is kept only for a successful zero-size reply.
     #[inline(never)]
-    fn user_register_access_map(&mut self) -> u64 {
+    fn user_register_access_map(&mut self) -> Result<u64, i32> {
         const CMD: u32 = 0x2080_0a41;
         const LEN: usize = 20492;
-        let r = self
+        match self
             .scratch_subdev_control_status(CMD, LEN, |_| {})
-            .map(|b| u64::from(fw::rd32(b, 0).unwrap_or(0)).next_multiple_of(4));
-        ga10x_gsp::note(
-            self.pci,
-            b"user register access map (bytes, refused)\0",
-            *r.as_ref().unwrap_or(&0),
-            u64::from(r.is_err()),
-            0,
-            0,
-        );
-        r.unwrap_or(0)
+            .map(|b| fw::rd32(b, 0).map(|n| u64::from(n).next_multiple_of(4)))
+        {
+            Ok(Ok(size)) => {
+                ga10x_gsp::note(
+                    self.pci,
+                    b"user register access map (bytes)\0",
+                    size,
+                    0,
+                    0,
+                    0,
+                );
+                Ok(size)
+            }
+            Ok(Err(_)) => Err(EIO),
+            Err(e) => {
+                let transport = matches!(e, SubdevCtrlErr::Transport);
+                ga10x_gsp::error(
+                    self.pci,
+                    b"user register access map: control failed (transport)\0",
+                    u64::from(transport),
+                    0,
+                    0,
+                    0,
+                );
+                Err(if transport { EIO } else { EREMOTEIO })
+            }
+        }
     }
 
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
@@ -1915,7 +1933,7 @@ impl Ga10xGpu {
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
         if self.mem.info.pma != Default::default() {
-            self.mem.access_map = self.user_register_access_map();
+            self.mem.access_map = self.user_register_access_map()?;
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100

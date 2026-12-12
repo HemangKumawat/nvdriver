@@ -2720,6 +2720,20 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 let (dma_leaked, pending_hbm) = h.get().teardown();
                 if dma_leaked {
                     slot.retire_gpu(h.into_raw());
+                } else if pending_hbm == 0 {
+                    // GSP-RM and the falcons confirmed stopped and its DMA closed (`teardown`): the same clean stop
+                    // that `end` re-arms after, so the next open boots it again, as stock retries `rm_init_adapter` on
+                    // the next open after a failed one (615 nv.c `nv_start_device`); a stop it cannot confirm stays
+                    // refused and quarantined
+                    gmc_rearm(gpu_id, cur_dsn);
+                    ga10x_gsp::note(
+                        pci,
+                        b"gmc: GSP-RM stopped cleanly after a failed setup; the next open boots it again (gpu)\0",
+                        u64::from(gpu_id),
+                        0,
+                        0,
+                        0,
+                    );
                 }
                 slot.finish_teardown(pci as usize, cur_dsn, dma_leaked, pending_hbm);
                 return Err(e);

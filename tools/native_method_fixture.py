@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 
-def run_fixture(root, fixture, includes, inputs, output, scope):
+def core_libraries(root):
+    """Return the exact Cargo artifacts and command for CPU native-method fixtures."""
     build_command = ['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json']
     build = subprocess.run(build_command, cwd=root, text=True, capture_output=True)
     print(build.stderr, end='')
@@ -21,7 +22,20 @@ def run_fixture(root, fixture, includes, inputs, output, scope):
         if len(found) != 1:
             raise RuntimeError(f'Expected one exact {name} artifact, got {found}')
         libs[name] = found[0]
+    return libs, build_command
+
+
+def fixture_compile_command(libs, source, executable):
+    """Use Cargo's native build/out layout as well as ordinary debug/deps."""
     search = sorted({str(p.parent) for lib in libs.values() for p in lib.parent.rglob('*.rlib')})
+    return [os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings', str(source),
+            *[x for name, lib in libs.items() for x in ('--extern', name+'='+str(lib))],
+            *[x for directory in search for x in ('-L', 'dependency='+directory)],
+            '-o', str(executable)]
+
+
+def run_fixture(root, fixture, includes, inputs, output, scope):
+    libs, build_command = core_libraries(root)
     with tempfile.TemporaryDirectory(prefix='native-method-') as directory:
         temp = Path(directory)
         for name, content in includes.items():
@@ -29,11 +43,7 @@ def run_fixture(root, fixture, includes, inputs, output, scope):
                 raise ValueError('Include must be a local filename')
             (temp/name).write_text(content)
         (temp/fixture.name).write_bytes(fixture.read_bytes())
-        compile_command = [os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings',
-                           str(temp/fixture.name),
-                           *[x for name, lib in libs.items() for x in ('--extern', name+'='+str(lib))],
-                           *[x for directory in search for x in ('-L', 'dependency='+directory)],
-                           '-o', str(temp/'fixture')]
+        compile_command = fixture_compile_command(libs, temp/fixture.name, temp/'fixture')
         subprocess.run(compile_command, check=True)
         run = subprocess.run([str(temp/'fixture')], text=True, capture_output=True)
     result = {'passed': run.returncode == 0, 'exit_code': run.returncode,

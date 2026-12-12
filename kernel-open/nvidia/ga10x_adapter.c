@@ -25,6 +25,7 @@
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+#include "chipset_info.h"
 
 static int gsp_passthru = -1;
 module_param(gsp_passthru, int, 0444);
@@ -245,6 +246,7 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
     u8 pad2[6];
+    struct nv_rs_chipset_facts chipset;
 };
 
 /* Match 580.178.04 hypervisor.c:_hypervisorDetection_HVM & nv-hypervisor.h:
@@ -291,6 +293,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         return -ENODEV;
     memset(out, 0, sizeof(*out));
     pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+    out->chipset = nv_rs_collect_chipset();
     for (i = 0; i < 6; i++) {
         out->bar[i] = pci_resource_start(pdev, i);
         out->bar_len[i] = pci_resource_len(pdev, i);

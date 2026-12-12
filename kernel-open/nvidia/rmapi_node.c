@@ -29,6 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
+#include "chipset_info.h"
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
 #include <linux/poll.h>
@@ -133,7 +134,7 @@ struct nv_rs_rmapi_cpu_info {
     u32 cores_on_die;
 };
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
-extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
+extern int nv_rs_rmapi_set_chipset_facts(void *node, const struct nv_rs_chipset_facts *facts);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
@@ -11027,13 +11028,9 @@ int nv_rs_rmapi_node_init(void)
                                     1,
                                     false);
     {
-        /* The chipset input of the host capabilities: the first host bridge the PCI core
-         * lists (configuration ids only; nothing of a GPU is touched). */
-        struct pci_dev *bridge = pci_get_class(PCI_CLASS_BRIDGE_HOST << 8, NULL);
-        if (bridge) {
-            nv_rs_rmapi_set_host_bridge(state, bridge->vendor, bridge->device);
-            pci_dev_put(bridge);
-        }
+        /* Shared read-only PCI facts; no GPU device access or profile assumption. */
+        struct nv_rs_chipset_facts facts = nv_rs_collect_chipset();
+        nv_rs_rmapi_set_chipset_facts(state, &facts);
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))

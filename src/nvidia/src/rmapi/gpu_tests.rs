@@ -22578,3 +22578,102 @@ fn gm107_graphics_caps_match_stock() {
     );
     assert_eq!(params[0x28], 1);
 }
+
+fn chipset_query(node: &mut Node, owner: Caller, client: u32, bytes: usize) -> (u32, Vec<u8>) {
+    let mut req = [0u8; 32];
+    req[..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&client.to_le_bytes());
+    req[8..12].copy_from_slice(&0x104u32.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(bytes as u32).to_le_bytes());
+    let mut params = std::vec![0xa5; bytes];
+    let (rc, top) = escape_call(
+        node,
+        &Call {
+            caller: owner,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        },
+        &req,
+        &mut params,
+    );
+    assert_eq!(rc, 0);
+    (word(&top, 28), params)
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn chipset_query_r620_reaches_cpu_provider() {
+    crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    let (st, unknown) = chipset_query(&mut node, who, client, 156);
+    assert_eq!(st, 0, "R620 chipset query must reach the CPU provider");
+    assert!(unknown[..16].iter().all(|b| *b == 0xff));
+    assert!(unknown[20..52].starts_with(b"Unknown\0"));
+    assert_eq!(word(&unknown, 152), 0x1000);
+    crate::profile::set_thread_override(None);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn chipset_query_r620_identity_layout_owner_and_cache() {
+    crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    node.gpus.props.chipset.platform = Some(crate::gpu::chipset::PciFacts {
+        host: 0x1043_8761_1022_1450,
+        chipset: 0x1043_8761_1022_790e,
+        host_revision: 2,
+        chipset_revision: 0x51,
+    });
+    let (st, current) = chipset_query(&mut node, who, client, 156);
+    assert_eq!(st, 0);
+    assert_eq!(
+        &current[..16],
+        &[
+            0x22, 0x10, 0x0e, 0x79, 0x43, 0x10, 0x61, 0x87, 0x22, 0x10, 0x50, 0x14, 0x43, 0x10,
+            0x61, 0x87
+        ]
+    );
+    assert_eq!((word(&current, 148), word(&current, 152)), (2, 0x1043));
+    assert!(current[20..52].starts_with(b"AMD\0"));
+    assert_eq!(&current[84..116], b"X370/X399/X470/ TRX40/X570/WRX8\0");
+    assert!(current[24..52].iter().all(|b| *b == 0xa5));
+    for bytes in [151, 152, 153, 155, 157] {
+        let (st, after) = chipset_query(&mut node, who, client, bytes);
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert!(after.iter().all(|b| *b == 0xa5));
+    }
+    assert_eq!(
+        chipset_query(&mut node, caller(1, true, 0), client, 156).0,
+        status::INVALID_CLIENT.0
+    );
+    // Root query is cacheable: changing a fixture's producer does not rewrite
+    // an existing client's cached response. The fresh-node test covers absence.
+    node.gpus.props.chipset.platform = None;
+    assert_eq!(chipset_query(&mut node, who, client, 156), (0, current));
+    crate::profile::set_thread_override(None);
+}
+
+#[test]
+fn chipset_query_other_profiles_keep_the_existing_refusal() {
+    for profile in [
+        None,
+        Some(&crate::profile::v615_71_09::PROFILE),
+        Some(&crate::profile::v621_73_03::PROFILE),
+    ] {
+        crate::profile::set_thread_override(Some(profile));
+        let mut node = Box::new(Node::new());
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let size = if profile.is_some() { 156 } else { 152 };
+        assert_eq!(
+            chipset_query(&mut node, who, client, size).0,
+            status::NOT_SUPPORTED.0
+        );
+    }
+    crate::profile::set_thread_override(None);
+}

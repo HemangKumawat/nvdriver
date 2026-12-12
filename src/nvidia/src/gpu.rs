@@ -24,6 +24,7 @@ pub mod bus_stage;
 pub mod capability_contract;
 pub mod cbc_compbit;
 pub mod chip_arch;
+pub mod chipset;
 pub mod cilp_preempt;
 pub mod class_list_gmc;
 pub mod clock_assemble;

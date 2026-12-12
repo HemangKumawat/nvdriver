@@ -6418,24 +6418,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_cpu_info(
     }
 }
 
-/// PCI vendor and device id of the machine's first host bridge: the chipset inputs of the
-/// host capabilities (0x801402).
+/// Read-only platform identity shared with the native firmware setup.
 ///
 /// # Safety
-/// `node` was initialized; the caller holds the node mutex.
+/// `node` was initialized, `facts` points to a valid collector result, and the
+/// caller holds the node mutex or is initializing it before publication.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
+pub unsafe extern "C" fn nv_rs_rmapi_set_chipset_facts(
     node: *mut Node,
-    vendor: u16,
-    device: u16,
+    facts: *const nv_rs_core::gpu::chipset::PciFacts,
 ) -> i32 {
     unsafe {
-        if !valid(node) {
+        if !valid(node) || facts.is_null() {
             return EINVAL;
         }
         let chipset = &mut (&mut *node).gpus.props.chipset;
-        chipset.bridge_vendor = vendor;
-        chipset.bridge_device = device;
+        chipset.platform = Some(*facts);
+        // Keep the prior host-capability defaults if enumeration found no host.
+        if (*facts).host != u64::MAX {
+            chipset.bridge_vendor = ((*facts).host >> 16) as u16;
+            chipset.bridge_device = (*facts).host as u16;
+        }
         0
     }
 }

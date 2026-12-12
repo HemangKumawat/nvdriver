@@ -4895,6 +4895,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let store = client::global_version_store();
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
+            && request.cmd != 0x104
             && request.cmd != 0x275
         {
             if matches!(

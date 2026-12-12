@@ -281,6 +281,9 @@ pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
             !gss_legacy(abi, cmd)
                 && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
                     size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else if cmd == 0x104 {
+                    size == 156
+                        && crate::profile::active().is_some_and(crate::gpu::chipset::supports)
                 } else {
                     crate::rmapi::server::control_info_in(Abi::R580, cmd)
                         .is_some_and(|m| m.param_size == size)

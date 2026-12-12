@@ -1584,6 +1584,9 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); an independent
+/// contiguous SYSMEM LibOS argument, not WPR partition metadata.
+pub const GSP_OOM_REPORT_BYTES: u64 = 16 * 1024;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {

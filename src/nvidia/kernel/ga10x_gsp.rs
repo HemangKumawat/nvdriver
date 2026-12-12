@@ -664,6 +664,8 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
+    /// R620 OOMRPT input: retained with the firmware DMA context until quiescence.
+    oom_report: DmaBuf,
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
@@ -1816,6 +1818,7 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        self.append_oom_report(args, LOGS_GMC.len() + 1)?;
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -1839,6 +1842,45 @@ impl Ga10xGsp {
             u64::from(q.count),
         );
         Ok(())
+    }
+
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
+    /// Keep failures fatal here: this release's Turing RM unconditionally queries
+    /// the normal OOMRPT region. A successful boot without the input is not valid.
+    /// Other release profiles retain their current input contract until reviewed.
+    #[inline(never)]
+    fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
+        if !self.gmc
+            || !core::ptr::eq(
+                nv_rs_core::profile::current(),
+                &nv_rs_core::profile::v620_85_02::PROFILE,
+            )
+        {
+            return Ok(());
+        }
+        self.oom_report
+            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        // Preserve the argument page while initializing every byte. Publish only
+        // after the coherent backing's full fence succeeds. Partial allocations
+        // remain owned by self.dma and use the existing checked fini path.
+        let zeros = unsafe {
+            core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
+        };
+        fw::zero(zeros);
+        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+            self.oom_report.write(&mut self.dma, offset, zeros)?;
+        }
+        self.dma
+            .flush_backing(&self.oom_report.backing)
+            .map_err(|e| e.0)?;
+        fw::write_libos_arg(
+            args,
+            index,
+            fw::libos_id8(b"OOMRPT"),
+            self.oom_report.addr(),
+            fw::GSP_OOM_REPORT_BYTES,
+        )
+        .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -4244,6 +4286,7 @@ impl Ga10xGsp {
             b.free(dma);
         }
         self.rm_state_monitor.free(dma);
+        self.oom_report.free(dma);
     }
 
     pub(crate) fn release_os(&mut self) {

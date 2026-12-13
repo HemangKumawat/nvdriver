@@ -23,13 +23,15 @@
  * `make ... NV_RS_UVM_ABI=620` invocation.
  *
  * Values this driver does not derive yet are left clear: DupMemory's
- * `fabricmem`, the CE `scrub` bit, `bar1PcieAtomics`, `flaWindowForCpuMemNode`,
- * and RetainChannel's `workSubmissionOffset`/`workSubmissionToken`/
- * `pWorkSubmissionToken`. The token fields matter only if a 620 runtime is
- * paired on Ampere or newer: 620's UVM dereferences `workSubmissionOffset`
- * whenever it rings a doorbell (uvm_ampere_host.c:141,
- * uvm_blackwell_host.c:421-437), and 620 has no Volta host path, so they are
- * unused on the V100 reference target.
+ * `fabricmem`, the CE `scrub` bit, `bar1PcieAtomics` and
+ * `flaWindowForCpuMemNode`. RetainChannel's `workSubmissionOffset` cannot be
+ * left clear the way the others can: 620's UVM dereferences it whenever it
+ * rings a doorbell (uvm_ampere_host.c:141, uvm_blackwell_host.c:421-437), so
+ * the 620 bridge refuses `nvUvmInterfaceRetainChannel` with
+ * NV_ERR_NOT_SUPPORTED rather than report success with a NULL the stock runtime
+ * will follow. The 620 profile is limited to channels it allocates itself until
+ * that pointer can be derived from the 620 host files; 620 has no Volta host
+ * path, so the V100 reference target is unaffected either way.
  *
  * The 620 fields above are the same in 620.73.04 (target/ref/ogkm,
  * common/inc/nv_uvm_types.h): `fabricmem`, the work-submission token trio,

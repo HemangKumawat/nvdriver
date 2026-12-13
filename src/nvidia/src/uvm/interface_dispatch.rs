@@ -2591,25 +2591,33 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         user_client: u32,
         user_channel: u32,
     ) -> Result<u64, NvStatus> {
-        if user_client == 0 || user_channel == 0 {
-            return Err(NvStatus::INVALID_ARGUMENT);
+        #[cfg(nv_rs_uvm_abi_620)]
+        {
+            let _ = (va_space, user_client, user_channel);
+            return Err(NV_ERR_NOT_SUPPORTED);
         }
-        self.active_address_space_slot(va_space)?;
-        let handle = self.alloc_handle();
-        for slot in self.retained_channels.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(RetainedChannelSlot {
-                    handle,
-                    va_space_handle: va_space,
-                    user_client,
-                    user_channel,
-                    stopped: false,
-                    bound_resources: 0,
-                });
-                return Ok(handle);
+        #[cfg(not(nv_rs_uvm_abi_620))]
+        {
+            if user_client == 0 || user_channel == 0 {
+                return Err(NvStatus::INVALID_ARGUMENT);
             }
+            self.active_address_space_slot(va_space)?;
+            let handle = self.alloc_handle();
+            for slot in self.retained_channels.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(RetainedChannelSlot {
+                        handle,
+                        va_space_handle: va_space,
+                        user_client,
+                        user_channel,
+                        stopped: false,
+                        bound_resources: 0,
+                    });
+                    return Ok(handle);
+                }
+            }
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
         }
-        Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
     /// `nvUvmInterfaceBindChannelResources` (`nv_uvm_interface.c:1401-1419`).

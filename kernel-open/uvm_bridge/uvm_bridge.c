@@ -1491,23 +1491,21 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-#if NV_RS_UVM_ABI >= 620
-	/*
-	 * 620's UVM dereferences workSubmissionOffset every time it rings a doorbell
-	 * (uvm_ampere_host.c:141, uvm_blackwell_host.c:421-437). ChannelAllocate can
-	 * build that pointer because it owns the BAR0 mapping and the userd page;
-	 * a retained channel hands this bridge neither, so there is nothing to derive
-	 * it from -- and 0x810090 is the allocated-channel userd doorbell, not this
-	 * channel's. Reporting success with the field clear, as 580's unused
-	 * pRunlistPRIBaseRegister could, would dereference NULL in the kernel, and a
-	 * guessed offset would write into one. Refuse instead: the 620 profile is
-	 * currently limited to channels it allocates itself.
-	 */
-	return NV_ERR_NOT_SUPPORTED;
-#endif
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid);
+#if NV_RS_UVM_ABI >= 620
+	/*
+	 * 620's UVM dereferences workSubmissionOffset every time it rings a doorbell
+	 * (uvm_ampere_host.c:141, uvm_blackwell_host.c:421-437). Refusal happens inside
+	 * Rust retain_channel under nv_rs_uvm_abi_620 so the FFI symbol stays linked;
+	 * guard defensively here so a NULL workSubmissionOffset can never escape.
+	 */
+	if (st == NV_OK) {
+		nv_rs_uvm_iface_release_channel(h);
+		st = NV_ERR_NOT_SUPPORTED;
+	}
+#endif
 	if (st == NV_OK) {
 		*retainedChannel = u2h(h);
 		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));

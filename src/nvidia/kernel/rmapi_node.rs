@@ -4770,10 +4770,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
                 nonstall_bits: (1u32 << 1) | (1u32 << 2),
                 other_bits: 0,
             },
-            msi_policy: GspSingleMsiPolicy {
-                rearm_msi: false,
-                gsp_retrigger: false,
-            },
+            msi_policy: GspSingleMsiPolicy::ZERO,
             fault_attached: false,
             fault_top_bit: 0,
             slot_gsp: crate::ga10x_events::SLOT_GSP,

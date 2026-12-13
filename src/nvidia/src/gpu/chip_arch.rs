@@ -168,12 +168,40 @@ impl ArchFamily {
                 | Self::Rubin
         )
     }
+
+    /// Returns `true` for Blackwell display families (`NVDisplay v05_01+`: `GB10B`/`GB10C`
+    /// and `GB202..GB20C`) where servicing the low-latency display vector (`DISP_LOW`) must
+    /// pulse `NV_PDISP_FE_INTR_RETRIGGER(1)` (`0x0061_1F34 = 1`) before hardware will emit
+    /// subsequent `VBLANK`/`AWAKEN`/`WIN_SEM` interrupts.
+    ///
+    /// Matches `ogkm-620.85.02`:
+    /// - `g_kern_disp_nvoc.c:621-633` (`kdispIntrRetrigger_v05_01` on `GB10B | GB10C`
+    ///   `DISPv0501` and `GB202..GB20C` `DISPv0502..v0504`; no-op stub otherwise)
+    /// - `kern_disp_0501.c:420-431` (`NV_PDISP_FE_INTR_RETRIGGER(index)` = `0x0061_1F30 + 4*index`)
+    /// - `kern_disp.c:1309, 1882` (called with `DISP_INTERRUPT_VECTOR_LOW_LATENCY = 1`)
+    pub const fn has_disp_v05_intr_retrigger(self) -> bool {
+        matches!(self, Self::Blackwell1 | Self::Blackwell2)
+    }
+
+    /// Returns `true` for Blackwell discrete/v05_02+ display families (`GB202..GB20C`,
+    /// `DISPv0502..v0504`) where head VBLANK `LAST_DATA` enable lives in
+    /// `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`0x0061_1EF0 + 4*head`) instead of the
+    /// `v04_00` `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`0x0061_1D80 + 4*head`).
+    ///
+    /// Matches `ogkm-620.85.02`:
+    /// - `g_kernel_head_nvoc.c:174-225` (`kheadWriteVblankIntrEnable_KERNEL_v05_02` on
+    ///   `GB202..GB20C`; `v04_00` on `TU102..AD107` and `GB10B`/`GB10C`)
+    /// - `kernel_head_0502.c:41-59` (`NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING` bit 1 `LAST_DATA`)
+    pub const fn uses_disp_v05_vblank_en1(self) -> bool {
+        matches!(self, Self::Blackwell2)
+    }
 }
 
-/// Single-MSI interrupt rearm and GSP Falcon retrigger policy for `ga10x_events`.
+/// Single-MSI interrupt rearm, GSP Falcon retrigger, and NVDisplay v05_01+/v05_02+ interrupt
+/// policy for `ga10x_events`.
 ///
-/// Valid all-zero (`rearm_msi: false`, `gsp_retrigger: false`), matching the all-zero
-/// initialization invariant of kernel `Events` storage.
+/// Valid all-zero (`GspSingleMsiPolicy::ZERO`), matching the all-zero initialization invariant
+/// of kernel `Events` storage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GspSingleMsiPolicy {
     /// Write `NV_PCFG + NV_XVE_CYA_2` (`0x0008_8704 = 0`) to rearm single-MSI
@@ -182,21 +210,34 @@ pub struct GspSingleMsiPolicy {
     /// Write `NV_PGSP + NV_PFALCON_FALCON_INTR_RETRIGGER(0)` (`0x11_03e8 = 1`) after
     /// clearing GSP `SWGEN0`/`HALT` (`ogkm-580.178.04` `g_kernel_falcon_nvoc.c:645-649`).
     pub gsp_retrigger: bool,
+    /// Write `NV_PDISP_FE_INTR_RETRIGGER(1)` (`0x0061_1F34 = 1`) after servicing
+    /// `DISP_LOW` (`ogkm-620.85.02` `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`).
+    pub disp_retrigger: bool,
+    /// Use `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`0x0061_1EF0 + 4*head`) instead of
+    /// `0x0061_1D80 + 4*head` (`ogkm-620.85.02` `kernel_head_0502.c:41-59`).
+    pub disp_vblank_en1: bool,
 }
 
 impl GspSingleMsiPolicy {
-    /// Resolves the policy from an optional [`ArchFamily`]. Unknown families default to both
+    /// Const all-zero policy matching `Default::default()` for static `Events` initialization.
+    pub const ZERO: Self = Self {
+        rearm_msi: false,
+        gsp_retrigger: false,
+        disp_retrigger: false,
+        disp_vblank_en1: false,
+    };
+
+    /// Resolves the policy from an optional [`ArchFamily`]. Unknown families default to all
     /// flags `false`.
     pub const fn for_arch(arch: Option<ArchFamily>) -> Self {
         match arch {
             Some(a) => Self {
                 rearm_msi: a.uses_config_space_msi_rearm(),
                 gsp_retrigger: a.has_gsp_intr_retrigger(),
+                disp_retrigger: a.has_disp_v05_intr_retrigger(),
+                disp_vblank_en1: a.uses_disp_v05_vblank_en1(),
             },
-            None => Self {
-                rearm_msi: false,
-                gsp_retrigger: false,
-            },
+            None => Self::ZERO,
         }
     }
 
@@ -208,11 +249,14 @@ impl GspSingleMsiPolicy {
     /// Constrains `rearm_msi` to single-MSI mode (`nv_rs_irq_mode(irq) == MSI`), matching
     /// `ogkm-580.178.04` `kernel_bif.c:502-527` (`kbifCheckAndRearmMSI` only rearms XVE
     /// `NV_XVE_CYA_2` when single-MSI is active, never on MSI-X such as GA100 or INTx).
-    /// `gsp_retrigger` is a GSP Falcon register policy and remains gated only by architecture.
+    /// `gsp_retrigger`, `disp_retrigger`, and `disp_vblank_en1` are hardware IP register
+    /// policies and remain gated only by architecture.
     pub const fn with_single_msi(self, single_msi: bool) -> Self {
         Self {
             rearm_msi: self.rearm_msi && single_msi,
             gsp_retrigger: self.gsp_retrigger,
+            disp_retrigger: self.disp_retrigger,
+            disp_vblank_en1: self.disp_vblank_en1,
         }
     }
 
@@ -234,6 +278,24 @@ impl GspSingleMsiPolicy {
     pub const fn should_retrigger_gsp(self, ack: u32) -> bool {
         ack != 0 && self.gsp_retrigger
     }
+
+    /// Whether servicing `DISP_LOW` must pulse `NV_PDISP_FE_INTR_RETRIGGER(1)`
+    /// (`0x0061_1F34 = 1`) so Blackwell `v05_01+` display hardware re-arms low-latency edges.
+    pub const fn should_retrigger_disp(self) -> bool {
+        self.disp_retrigger
+    }
+
+    /// Returns the per-head VBLANK `LAST_DATA` interrupt enable register address for `head`:
+    /// `0x0061_1EF0 + 4*head` (`NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING`) on Blackwell `v05_02+`,
+    /// or `0x0061_1D80 + 4*head` (`NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING`) on `v04_00..v05_01`.
+    pub const fn vblank_intr_en_reg(self, head: u32) -> u32 {
+        let base = if self.disp_vblank_en1 {
+            PDISP_HEAD_TIMING_EN1_BASE
+        } else {
+            PDISP_HEAD_TIMING_EN_BASE
+        };
+        base + 4 * head
+    }
 }
 
 /// Top-half interrupt register offsets shared by `ga10x_events` and its host tests.
@@ -242,6 +304,13 @@ pub const GA10X_INTR_TOP0: u32 = 0xb8_1600;
 pub const GA10X_INTR_TOP_EN_SET: u32 = 0xb8_1608;
 pub const GA10X_INTR_TOP_EN_CLEAR: u32 = 0xb8_1610;
 pub const GA10X_MSI_REARM: u32 = 0x0008_8704;
+/// `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(0)` (`v04_00..v05_01`, `kernel_head_0400.c:65`).
+pub const PDISP_HEAD_TIMING_EN_BASE: u32 = 0x0061_1d80;
+/// `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(0)` (`v05_02+`, `kernel_head_0502.c:48`).
+pub const PDISP_HEAD_TIMING_EN1_BASE: u32 = 0x0061_1ef0;
+/// `NV_PDISP_FE_INTR_RETRIGGER(DISP_INTERRUPT_VECTOR_LOW_LATENCY)` (`0x0061_1F30 + 4*1`,
+/// `v05_01/dev_disp.h:35`, `g_kern_disp_nvoc.h:81`, `kern_disp_0501.c:430`).
+pub const PDISP_FE_INTR_RETRIGGER_LOW: u32 = 0x0061_1f34;
 
 /// Top-half ISR return codes matching `kernel-open/nvidia/irq_adapter.c` (`NONE=0, HANDLED=1, WAKE_THREAD=2`).
 pub const GA10X_IRQ_NONE: u32 = 0;
@@ -1123,6 +1192,61 @@ mod tests {
         assert!(!tu106_intx.rearm_msi);
         assert!(!tu106_intx.gsp_retrigger);
         assert_eq!(tu106.with_single_msi(true), tu106);
+    }
+
+    #[test]
+    fn disp_v05_intr_policy_matches_ogkm_620() {
+        // Pre-Blackwell families: v04_00 VBLANK enable (0x611d80 + 4*head), no DISP retrigger.
+        for family in [
+            ArchFamily::Maxwell1,
+            ArchFamily::Maxwell2,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Turing,
+            ArchFamily::Ampere,
+            ArchFamily::Hopper,
+            ArchFamily::Ada,
+        ] {
+            assert!(
+                !family.has_disp_v05_intr_retrigger(),
+                "{family:?} must NOT write v05_01+ NV_PDISP_FE_INTR_RETRIGGER(1)"
+            );
+            assert!(
+                !family.uses_disp_v05_vblank_en1(),
+                "{family:?} must NOT use v05_02+ NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING"
+            );
+        }
+
+        // Blackwell1 (GB10B/GB10C, DISPv0501): retrigger enabled, still uses v04_00 EN_HEAD_TIMING.
+        let gb10b = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1ab0_00a1, 0x1ab0_00a1));
+        assert!(gb10b.should_retrigger_disp());
+        assert!(!gb10b.disp_vblank_en1);
+        assert_eq!(gb10b.vblank_intr_en_reg(0), 0x0061_1d80);
+        assert_eq!(gb10b.vblank_intr_en_reg(3), 0x0061_1d8c);
+
+        // Blackwell2 (GB202..GB20C, e.g. GB203 RTX 5070 Ti `0x1b30_00a1`): both retrigger and
+        // EN1_HEAD_TIMING (`0x0061_1ef0 + 4*head`), preserved regardless of MSI/MSI-X mode.
+        for boot42 in [0x1b20_00a1, 0x1b30_00a1, 0x1b60_00a1, 0x1b70_00a1] {
+            let pol = GspSingleMsiPolicy::for_boot_id(&BootId::decode(boot42, boot42))
+                .with_single_msi(false);
+            assert!(!pol.rearm_msi);
+            assert!(pol.gsp_retrigger);
+            assert!(pol.should_retrigger_disp());
+            assert!(pol.disp_vblank_en1);
+            assert_eq!(pol.vblank_intr_en_reg(0), 0x0061_1ef0);
+            assert_eq!(pol.vblank_intr_en_reg(1), 0x0061_1ef4);
+            assert_eq!(pol.vblank_intr_en_reg(2), 0x0061_1ef8);
+            assert_eq!(pol.vblank_intr_en_reg(3), 0x0061_1efc);
+        }
+
+        // Ada (AD102) keeps pre-Blackwell VBLANK enable and no DISP retrigger.
+        let ad102 = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1920_00a1, 0x1920_00a1));
+        assert!(!ad102.should_retrigger_disp());
+        assert!(!ad102.disp_vblank_en1);
+        assert_eq!(ad102.vblank_intr_en_reg(0), 0x0061_1d80);
+        assert_eq!(ad102.vblank_intr_en_reg(3), 0x0061_1d8c);
+        assert_eq!(PDISP_FE_INTR_RETRIGGER_LOW, 0x0061_1f34);
+        assert_eq!(GspSingleMsiPolicy::ZERO, GspSingleMsiPolicy::default());
     }
 
     mod leaf0_tests {

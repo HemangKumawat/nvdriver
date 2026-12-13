@@ -122,8 +122,9 @@ pub fn prepare_get_control(domains: &ProgDomains, control: &mut [u8]) {
 /// - `mem_offset_mhz`: effective memory offset in MHz matching NVML
 ///   `nvmlDeviceSetMemClkVfOffset` (`1 MHz effective = 500 kHz` real MCLK).
 ///
-/// A zero offset leaves that domain untouched. Non-zero offsets are clamped to the
-/// VBIOS `[min_khz, max_khz]` range discovered from `0x2080_9029`.
+/// A zero offset leaves that domain untouched (used on boot when stock offsets are requested).
+/// Non-zero offsets are clamped to the VBIOS `[min_khz, max_khz]` range discovered from
+/// `0x2080_9029`.
 #[inline(never)]
 pub fn patch_control_offsets(
     domains: &ProgDomains,
@@ -131,32 +132,52 @@ pub fn patch_control_offsets(
     gpc_offset_mhz: i32,
     mem_offset_mhz: i32,
 ) -> AppliedOffsets {
+    patch_control_offsets_with_zero(domains, control, gpc_offset_mhz, mem_offset_mhz, false)
+}
+
+/// Patches a `0x2080_9030` (`GET_CONTROL`, 1544 B) reply buffer in place for `0x2080_d031`,
+/// optionally allowing explicit `0` resets when `allow_zero` is `true` (runtime sysfs updates).
+///
+/// When `allow_zero` is `true`, a domain is only marked in `patched_mask` if its target clamped
+/// offset differs from the current delta already present in `control`, preventing redundant RPCs.
+#[inline(never)]
+pub fn patch_control_offsets_with_zero(
+    domains: &ProgDomains,
+    control: &mut [u8],
+    gpc_offset_mhz: i32,
+    mem_offset_mhz: i32,
+    allow_zero: bool,
+) -> AppliedOffsets {
     let mut out = AppliedOffsets::default();
     if control.len() < CONTROL_BYTES {
         return out;
     }
     let obj_mask = get::u32(control, 0).unwrap_or(0);
     let prog_mask = get::u32(control, 4).unwrap_or(0) & obj_mask;
-    if gpc_offset_mhz != 0 {
+    if allow_zero || gpc_offset_mhz != 0 {
         if let Some(gpc) = domains.gpc {
             let idx = usize::from(gpc.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
-                if khz != 0 {
-                    set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
+                let off = HEADER_BYTES + idx * CTRL_STRIDE + 0x08;
+                let cur = get::u32(control, off).unwrap_or(0) as i32;
+                if (allow_zero && cur != khz) || (!allow_zero && khz != 0) {
+                    set::u32(control, off, khz as u32);
                     out.gpc_khz = khz;
                     out.patched_mask |= 1;
                 }
             }
         }
     }
-    if mem_offset_mhz != 0 {
+    if allow_zero || mem_offset_mhz != 0 {
         if let Some(mclk) = domains.mclk {
             let idx = usize::from(mclk.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
-                if khz != 0 {
-                    set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
+                let off = HEADER_BYTES + idx * CTRL_STRIDE + 0x08;
+                let cur = get::u32(control, off).unwrap_or(0) as i32;
+                if (allow_zero && cur != khz) || (!allow_zero && khz != 0) {
+                    set::u32(control, off, khz as u32);
                     out.mclk_khz = khz;
                     out.patched_mask |= 2;
                 }
@@ -235,6 +256,18 @@ mod tests {
         // Must match exact observed NVML diff offsets: 0x0010 and 0x0040.
         assert_eq!(get::u32(&ctrl, 0x0010), Some(150_000));
         assert_eq!(get::u32(&ctrl, 0x0040), Some(250_000));
+
+        // Runtime reset back to (0, 0) with allow_zero=true zeroes both domains.
+        let reset = patch_control_offsets_with_zero(&domains, &mut ctrl, 0, 0, true);
+        assert_eq!(reset.gpc_khz, 0);
+        assert_eq!(reset.mclk_khz, 0);
+        assert_eq!(reset.patched_mask, 3);
+        assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
+        assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
+
+        // Second idempotent (0, 0) call sees no delta and skips redundant RPCs.
+        let noop = patch_control_offsets_with_zero(&domains, &mut ctrl, 0, 0, true);
+        assert_eq!(noop.patched_mask, 0);
     }
 
     #[test]

@@ -674,17 +674,41 @@ module_param(unlock_nvenc_sessions, bool, 0444);
 MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
 bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
 static bool disable_cuda_p2;
-module_param(disable_cuda_p2, bool, 0444);
-MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
-bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+module_param(disable_cuda_p2, bool, 0644);
+MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (runtime-writable via sysfs; default: 0)");
+bool nv_rs_disable_cuda_p2(void) { return READ_ONCE(disable_cuda_p2); }
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern int nv_rs_ga10x_apply_clk_offsets(void);
 static int gpc_clk_offset_mhz;
-module_param(gpc_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
-int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
 static int mem_clk_offset_mhz;
-module_param(mem_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
-int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
+static int nv_rs_clk_offset_set(const char *val, const struct kernel_param *kp)
+{
+    int *target = (int *)kp->arg;
+    int prev;
+    int parsed = 0;
+    int ret = kstrtoint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    nv_rs_rmapi_node_lock();
+    prev = READ_ONCE(*target);
+    WRITE_ONCE(*target, parsed);
+    ret = nv_rs_ga10x_apply_clk_offsets();
+    if (ret != 0)
+        WRITE_ONCE(*target, prev);
+    nv_rs_rmapi_node_unlock();
+    return ret;
+}
+static const struct kernel_param_ops nv_rs_clk_offset_ops = {
+    .set = nv_rs_clk_offset_set,
+    .get = param_get_int,
+};
+module_param_cb(gpc_clk_offset_mhz, &nv_rs_clk_offset_ops, &gpc_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
+module_param_cb(mem_clk_offset_mhz, &nv_rs_clk_offset_ops, &mem_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6/GDDR7), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");

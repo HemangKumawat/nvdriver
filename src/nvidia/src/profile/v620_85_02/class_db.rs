@@ -142,8 +142,680 @@ static AD102: [(u32, Eng); 132] = [
     (0xc36f, KernelFifo), // VOLTA_CHANNEL_GPFIFO_A
     (0xc361, Gpu), // VOLTA_USERMODE_A
 ];
+/// GB202.
+#[rustfmt::skip]
+static GB202: [(u32, Eng); 170] = [
+    (0x100, Gpu), // LOCK_STRESS_OBJECT
+    (0x101, Gpu), // LOCK_TEST_RELAXED_DUP_OBJECT
+    (0x2, Gpu), // NV01_CONTEXT_DMA
+    (0x80, Gpu), // NV01_DEVICE_0
+    (0x5, Gpu), // NV01_EVENT
+    (0x78, Gpu), // NV01_EVENT_KERNEL_CALLBACK
+    (0x7e, Gpu), // NV01_EVENT_KERNEL_CALLBACK_EX
+    (0x79, Gpu), // NV01_EVENT_OS_EVENT
+    (0x76, Gpu), // NV01_MEMORY_FRAMEBUFFER_CONSOLE
+    (0x81, Gpu), // NV01_MEMORY_LIST_SYSTEM
+    (0x3e, Gpu), // NV01_MEMORY_SYSTEM
+    (0x71, Gpu), // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+    (0x0, Gpu), // NV01_ROOT
+    (0x41, Gpu), // NV01_ROOT_CLIENT
+    (0x1, Gpu), // NV01_ROOT_NON_PRIV
+    (0x2080, Gpu), // NV20_SUBDEVICE_0
+    (0xc639, Gpu), // AMPERE_SMC_CONFIG_SESSION
+    (0xc638, Gpu), // AMPERE_SMC_EXEC_PARTITION_REF
+    (0xc640, Gpu), // AMPERE_SMC_MONITOR_SESSION
+    (0xc637, Gpu), // AMPERE_SMC_PARTITION_REF
+    (0xf, Gpu), // FABRIC_MANAGER_SESSION
+    (0x906f, Gpu), // GF100_CHANNEL_GPFIFO
+    (0x90cc, Gpu), // GF100_PROFILER
+    (0x83de, Gpu), // GT200_DEBUGGER
+    (0xc863, Gpu), // HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x90, Gpu), // KERNEL_GRAPHICS_CONTEXT
+    (0xb1cc, Gpu), // MAXWELL_PROFILER_CONTEXT
+    (0xb2cc, Gpu), // MAXWELL_PROFILER_DEVICE
+    (0xc763, Gpu), // MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x900e, Gpu), // MPS_COMPUTE
+    (0x20, Gpu), // NV0020_GPU_MANAGEMENT
+    (0x92, Gpu), // NV0092_RG_LINE_CALLBACK
+    (0x90ce, Gpu), // NV01_MEMORY_DEVICELESS
+    (0xb1, Gpu), // NV01_MEMORY_HW_RESOURCES
+    (0x82, Gpu), // NV01_MEMORY_LIST_FBMEM
+    (0x83, Gpu), // NV01_MEMORY_LIST_OBJECT
+    (0xc2, Gpu), // NV01_MEMORY_LOCAL_PHYSICAL
+    (0x3f, Gpu), // NV01_MEMORY_LOCAL_PRIVILEGED
+    (0x4, Gpu), // NV01_TIMER
+    (0x2081, Gpu), // NV2081_BINAPI
+    (0x2082, Gpu), // NV2082_BINAPI_PRIVILEGED
+    (0x208f, Gpu), // NV20_SUBDEVICE_DIAG
+    (0x30f1, Gpu), // NV30_GSYNC
+    (0xdb, Gpu), // NV40_DEBUG_BUFFER
+    (0x402c, Gpu), // NV40_I2C
+    (0x9010, Gpu), // NV9010_VBLANK_CALLBACK
+    (0xa0bc, Gpu), // NVENC_SW_SESSION
+    (0xa0bd, Gpu), // NVFBC_SW_SESSION
+    (0x50, Gpu), // NV_CE_UTILS
+    (0xcbca, Gpu), // NV_COUNTER_COLLECTION_UNIT
+    (0x90cd, Gpu), // NV_EVENT_BUFFER
+    (0xf1, Gpu), // NV_IMEX_SESSION
+    (0xe0, Gpu), // NV_MEMORY_EXPORT
+    (0xf8, Gpu), // NV_MEMORY_FABRIC
+    (0xfb, Gpu), // NV_MEMORY_FABRIC_IMPORTED_REF
+    (0xf9, Gpu), // NV_MEMORY_FABRIC_IMPORT_V2
+    (0xfe, Gpu), // NV_MEMORY_MAPPER
+    (0xfd, Gpu), // NV_MEMORY_MULTICAST_FABRIC
+    (0x77cc, Gpu), // NV_MNCC_SESSION
+    (0x90d0, Gpu), // NV_OPERATIONAL_EVENT_BUFFER_BIND
+    (0xda, Gpu), // NV_SEMAPHORE_SURFACE
+    (0xb0ce, Gpu), // PROFILER_CONTEXT_EVENT
+    (0xb0cd, Gpu), // PROFILER_DEVICE_EVENT
+    (0xcdcd, Gpu), // TRACE_DEVICE_EVENT
+    (0xc574, Gpu), // UVM_CHANNEL_RETAINER
+    (0xd0cd, Gpu), // WPPS_CONFIG_SESSION
+    (0xc365, Gr(0x1)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(0)
+    (0xc365, Gr(0x2)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(1)
+    (0xc365, Gr(0x3)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(2)
+    (0xc365, Gr(0x4)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(3)
+    (0xc56f, KernelFifo), // AMPERE_CHANNEL_GPFIFO_A
+    (0xc561, Gpu), // AMPERE_USERMODE_A
+    (0xce97, Gr(0x1)), // BLACKWELL_B, ENG_GR(0)
+    (0xce97, Gr(0x2)), // BLACKWELL_B, ENG_GR(1)
+    (0xce97, Gr(0x3)), // BLACKWELL_B, ENG_GR(2)
+    (0xce97, Gr(0x4)), // BLACKWELL_B, ENG_GR(3)
+    (0xc96f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_A
+    (0xca6f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_B
+    (0xcec0, Gr(0x1)), // BLACKWELL_COMPUTE_B, ENG_GR(0)
+    (0xcec0, Gr(0x2)), // BLACKWELL_COMPUTE_B, ENG_GR(1)
+    (0xcec0, Gr(0x3)), // BLACKWELL_COMPUTE_B, ENG_GR(2)
+    (0xcec0, Gr(0x4)), // BLACKWELL_COMPUTE_B, ENG_GR(3)
+    (0xcec0, Gr(0x5)), // BLACKWELL_COMPUTE_B, ENG_GR(4)
+    (0xcec0, Gr(0x6)), // BLACKWELL_COMPUTE_B, ENG_GR(5)
+    (0xcec0, Gr(0x7)), // BLACKWELL_COMPUTE_B, ENG_GR(6)
+    (0xcec0, Gr(0x8)), // BLACKWELL_COMPUTE_B, ENG_GR(7)
+    (0xcab5, Ce(0x9)), // BLACKWELL_DMA_COPY_B, ENG_CE(0)
+    (0xcab5, Ce(0xa)), // BLACKWELL_DMA_COPY_B, ENG_CE(1)
+    (0xcab5, Ce(0xb)), // BLACKWELL_DMA_COPY_B, ENG_CE(2)
+    (0xcab5, Ce(0xc)), // BLACKWELL_DMA_COPY_B, ENG_CE(3)
+    (0xcab5, Ce(0xd)), // BLACKWELL_DMA_COPY_B, ENG_CE(4)
+    (0xcab5, Ce(0xe)), // BLACKWELL_DMA_COPY_B, ENG_CE(5)
+    (0xcab5, Ce(0xf)), // BLACKWELL_DMA_COPY_B, ENG_CE(6)
+    (0xcab5, Ce(0x10)), // BLACKWELL_DMA_COPY_B, ENG_CE(7)
+    (0xcd40, Gr(0x1)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(0)
+    (0xcd40, Gr(0x2)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(1)
+    (0xcd40, Gr(0x3)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(2)
+    (0xcd40, Gr(0x4)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(3)
+    (0xc761, Gpu), // BLACKWELL_USERMODE_A
+    (0x9067, KernelFifo), // FERMI_CONTEXT_SHARE_A
+    (0x902d, Gr(0x1)), // FERMI_TWOD_A, ENG_GR(0)
+    (0x902d, Gr(0x2)), // FERMI_TWOD_A, ENG_GR(1)
+    (0x902d, Gr(0x3)), // FERMI_TWOD_A, ENG_GR(2)
+    (0x902d, Gr(0x4)), // FERMI_TWOD_A, ENG_GR(3)
+    (0x90f1, Dma), // FERMI_VASPACE_A
+    (0x844c, Bus), // G84_PERFBUFFER
+    (0x9072, Sw), // GF100_DISP_SW
+    (0x90ec, HdaCodec), // GF100_HDACODEC
+    (0x90e7, Gpu), // GF100_SUBDEVICE_INFOROM
+    (0x90e6, Gpu), // GF100_SUBDEVICE_MASTER
+    (0x9074, Sw), // GF100_TIMED_SEMAPHORE_SW
+    (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
+    (0xc076, Sw), // GP100_UVM_SW
+    (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
+    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xc661, Gpu), // HOPPER_USERMODE_A
+    (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
+    (0xa080, Gpu), // KEPLER_DEVICE_VGPU
+    (0x8f, Gr(0x1)), // KERNEL_WATCHDOG, ENG_GR(0)
+    (0x8f, Gr(0x2)), // KERNEL_WATCHDOG, ENG_GR(1)
+    (0x8f, Gr(0x3)), // KERNEL_WATCHDOG, ENG_GR(2)
+    (0x8f, Gr(0x4)), // KERNEL_WATCHDOG, ENG_GR(3)
+    (0x8f, Gr(0x5)), // KERNEL_WATCHDOG, ENG_GR(4)
+    (0x8f, Gr(0x6)), // KERNEL_WATCHDOG, ENG_GR(5)
+    (0x8f, Gr(0x7)), // KERNEL_WATCHDOG, ENG_GR(6)
+    (0x8f, Gr(0x8)), // KERNEL_WATCHDOG, ENG_GR(7)
+    (0xc369, Gr(0x1)), // MMU_FAULT_BUFFER, ENG_GR(0)
+    (0xc369, Gr(0x2)), // MMU_FAULT_BUFFER, ENG_GR(1)
+    (0xc369, Gr(0x3)), // MMU_FAULT_BUFFER, ENG_GR(2)
+    (0xc369, Gr(0x4)), // MMU_FAULT_BUFFER, ENG_GR(3)
+    (0x60, Gpu), // NV0060_SYNC_GPU_BOOST
+    (0x40, Sw), // NV01_MEMORY_LOCAL_USER
+    (0x70, Dma), // NV01_MEMORY_VIRTUAL
+    (0x73, KernelDisplay), // NV04_DISPLAY_COMMON
+    (0x7d, Sw), // NV04_SOFTWARE_TEST
+    (0x5080, Sw), // NV50_DEFERRED_API_CLASS
+    (0x50a0, Dma), // NV50_MEMORY_VIRTUAL
+    (0x503b, Bus), // NV50_P2P
+    (0x503c, Bus), // NV50_THIRD_PARTY_P2P
+    (0xa081, Gpu), // NVA081_VGPU_CONFIG
+    (0xa083, Gpu), // NVA083_GRID_DISPLAYLESS
+    (0xa084, Gpu), // NVA084_KERNEL_HOST_VGPU_DEVICE
+    (0xc372, KernelDisplay), // NVC372_DISPLAY_SW
+    (0xc77f, KernelDisplay), // NVC77F_ANY_CHANNEL_DMA
+    (0xca70, KernelDisplay), // NVCA70_DISPLAY
+    (0xca71, KernelDisplay), // NVCA71_DISP_SF_USER
+    (0xca73, KernelDisplay), // NVCA73_DISP_CAPABILITIES
+    (0xca7a, KernelDisplay), // NVCA7A_CURSOR_IMM_CHANNEL_PIO
+    (0xca7b, KernelDisplay), // NVCA7B_WINDOW_IMM_CHANNEL_DMA
+    (0xca7d, KernelDisplay), // NVCA7D_CORE_CHANNEL_DMA
+    (0xca7e, KernelDisplay), // NVCA7E_WINDOW_CHANNEL_DMA
+    (0xcfb0, Nvdec(0x13)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(0)
+    (0xcfb0, Nvdec(0x14)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(1)
+    (0xcfb0, Nvdec(0x15)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(2)
+    (0xcfb0, Nvdec(0x16)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(3)
+    (0xcfb7, Nvenc(0x1b)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(0)
+    (0xcfb7, Nvenc(0x1c)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(1)
+    (0xcfb7, Nvenc(0x1d)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(2)
+    (0xcfb7, Nvenc(0x3f)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(3)
+    (0xcfd1, Nvjpeg(0x2b)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(0)
+    (0xcfd1, Nvjpeg(0x2c)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(1)
+    (0xcfd1, Nvjpeg(0x2d)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(2)
+    (0xcfd1, Nvjpeg(0x2e)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(3)
+    (0xcffa, Ofa(0x33)), // NVCFFA_VIDEO_OFA, ENG_OFA(0)
+    (0xcb33, ConfCompute), // NV_CONFIDENTIAL_COMPUTE
+    (0xde, Gpu), // RM_USER_SHARED_DATA
+    (0xc46f, KernelFifo), // TURING_CHANNEL_GPFIFO_A
+    (0xc461, Gpu), // TURING_USERMODE_A
+    (0xc36f, KernelFifo), // VOLTA_CHANNEL_GPFIFO_A
+    (0xc361, Gpu), // VOLTA_USERMODE_A
+];
+/// GB203.
+#[rustfmt::skip]
+static GB203: [(u32, Eng); 165] = [
+    (0x100, Gpu), // LOCK_STRESS_OBJECT
+    (0x101, Gpu), // LOCK_TEST_RELAXED_DUP_OBJECT
+    (0x2, Gpu), // NV01_CONTEXT_DMA
+    (0x80, Gpu), // NV01_DEVICE_0
+    (0x5, Gpu), // NV01_EVENT
+    (0x78, Gpu), // NV01_EVENT_KERNEL_CALLBACK
+    (0x7e, Gpu), // NV01_EVENT_KERNEL_CALLBACK_EX
+    (0x79, Gpu), // NV01_EVENT_OS_EVENT
+    (0x76, Gpu), // NV01_MEMORY_FRAMEBUFFER_CONSOLE
+    (0x81, Gpu), // NV01_MEMORY_LIST_SYSTEM
+    (0x3e, Gpu), // NV01_MEMORY_SYSTEM
+    (0x71, Gpu), // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+    (0x0, Gpu), // NV01_ROOT
+    (0x41, Gpu), // NV01_ROOT_CLIENT
+    (0x1, Gpu), // NV01_ROOT_NON_PRIV
+    (0x2080, Gpu), // NV20_SUBDEVICE_0
+    (0xc639, Gpu), // AMPERE_SMC_CONFIG_SESSION
+    (0xc638, Gpu), // AMPERE_SMC_EXEC_PARTITION_REF
+    (0xc640, Gpu), // AMPERE_SMC_MONITOR_SESSION
+    (0xc637, Gpu), // AMPERE_SMC_PARTITION_REF
+    (0xf, Gpu), // FABRIC_MANAGER_SESSION
+    (0x906f, Gpu), // GF100_CHANNEL_GPFIFO
+    (0x90cc, Gpu), // GF100_PROFILER
+    (0x83de, Gpu), // GT200_DEBUGGER
+    (0xc863, Gpu), // HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x90, Gpu), // KERNEL_GRAPHICS_CONTEXT
+    (0xb1cc, Gpu), // MAXWELL_PROFILER_CONTEXT
+    (0xb2cc, Gpu), // MAXWELL_PROFILER_DEVICE
+    (0xc763, Gpu), // MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x900e, Gpu), // MPS_COMPUTE
+    (0x20, Gpu), // NV0020_GPU_MANAGEMENT
+    (0x92, Gpu), // NV0092_RG_LINE_CALLBACK
+    (0x90ce, Gpu), // NV01_MEMORY_DEVICELESS
+    (0xb1, Gpu), // NV01_MEMORY_HW_RESOURCES
+    (0x82, Gpu), // NV01_MEMORY_LIST_FBMEM
+    (0x83, Gpu), // NV01_MEMORY_LIST_OBJECT
+    (0xc2, Gpu), // NV01_MEMORY_LOCAL_PHYSICAL
+    (0x3f, Gpu), // NV01_MEMORY_LOCAL_PRIVILEGED
+    (0x4, Gpu), // NV01_TIMER
+    (0x2081, Gpu), // NV2081_BINAPI
+    (0x2082, Gpu), // NV2082_BINAPI_PRIVILEGED
+    (0x208f, Gpu), // NV20_SUBDEVICE_DIAG
+    (0x30f1, Gpu), // NV30_GSYNC
+    (0xdb, Gpu), // NV40_DEBUG_BUFFER
+    (0x402c, Gpu), // NV40_I2C
+    (0x9010, Gpu), // NV9010_VBLANK_CALLBACK
+    (0xa0bc, Gpu), // NVENC_SW_SESSION
+    (0xa0bd, Gpu), // NVFBC_SW_SESSION
+    (0x50, Gpu), // NV_CE_UTILS
+    (0xcbca, Gpu), // NV_COUNTER_COLLECTION_UNIT
+    (0x90cd, Gpu), // NV_EVENT_BUFFER
+    (0xf1, Gpu), // NV_IMEX_SESSION
+    (0xe0, Gpu), // NV_MEMORY_EXPORT
+    (0xf8, Gpu), // NV_MEMORY_FABRIC
+    (0xfb, Gpu), // NV_MEMORY_FABRIC_IMPORTED_REF
+    (0xf9, Gpu), // NV_MEMORY_FABRIC_IMPORT_V2
+    (0xfe, Gpu), // NV_MEMORY_MAPPER
+    (0xfd, Gpu), // NV_MEMORY_MULTICAST_FABRIC
+    (0x77cc, Gpu), // NV_MNCC_SESSION
+    (0x90d0, Gpu), // NV_OPERATIONAL_EVENT_BUFFER_BIND
+    (0xda, Gpu), // NV_SEMAPHORE_SURFACE
+    (0xb0ce, Gpu), // PROFILER_CONTEXT_EVENT
+    (0xb0cd, Gpu), // PROFILER_DEVICE_EVENT
+    (0xcdcd, Gpu), // TRACE_DEVICE_EVENT
+    (0xc574, Gpu), // UVM_CHANNEL_RETAINER
+    (0xd0cd, Gpu), // WPPS_CONFIG_SESSION
+    (0xc365, Gr(0x1)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(0)
+    (0xc365, Gr(0x2)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(1)
+    (0xc365, Gr(0x3)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(2)
+    (0xc365, Gr(0x4)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(3)
+    (0xc56f, KernelFifo), // AMPERE_CHANNEL_GPFIFO_A
+    (0xc561, Gpu), // AMPERE_USERMODE_A
+    (0xce97, Gr(0x1)), // BLACKWELL_B, ENG_GR(0)
+    (0xce97, Gr(0x2)), // BLACKWELL_B, ENG_GR(1)
+    (0xce97, Gr(0x3)), // BLACKWELL_B, ENG_GR(2)
+    (0xce97, Gr(0x4)), // BLACKWELL_B, ENG_GR(3)
+    (0xc96f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_A
+    (0xca6f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_B
+    (0xcec0, Gr(0x1)), // BLACKWELL_COMPUTE_B, ENG_GR(0)
+    (0xcec0, Gr(0x2)), // BLACKWELL_COMPUTE_B, ENG_GR(1)
+    (0xcec0, Gr(0x3)), // BLACKWELL_COMPUTE_B, ENG_GR(2)
+    (0xcec0, Gr(0x4)), // BLACKWELL_COMPUTE_B, ENG_GR(3)
+    (0xcec0, Gr(0x5)), // BLACKWELL_COMPUTE_B, ENG_GR(4)
+    (0xcec0, Gr(0x6)), // BLACKWELL_COMPUTE_B, ENG_GR(5)
+    (0xcec0, Gr(0x7)), // BLACKWELL_COMPUTE_B, ENG_GR(6)
+    (0xcec0, Gr(0x8)), // BLACKWELL_COMPUTE_B, ENG_GR(7)
+    (0xcab5, Ce(0x9)), // BLACKWELL_DMA_COPY_B, ENG_CE(0)
+    (0xcab5, Ce(0xa)), // BLACKWELL_DMA_COPY_B, ENG_CE(1)
+    (0xcab5, Ce(0xb)), // BLACKWELL_DMA_COPY_B, ENG_CE(2)
+    (0xcab5, Ce(0xc)), // BLACKWELL_DMA_COPY_B, ENG_CE(3)
+    (0xcab5, Ce(0xd)), // BLACKWELL_DMA_COPY_B, ENG_CE(4)
+    (0xcab5, Ce(0xe)), // BLACKWELL_DMA_COPY_B, ENG_CE(5)
+    (0xcab5, Ce(0xf)), // BLACKWELL_DMA_COPY_B, ENG_CE(6)
+    (0xcab5, Ce(0x10)), // BLACKWELL_DMA_COPY_B, ENG_CE(7)
+    (0xcd40, Gr(0x1)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(0)
+    (0xcd40, Gr(0x2)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(1)
+    (0xcd40, Gr(0x3)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(2)
+    (0xcd40, Gr(0x4)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(3)
+    (0xc761, Gpu), // BLACKWELL_USERMODE_A
+    (0x9067, KernelFifo), // FERMI_CONTEXT_SHARE_A
+    (0x902d, Gr(0x1)), // FERMI_TWOD_A, ENG_GR(0)
+    (0x902d, Gr(0x2)), // FERMI_TWOD_A, ENG_GR(1)
+    (0x902d, Gr(0x3)), // FERMI_TWOD_A, ENG_GR(2)
+    (0x902d, Gr(0x4)), // FERMI_TWOD_A, ENG_GR(3)
+    (0x90f1, Dma), // FERMI_VASPACE_A
+    (0x844c, Bus), // G84_PERFBUFFER
+    (0x9072, Sw), // GF100_DISP_SW
+    (0x90ec, HdaCodec), // GF100_HDACODEC
+    (0x90e7, Gpu), // GF100_SUBDEVICE_INFOROM
+    (0x90e6, Gpu), // GF100_SUBDEVICE_MASTER
+    (0x9074, Sw), // GF100_TIMED_SEMAPHORE_SW
+    (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
+    (0xc076, Sw), // GP100_UVM_SW
+    (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
+    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xc661, Gpu), // HOPPER_USERMODE_A
+    (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
+    (0xa080, Gpu), // KEPLER_DEVICE_VGPU
+    (0x8f, Gr(0x1)), // KERNEL_WATCHDOG, ENG_GR(0)
+    (0x8f, Gr(0x2)), // KERNEL_WATCHDOG, ENG_GR(1)
+    (0x8f, Gr(0x3)), // KERNEL_WATCHDOG, ENG_GR(2)
+    (0x8f, Gr(0x4)), // KERNEL_WATCHDOG, ENG_GR(3)
+    (0x8f, Gr(0x5)), // KERNEL_WATCHDOG, ENG_GR(4)
+    (0x8f, Gr(0x6)), // KERNEL_WATCHDOG, ENG_GR(5)
+    (0x8f, Gr(0x7)), // KERNEL_WATCHDOG, ENG_GR(6)
+    (0x8f, Gr(0x8)), // KERNEL_WATCHDOG, ENG_GR(7)
+    (0xc369, Gr(0x1)), // MMU_FAULT_BUFFER, ENG_GR(0)
+    (0xc369, Gr(0x2)), // MMU_FAULT_BUFFER, ENG_GR(1)
+    (0xc369, Gr(0x3)), // MMU_FAULT_BUFFER, ENG_GR(2)
+    (0xc369, Gr(0x4)), // MMU_FAULT_BUFFER, ENG_GR(3)
+    (0x60, Gpu), // NV0060_SYNC_GPU_BOOST
+    (0x40, Sw), // NV01_MEMORY_LOCAL_USER
+    (0x70, Dma), // NV01_MEMORY_VIRTUAL
+    (0x73, KernelDisplay), // NV04_DISPLAY_COMMON
+    (0x7d, Sw), // NV04_SOFTWARE_TEST
+    (0x5080, Sw), // NV50_DEFERRED_API_CLASS
+    (0x50a0, Dma), // NV50_MEMORY_VIRTUAL
+    (0x503b, Bus), // NV50_P2P
+    (0x503c, Bus), // NV50_THIRD_PARTY_P2P
+    (0xa081, Gpu), // NVA081_VGPU_CONFIG
+    (0xa083, Gpu), // NVA083_GRID_DISPLAYLESS
+    (0xa084, Gpu), // NVA084_KERNEL_HOST_VGPU_DEVICE
+    (0xc372, KernelDisplay), // NVC372_DISPLAY_SW
+    (0xc77f, KernelDisplay), // NVC77F_ANY_CHANNEL_DMA
+    (0xca70, KernelDisplay), // NVCA70_DISPLAY
+    (0xca71, KernelDisplay), // NVCA71_DISP_SF_USER
+    (0xca73, KernelDisplay), // NVCA73_DISP_CAPABILITIES
+    (0xca7a, KernelDisplay), // NVCA7A_CURSOR_IMM_CHANNEL_PIO
+    (0xca7b, KernelDisplay), // NVCA7B_WINDOW_IMM_CHANNEL_DMA
+    (0xca7d, KernelDisplay), // NVCA7D_CORE_CHANNEL_DMA
+    (0xca7e, KernelDisplay), // NVCA7E_WINDOW_CHANNEL_DMA
+    (0xcfb0, Nvdec(0x13)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(0)
+    (0xcfb0, Nvdec(0x14)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(1)
+    (0xcfb0, Nvdec(0x15)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(2)
+    (0xcfb7, Nvenc(0x1b)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(0)
+    (0xcfb7, Nvenc(0x1c)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(1)
+    (0xcfd1, Nvjpeg(0x2b)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(0)
+    (0xcfd1, Nvjpeg(0x2c)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(1)
+    (0xcffa, Ofa(0x33)), // NVCFFA_VIDEO_OFA, ENG_OFA(0)
+    (0xcb33, ConfCompute), // NV_CONFIDENTIAL_COMPUTE
+    (0xde, Gpu), // RM_USER_SHARED_DATA
+    (0xc46f, KernelFifo), // TURING_CHANNEL_GPFIFO_A
+    (0xc461, Gpu), // TURING_USERMODE_A
+    (0xc36f, KernelFifo), // VOLTA_CHANNEL_GPFIFO_A
+    (0xc361, Gpu), // VOLTA_USERMODE_A
+];
+/// GB205, GB206.
+#[rustfmt::skip]
+static GB205: [(u32, Eng); 161] = [
+    (0x100, Gpu), // LOCK_STRESS_OBJECT
+    (0x101, Gpu), // LOCK_TEST_RELAXED_DUP_OBJECT
+    (0x2, Gpu), // NV01_CONTEXT_DMA
+    (0x80, Gpu), // NV01_DEVICE_0
+    (0x5, Gpu), // NV01_EVENT
+    (0x78, Gpu), // NV01_EVENT_KERNEL_CALLBACK
+    (0x7e, Gpu), // NV01_EVENT_KERNEL_CALLBACK_EX
+    (0x79, Gpu), // NV01_EVENT_OS_EVENT
+    (0x76, Gpu), // NV01_MEMORY_FRAMEBUFFER_CONSOLE
+    (0x81, Gpu), // NV01_MEMORY_LIST_SYSTEM
+    (0x3e, Gpu), // NV01_MEMORY_SYSTEM
+    (0x71, Gpu), // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+    (0x0, Gpu), // NV01_ROOT
+    (0x41, Gpu), // NV01_ROOT_CLIENT
+    (0x1, Gpu), // NV01_ROOT_NON_PRIV
+    (0x2080, Gpu), // NV20_SUBDEVICE_0
+    (0xc639, Gpu), // AMPERE_SMC_CONFIG_SESSION
+    (0xc638, Gpu), // AMPERE_SMC_EXEC_PARTITION_REF
+    (0xc640, Gpu), // AMPERE_SMC_MONITOR_SESSION
+    (0xc637, Gpu), // AMPERE_SMC_PARTITION_REF
+    (0xf, Gpu), // FABRIC_MANAGER_SESSION
+    (0x906f, Gpu), // GF100_CHANNEL_GPFIFO
+    (0x90cc, Gpu), // GF100_PROFILER
+    (0x83de, Gpu), // GT200_DEBUGGER
+    (0xc863, Gpu), // HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x90, Gpu), // KERNEL_GRAPHICS_CONTEXT
+    (0xb1cc, Gpu), // MAXWELL_PROFILER_CONTEXT
+    (0xb2cc, Gpu), // MAXWELL_PROFILER_DEVICE
+    (0xc763, Gpu), // MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x900e, Gpu), // MPS_COMPUTE
+    (0x20, Gpu), // NV0020_GPU_MANAGEMENT
+    (0x92, Gpu), // NV0092_RG_LINE_CALLBACK
+    (0x90ce, Gpu), // NV01_MEMORY_DEVICELESS
+    (0xb1, Gpu), // NV01_MEMORY_HW_RESOURCES
+    (0x82, Gpu), // NV01_MEMORY_LIST_FBMEM
+    (0x83, Gpu), // NV01_MEMORY_LIST_OBJECT
+    (0xc2, Gpu), // NV01_MEMORY_LOCAL_PHYSICAL
+    (0x3f, Gpu), // NV01_MEMORY_LOCAL_PRIVILEGED
+    (0x4, Gpu), // NV01_TIMER
+    (0x2081, Gpu), // NV2081_BINAPI
+    (0x2082, Gpu), // NV2082_BINAPI_PRIVILEGED
+    (0x208f, Gpu), // NV20_SUBDEVICE_DIAG
+    (0x30f1, Gpu), // NV30_GSYNC
+    (0xdb, Gpu), // NV40_DEBUG_BUFFER
+    (0x402c, Gpu), // NV40_I2C
+    (0x9010, Gpu), // NV9010_VBLANK_CALLBACK
+    (0xa0bc, Gpu), // NVENC_SW_SESSION
+    (0xa0bd, Gpu), // NVFBC_SW_SESSION
+    (0x50, Gpu), // NV_CE_UTILS
+    (0xcbca, Gpu), // NV_COUNTER_COLLECTION_UNIT
+    (0x90cd, Gpu), // NV_EVENT_BUFFER
+    (0xf1, Gpu), // NV_IMEX_SESSION
+    (0xe0, Gpu), // NV_MEMORY_EXPORT
+    (0xf8, Gpu), // NV_MEMORY_FABRIC
+    (0xfb, Gpu), // NV_MEMORY_FABRIC_IMPORTED_REF
+    (0xf9, Gpu), // NV_MEMORY_FABRIC_IMPORT_V2
+    (0xfe, Gpu), // NV_MEMORY_MAPPER
+    (0xfd, Gpu), // NV_MEMORY_MULTICAST_FABRIC
+    (0x77cc, Gpu), // NV_MNCC_SESSION
+    (0x90d0, Gpu), // NV_OPERATIONAL_EVENT_BUFFER_BIND
+    (0xda, Gpu), // NV_SEMAPHORE_SURFACE
+    (0xb0ce, Gpu), // PROFILER_CONTEXT_EVENT
+    (0xb0cd, Gpu), // PROFILER_DEVICE_EVENT
+    (0xcdcd, Gpu), // TRACE_DEVICE_EVENT
+    (0xc574, Gpu), // UVM_CHANNEL_RETAINER
+    (0xd0cd, Gpu), // WPPS_CONFIG_SESSION
+    (0xc365, Gr(0x1)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(0)
+    (0xc365, Gr(0x2)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(1)
+    (0xc365, Gr(0x3)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(2)
+    (0xc365, Gr(0x4)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(3)
+    (0xc56f, KernelFifo), // AMPERE_CHANNEL_GPFIFO_A
+    (0xc561, Gpu), // AMPERE_USERMODE_A
+    (0xce97, Gr(0x1)), // BLACKWELL_B, ENG_GR(0)
+    (0xce97, Gr(0x2)), // BLACKWELL_B, ENG_GR(1)
+    (0xce97, Gr(0x3)), // BLACKWELL_B, ENG_GR(2)
+    (0xce97, Gr(0x4)), // BLACKWELL_B, ENG_GR(3)
+    (0xc96f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_A
+    (0xca6f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_B
+    (0xcec0, Gr(0x1)), // BLACKWELL_COMPUTE_B, ENG_GR(0)
+    (0xcec0, Gr(0x2)), // BLACKWELL_COMPUTE_B, ENG_GR(1)
+    (0xcec0, Gr(0x3)), // BLACKWELL_COMPUTE_B, ENG_GR(2)
+    (0xcec0, Gr(0x4)), // BLACKWELL_COMPUTE_B, ENG_GR(3)
+    (0xcec0, Gr(0x5)), // BLACKWELL_COMPUTE_B, ENG_GR(4)
+    (0xcec0, Gr(0x6)), // BLACKWELL_COMPUTE_B, ENG_GR(5)
+    (0xcec0, Gr(0x7)), // BLACKWELL_COMPUTE_B, ENG_GR(6)
+    (0xcec0, Gr(0x8)), // BLACKWELL_COMPUTE_B, ENG_GR(7)
+    (0xcab5, Ce(0x9)), // BLACKWELL_DMA_COPY_B, ENG_CE(0)
+    (0xcab5, Ce(0xa)), // BLACKWELL_DMA_COPY_B, ENG_CE(1)
+    (0xcab5, Ce(0xb)), // BLACKWELL_DMA_COPY_B, ENG_CE(2)
+    (0xcab5, Ce(0xc)), // BLACKWELL_DMA_COPY_B, ENG_CE(3)
+    (0xcab5, Ce(0xd)), // BLACKWELL_DMA_COPY_B, ENG_CE(4)
+    (0xcab5, Ce(0xe)), // BLACKWELL_DMA_COPY_B, ENG_CE(5)
+    (0xcab5, Ce(0xf)), // BLACKWELL_DMA_COPY_B, ENG_CE(6)
+    (0xcab5, Ce(0x10)), // BLACKWELL_DMA_COPY_B, ENG_CE(7)
+    (0xcd40, Gr(0x1)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(0)
+    (0xcd40, Gr(0x2)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(1)
+    (0xcd40, Gr(0x3)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(2)
+    (0xcd40, Gr(0x4)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(3)
+    (0xc761, Gpu), // BLACKWELL_USERMODE_A
+    (0x9067, KernelFifo), // FERMI_CONTEXT_SHARE_A
+    (0x902d, Gr(0x1)), // FERMI_TWOD_A, ENG_GR(0)
+    (0x902d, Gr(0x2)), // FERMI_TWOD_A, ENG_GR(1)
+    (0x902d, Gr(0x3)), // FERMI_TWOD_A, ENG_GR(2)
+    (0x902d, Gr(0x4)), // FERMI_TWOD_A, ENG_GR(3)
+    (0x90f1, Dma), // FERMI_VASPACE_A
+    (0x844c, Bus), // G84_PERFBUFFER
+    (0x9072, Sw), // GF100_DISP_SW
+    (0x90ec, HdaCodec), // GF100_HDACODEC
+    (0x90e7, Gpu), // GF100_SUBDEVICE_INFOROM
+    (0x90e6, Gpu), // GF100_SUBDEVICE_MASTER
+    (0x9074, Sw), // GF100_TIMED_SEMAPHORE_SW
+    (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
+    (0xc076, Sw), // GP100_UVM_SW
+    (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
+    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xc661, Gpu), // HOPPER_USERMODE_A
+    (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
+    (0xa080, Gpu), // KEPLER_DEVICE_VGPU
+    (0x8f, Gr(0x1)), // KERNEL_WATCHDOG, ENG_GR(0)
+    (0x8f, Gr(0x2)), // KERNEL_WATCHDOG, ENG_GR(1)
+    (0x8f, Gr(0x3)), // KERNEL_WATCHDOG, ENG_GR(2)
+    (0x8f, Gr(0x4)), // KERNEL_WATCHDOG, ENG_GR(3)
+    (0x8f, Gr(0x5)), // KERNEL_WATCHDOG, ENG_GR(4)
+    (0x8f, Gr(0x6)), // KERNEL_WATCHDOG, ENG_GR(5)
+    (0x8f, Gr(0x7)), // KERNEL_WATCHDOG, ENG_GR(6)
+    (0x8f, Gr(0x8)), // KERNEL_WATCHDOG, ENG_GR(7)
+    (0xc369, Gr(0x1)), // MMU_FAULT_BUFFER, ENG_GR(0)
+    (0xc369, Gr(0x2)), // MMU_FAULT_BUFFER, ENG_GR(1)
+    (0xc369, Gr(0x3)), // MMU_FAULT_BUFFER, ENG_GR(2)
+    (0xc369, Gr(0x4)), // MMU_FAULT_BUFFER, ENG_GR(3)
+    (0x60, Gpu), // NV0060_SYNC_GPU_BOOST
+    (0x40, Sw), // NV01_MEMORY_LOCAL_USER
+    (0x70, Dma), // NV01_MEMORY_VIRTUAL
+    (0x73, KernelDisplay), // NV04_DISPLAY_COMMON
+    (0x7d, Sw), // NV04_SOFTWARE_TEST
+    (0x5080, Sw), // NV50_DEFERRED_API_CLASS
+    (0x50a0, Dma), // NV50_MEMORY_VIRTUAL
+    (0x503b, Bus), // NV50_P2P
+    (0x503c, Bus), // NV50_THIRD_PARTY_P2P
+    (0xa081, Gpu), // NVA081_VGPU_CONFIG
+    (0xa083, Gpu), // NVA083_GRID_DISPLAYLESS
+    (0xa084, Gpu), // NVA084_KERNEL_HOST_VGPU_DEVICE
+    (0xc372, KernelDisplay), // NVC372_DISPLAY_SW
+    (0xc77f, KernelDisplay), // NVC77F_ANY_CHANNEL_DMA
+    (0xca70, KernelDisplay), // NVCA70_DISPLAY
+    (0xca71, KernelDisplay), // NVCA71_DISP_SF_USER
+    (0xca73, KernelDisplay), // NVCA73_DISP_CAPABILITIES
+    (0xca7a, KernelDisplay), // NVCA7A_CURSOR_IMM_CHANNEL_PIO
+    (0xca7b, KernelDisplay), // NVCA7B_WINDOW_IMM_CHANNEL_DMA
+    (0xca7d, KernelDisplay), // NVCA7D_CORE_CHANNEL_DMA
+    (0xca7e, KernelDisplay), // NVCA7E_WINDOW_CHANNEL_DMA
+    (0xcfb0, Nvdec(0x13)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(0)
+    (0xcfb7, Nvenc(0x1b)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(0)
+    (0xcfd1, Nvjpeg(0x2b)), // NVCFD1_VIDEO_NVJPG, ENG_NVJPEG(0)
+    (0xcffa, Ofa(0x33)), // NVCFFA_VIDEO_OFA, ENG_OFA(0)
+    (0xcb33, ConfCompute), // NV_CONFIDENTIAL_COMPUTE
+    (0xde, Gpu), // RM_USER_SHARED_DATA
+    (0xc46f, KernelFifo), // TURING_CHANNEL_GPFIFO_A
+    (0xc461, Gpu), // TURING_USERMODE_A
+    (0xc36f, KernelFifo), // VOLTA_CHANNEL_GPFIFO_A
+    (0xc361, Gpu), // VOLTA_USERMODE_A
+];
+/// GB207.
+#[rustfmt::skip]
+static GB207: [(u32, Eng); 160] = [
+    (0x100, Gpu), // LOCK_STRESS_OBJECT
+    (0x101, Gpu), // LOCK_TEST_RELAXED_DUP_OBJECT
+    (0x2, Gpu), // NV01_CONTEXT_DMA
+    (0x80, Gpu), // NV01_DEVICE_0
+    (0x5, Gpu), // NV01_EVENT
+    (0x78, Gpu), // NV01_EVENT_KERNEL_CALLBACK
+    (0x7e, Gpu), // NV01_EVENT_KERNEL_CALLBACK_EX
+    (0x79, Gpu), // NV01_EVENT_OS_EVENT
+    (0x76, Gpu), // NV01_MEMORY_FRAMEBUFFER_CONSOLE
+    (0x81, Gpu), // NV01_MEMORY_LIST_SYSTEM
+    (0x3e, Gpu), // NV01_MEMORY_SYSTEM
+    (0x71, Gpu), // NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+    (0x0, Gpu), // NV01_ROOT
+    (0x41, Gpu), // NV01_ROOT_CLIENT
+    (0x1, Gpu), // NV01_ROOT_NON_PRIV
+    (0x2080, Gpu), // NV20_SUBDEVICE_0
+    (0xc639, Gpu), // AMPERE_SMC_CONFIG_SESSION
+    (0xc638, Gpu), // AMPERE_SMC_EXEC_PARTITION_REF
+    (0xc640, Gpu), // AMPERE_SMC_MONITOR_SESSION
+    (0xc637, Gpu), // AMPERE_SMC_PARTITION_REF
+    (0xf, Gpu), // FABRIC_MANAGER_SESSION
+    (0x906f, Gpu), // GF100_CHANNEL_GPFIFO
+    (0x90cc, Gpu), // GF100_PROFILER
+    (0x83de, Gpu), // GT200_DEBUGGER
+    (0xc863, Gpu), // HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x90, Gpu), // KERNEL_GRAPHICS_CONTEXT
+    (0xb1cc, Gpu), // MAXWELL_PROFILER_CONTEXT
+    (0xb2cc, Gpu), // MAXWELL_PROFILER_DEVICE
+    (0xc763, Gpu), // MMU_VIDMEM_ACCESS_BIT_BUFFER
+    (0x900e, Gpu), // MPS_COMPUTE
+    (0x20, Gpu), // NV0020_GPU_MANAGEMENT
+    (0x92, Gpu), // NV0092_RG_LINE_CALLBACK
+    (0x90ce, Gpu), // NV01_MEMORY_DEVICELESS
+    (0xb1, Gpu), // NV01_MEMORY_HW_RESOURCES
+    (0x82, Gpu), // NV01_MEMORY_LIST_FBMEM
+    (0x83, Gpu), // NV01_MEMORY_LIST_OBJECT
+    (0xc2, Gpu), // NV01_MEMORY_LOCAL_PHYSICAL
+    (0x3f, Gpu), // NV01_MEMORY_LOCAL_PRIVILEGED
+    (0x4, Gpu), // NV01_TIMER
+    (0x2081, Gpu), // NV2081_BINAPI
+    (0x2082, Gpu), // NV2082_BINAPI_PRIVILEGED
+    (0x208f, Gpu), // NV20_SUBDEVICE_DIAG
+    (0x30f1, Gpu), // NV30_GSYNC
+    (0xdb, Gpu), // NV40_DEBUG_BUFFER
+    (0x402c, Gpu), // NV40_I2C
+    (0x9010, Gpu), // NV9010_VBLANK_CALLBACK
+    (0xa0bc, Gpu), // NVENC_SW_SESSION
+    (0xa0bd, Gpu), // NVFBC_SW_SESSION
+    (0x50, Gpu), // NV_CE_UTILS
+    (0xcbca, Gpu), // NV_COUNTER_COLLECTION_UNIT
+    (0x90cd, Gpu), // NV_EVENT_BUFFER
+    (0xf1, Gpu), // NV_IMEX_SESSION
+    (0xe0, Gpu), // NV_MEMORY_EXPORT
+    (0xf8, Gpu), // NV_MEMORY_FABRIC
+    (0xfb, Gpu), // NV_MEMORY_FABRIC_IMPORTED_REF
+    (0xf9, Gpu), // NV_MEMORY_FABRIC_IMPORT_V2
+    (0xfe, Gpu), // NV_MEMORY_MAPPER
+    (0xfd, Gpu), // NV_MEMORY_MULTICAST_FABRIC
+    (0x77cc, Gpu), // NV_MNCC_SESSION
+    (0x90d0, Gpu), // NV_OPERATIONAL_EVENT_BUFFER_BIND
+    (0xda, Gpu), // NV_SEMAPHORE_SURFACE
+    (0xb0ce, Gpu), // PROFILER_CONTEXT_EVENT
+    (0xb0cd, Gpu), // PROFILER_DEVICE_EVENT
+    (0xcdcd, Gpu), // TRACE_DEVICE_EVENT
+    (0xc574, Gpu), // UVM_CHANNEL_RETAINER
+    (0xd0cd, Gpu), // WPPS_CONFIG_SESSION
+    (0xc365, Gr(0x1)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(0)
+    (0xc365, Gr(0x2)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(1)
+    (0xc365, Gr(0x3)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(2)
+    (0xc365, Gr(0x4)), // ACCESS_COUNTER_NOTIFY_BUFFER, ENG_GR(3)
+    (0xc56f, KernelFifo), // AMPERE_CHANNEL_GPFIFO_A
+    (0xc561, Gpu), // AMPERE_USERMODE_A
+    (0xce97, Gr(0x1)), // BLACKWELL_B, ENG_GR(0)
+    (0xce97, Gr(0x2)), // BLACKWELL_B, ENG_GR(1)
+    (0xce97, Gr(0x3)), // BLACKWELL_B, ENG_GR(2)
+    (0xce97, Gr(0x4)), // BLACKWELL_B, ENG_GR(3)
+    (0xc96f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_A
+    (0xca6f, KernelFifo), // BLACKWELL_CHANNEL_GPFIFO_B
+    (0xcec0, Gr(0x1)), // BLACKWELL_COMPUTE_B, ENG_GR(0)
+    (0xcec0, Gr(0x2)), // BLACKWELL_COMPUTE_B, ENG_GR(1)
+    (0xcec0, Gr(0x3)), // BLACKWELL_COMPUTE_B, ENG_GR(2)
+    (0xcec0, Gr(0x4)), // BLACKWELL_COMPUTE_B, ENG_GR(3)
+    (0xcec0, Gr(0x5)), // BLACKWELL_COMPUTE_B, ENG_GR(4)
+    (0xcec0, Gr(0x6)), // BLACKWELL_COMPUTE_B, ENG_GR(5)
+    (0xcec0, Gr(0x7)), // BLACKWELL_COMPUTE_B, ENG_GR(6)
+    (0xcec0, Gr(0x8)), // BLACKWELL_COMPUTE_B, ENG_GR(7)
+    (0xcab5, Ce(0x9)), // BLACKWELL_DMA_COPY_B, ENG_CE(0)
+    (0xcab5, Ce(0xa)), // BLACKWELL_DMA_COPY_B, ENG_CE(1)
+    (0xcab5, Ce(0xb)), // BLACKWELL_DMA_COPY_B, ENG_CE(2)
+    (0xcab5, Ce(0xc)), // BLACKWELL_DMA_COPY_B, ENG_CE(3)
+    (0xcab5, Ce(0xd)), // BLACKWELL_DMA_COPY_B, ENG_CE(4)
+    (0xcab5, Ce(0xe)), // BLACKWELL_DMA_COPY_B, ENG_CE(5)
+    (0xcab5, Ce(0xf)), // BLACKWELL_DMA_COPY_B, ENG_CE(6)
+    (0xcab5, Ce(0x10)), // BLACKWELL_DMA_COPY_B, ENG_CE(7)
+    (0xcd40, Gr(0x1)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(0)
+    (0xcd40, Gr(0x2)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(1)
+    (0xcd40, Gr(0x3)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(2)
+    (0xcd40, Gr(0x4)), // BLACKWELL_INLINE_TO_MEMORY_A, ENG_GR(3)
+    (0xc761, Gpu), // BLACKWELL_USERMODE_A
+    (0x9067, KernelFifo), // FERMI_CONTEXT_SHARE_A
+    (0x902d, Gr(0x1)), // FERMI_TWOD_A, ENG_GR(0)
+    (0x902d, Gr(0x2)), // FERMI_TWOD_A, ENG_GR(1)
+    (0x902d, Gr(0x3)), // FERMI_TWOD_A, ENG_GR(2)
+    (0x902d, Gr(0x4)), // FERMI_TWOD_A, ENG_GR(3)
+    (0x90f1, Dma), // FERMI_VASPACE_A
+    (0x844c, Bus), // G84_PERFBUFFER
+    (0x9072, Sw), // GF100_DISP_SW
+    (0x90ec, HdaCodec), // GF100_HDACODEC
+    (0x90e7, Gpu), // GF100_SUBDEVICE_INFOROM
+    (0x90e6, Gpu), // GF100_SUBDEVICE_MASTER
+    (0x9074, Sw), // GF100_TIMED_SEMAPHORE_SW
+    (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
+    (0xc076, Sw), // GP100_UVM_SW
+    (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
+    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xc661, Gpu), // HOPPER_USERMODE_A
+    (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
+    (0xa080, Gpu), // KEPLER_DEVICE_VGPU
+    (0x8f, Gr(0x1)), // KERNEL_WATCHDOG, ENG_GR(0)
+    (0x8f, Gr(0x2)), // KERNEL_WATCHDOG, ENG_GR(1)
+    (0x8f, Gr(0x3)), // KERNEL_WATCHDOG, ENG_GR(2)
+    (0x8f, Gr(0x4)), // KERNEL_WATCHDOG, ENG_GR(3)
+    (0x8f, Gr(0x5)), // KERNEL_WATCHDOG, ENG_GR(4)
+    (0x8f, Gr(0x6)), // KERNEL_WATCHDOG, ENG_GR(5)
+    (0x8f, Gr(0x7)), // KERNEL_WATCHDOG, ENG_GR(6)
+    (0x8f, Gr(0x8)), // KERNEL_WATCHDOG, ENG_GR(7)
+    (0xc369, Gr(0x1)), // MMU_FAULT_BUFFER, ENG_GR(0)
+    (0xc369, Gr(0x2)), // MMU_FAULT_BUFFER, ENG_GR(1)
+    (0xc369, Gr(0x3)), // MMU_FAULT_BUFFER, ENG_GR(2)
+    (0xc369, Gr(0x4)), // MMU_FAULT_BUFFER, ENG_GR(3)
+    (0x60, Gpu), // NV0060_SYNC_GPU_BOOST
+    (0x40, Sw), // NV01_MEMORY_LOCAL_USER
+    (0x70, Dma), // NV01_MEMORY_VIRTUAL
+    (0x73, KernelDisplay), // NV04_DISPLAY_COMMON
+    (0x7d, Sw), // NV04_SOFTWARE_TEST
+    (0x5080, Sw), // NV50_DEFERRED_API_CLASS
+    (0x50a0, Dma), // NV50_MEMORY_VIRTUAL
+    (0x503b, Bus), // NV50_P2P
+    (0x503c, Bus), // NV50_THIRD_PARTY_P2P
+    (0xa081, Gpu), // NVA081_VGPU_CONFIG
+    (0xa083, Gpu), // NVA083_GRID_DISPLAYLESS
+    (0xa084, Gpu), // NVA084_KERNEL_HOST_VGPU_DEVICE
+    (0xc372, KernelDisplay), // NVC372_DISPLAY_SW
+    (0xc77f, KernelDisplay), // NVC77F_ANY_CHANNEL_DMA
+    (0xca70, KernelDisplay), // NVCA70_DISPLAY
+    (0xca71, KernelDisplay), // NVCA71_DISP_SF_USER
+    (0xca73, KernelDisplay), // NVCA73_DISP_CAPABILITIES
+    (0xca7a, KernelDisplay), // NVCA7A_CURSOR_IMM_CHANNEL_PIO
+    (0xca7b, KernelDisplay), // NVCA7B_WINDOW_IMM_CHANNEL_DMA
+    (0xca7d, KernelDisplay), // NVCA7D_CORE_CHANNEL_DMA
+    (0xca7e, KernelDisplay), // NVCA7E_WINDOW_CHANNEL_DMA
+    (0xcfb0, Nvdec(0x13)), // NVCFB0_VIDEO_DECODER, ENG_NVDEC(0)
+    (0xcfb7, Nvenc(0x1b)), // NVCFB7_VIDEO_ENCODER, ENG_NVENC(0)
+    (0xcffa, Ofa(0x33)), // NVCFFA_VIDEO_OFA, ENG_OFA(0)
+    (0xcb33, ConfCompute), // NV_CONFIDENTIAL_COMPUTE
+    (0xde, Gpu), // RM_USER_SHARED_DATA
+    (0xc46f, KernelFifo), // TURING_CHANNEL_GPFIFO_A
+    (0xc461, Gpu), // TURING_USERMODE_A
+    (0xc36f, KernelFifo), // VOLTA_CHANNEL_GPFIFO_A
+    (0xc361, Gpu), // VOLTA_USERMODE_A
+];
 
-pub static CHIPS: [ChipClasses; 5] = [
+pub static CHIPS: [ChipClasses; 10] = [
     ChipClasses {
         name: "AD102",
         chip_id: 0x192,
@@ -168,5 +840,30 @@ pub static CHIPS: [ChipClasses; 5] = [
         name: "AD107",
         chip_id: 0x197,
         classes: &AD102,
+    },
+    ChipClasses {
+        name: "GB202",
+        chip_id: 0x1b2,
+        classes: &GB202,
+    },
+    ChipClasses {
+        name: "GB203",
+        chip_id: 0x1b3,
+        classes: &GB203,
+    },
+    ChipClasses {
+        name: "GB205",
+        chip_id: 0x1b5,
+        classes: &GB205,
+    },
+    ChipClasses {
+        name: "GB206",
+        chip_id: 0x1b6,
+        classes: &GB205,
+    },
+    ChipClasses {
+        name: "GB207",
+        chip_id: 0x1b7,
+        classes: &GB207,
     },
 ];

@@ -256,23 +256,58 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
 }
 
 #[test]
-fn local_class_route_matches_previous_gate_for_all_boot42_tuples() {
+fn local_class_route_matches_admitted_chips_for_all_boot42_tuples() {
     for profile in crate::profile::PROFILES {
         for arch in 0..64u32 {
             for implementation in 0..16u32 {
-                let old = if arch == 0x19 {
+                let chip = (arch << 4) | implementation;
+                let expected = if LOCAL_CLASS_CHIPS.contains(&chip) {
                     profile
                         .class_db
                         .iter()
-                        .find(|r| r.chip_id == 0x190 | implementation)
+                        .find(|r| r.chip_id == chip)
                         .map(|r| r.classes)
                 } else {
                     None
                 };
-                assert_eq!(local_class_db(profile, arch << 4, implementation), old);
+                assert_eq!(
+                    local_class_db(profile, arch << 4, implementation),
+                    expected,
+                    "profile={} chip={chip:#x}",
+                    profile.version
+                );
             }
         }
     }
+}
+
+#[test]
+fn gb203_620_class_db_filters_sec2_by_caps() {
+    let p = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "620.85.02")
+        .expect("620.85.02 profile");
+    let db = local_class_db(p, 0x1b0, 3).expect("GB203 class_db admitted in 620.85.02");
+    assert!(db.iter().any(|&(c, e)| c == 0xcba2 && e == Eng::Sec2(0x26)));
+
+    struct Sec2Caps(bool);
+    impl Engines for Sec2Caps {
+        fn in_fifo(&self, _engine_type: u32) -> bool {
+            true
+        }
+        fn in_caps(&self, engine_type: u32) -> bool {
+            if engine_type == 0x26 {
+                self.0
+            } else {
+                true
+            }
+        }
+    }
+    let mut out = [0u32; CLASSLIST_MAX];
+    let n_with = class_list(db, &Sec2Caps(true), &mut out).unwrap();
+    assert!(out[..n_with].contains(&0xcba2));
+    let n_without = class_list(db, &Sec2Caps(false), &mut out).unwrap();
+    assert!(!out[..n_without].contains(&0xcba2));
 }
 
 #[test]

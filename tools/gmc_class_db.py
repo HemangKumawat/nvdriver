@@ -31,9 +31,12 @@ KINDS = {
     "ENG_HDACODEC": "HdaCodec", "ENG_KERNEL_MEMORY_SYSTEM": "KernelMemorySystem",
     "ENG_KERNEL_DISPLAY": "KernelDisplay", "ENG_CONF_COMPUTE": "ConfCompute", "ENG_GR": "Gr", "ENG_CE": "Ce",
     "ENG_NVDEC": "Nvdec", "ENG_NVENC": "Nvenc", "ENG_NVJPEG": "Nvjpeg", "ENG_OFA": "Ofa",
+    "ENG_SEC2": "Sec2",
 }
 # NV2080 engine types of indexed engines (ctrl2080gpu.h / cl2080_notification.h), as the compiler sees them
 TYPE_NAMES = {"Gr": "GR", "Ce": "COPY", "Nvdec": "NVDEC", "Nvenc": "NVENC", "Nvjpeg": "NVJPEG", "Ofa": "OFA"}
+# Unindexed (singleton) firmware-owned engines checked against engine caps (`gpu.c` `gpuCheckEngineWithOrderList_KERNEL`)
+SINGLETON_TYPES = {"Sec2": "SEC2"}
 
 
 HAL_FILE = "src/nvidia/generated/g_hal_archimpl.h"
@@ -153,7 +156,10 @@ def extract(tree: Path, extra_chips=(), review_only=False):
         rows = [(c, "ENG_GPU", None) for c in generic + noeng] + [(c, k, i) for c, k, i in eng]
         chips[chip] = rows
     names = sorted({c for rows in chips.values() for c, _, _ in rows})
-    types = sorted({f"NV2080_ENGINE_TYPE_{t}{n}" for t in TYPE_NAMES.values() for n in range(10)})
+    types = sorted(
+        {f"NV2080_ENGINE_TYPE_{t}{n}" for t in TYPE_NAMES.values() for n in range(10)}
+        | {f"NV2080_ENGINE_TYPE_{t}" for t in SINGLETON_TYPES.values()}
+    )
     src = ['#include "nvtypes.h"', '#include "g_allclasses.h"', '#include "class/cl2080_notification.h"', "#include <stdio.h>", "int main(void) {"]
     src += [f'printf("C {n} %u\\n", (unsigned)({n}));' for n in names]
     src += [f'#ifdef {t}\nprintf("T {t} %u\\n", (unsigned)({t}));\n#endif' for t in types]
@@ -207,6 +213,11 @@ def rows(data, chip):
             if t is None:
                 sys.exit(f"{chip}: no NV2080 engine type for {kind}({index})")
             out.append((value, f"{variant}({t:#x})", f"{name}, {kind}({index})"))
+        elif variant in SINGLETON_TYPES:
+            t = types.get(f"NV2080_ENGINE_TYPE_{SINGLETON_TYPES[variant]}")
+            if t is None:
+                sys.exit(f"{chip}: no NV2080 engine type for {kind}")
+            out.append((value, f"{variant}({t:#x})", f"{name}, {kind}"))
         else:
             out.append((value, variant, name))
     return out

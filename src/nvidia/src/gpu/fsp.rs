@@ -52,8 +52,13 @@ const HASH_BYTES: usize = 48;
 const PUBLIC_KEY_BYTES: usize = 97;
 const SIGNATURE_BYTES: usize = 96;
 
-/// `sizeof(GSP_FMC_BOOT_PARAMS)`.
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on R580 (`580.178.04`).
 pub const FMC_ARGS_BYTES: usize = 88;
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on R620+ (`ogkm-620.85.02` `gspifpub.h:140-163`,
+/// `kernel_gsp_gh100.c:493` `ct_assert(sizeof(GSP_FMC_BOOT_PARAMS) == 256)`).
+pub const FMC_ARGS_R620_BYTES: usize = 256;
+/// `GSP_FMC_BOOT_PARAMS_MAGIC_VALUE` (`' ' << 24 | 'C' << 16 | 'M' << 8 | 'F'`).
+pub const FMC_BOOT_PARAMS_MAGIC: u32 = 0x2043_4d46;
 /// `GSP_DMA_TARGET_COHERENT_SYSTEM`.
 const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 
@@ -168,7 +173,7 @@ pub fn write_cot_packet(
     wr64(p, 852, args_dma)
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS`: where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
+/// Writes `GSP_FMC_BOOT_PARAMS` (R580 88-byte layout): where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     let out = span_mut(out, 0, FMC_ARGS_BYTES)?;
     zero(out);
@@ -180,6 +185,28 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
                        // gspRmParams
     wr32(out, 40, DMA_TARGET_COHERENT_SYSTEM)?;
     wr64(out, 48, libos_dma)
+}
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R620 256-byte `NV_ABI_STABLE` layout verified by gcc `offsetof`
+/// against `ogkm-620.85.02` `gspifpub.h:140-163` and `kernel_gsp_gh100.c:493-555`).
+///
+/// On discrete Blackwell (`GB202..GB207`), `bIcuEnabled`, `bScrubCbcSr`, `flags`,
+/// `WAR_5107790_SYSMEM_FLUSH_ADDR`, and `bTdispEnabled` are all `false`/`0`.
+pub fn write_fmc_args_r620(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
+    let out = span_mut(out, 0, FMC_ARGS_R620_BYTES)?;
+    zero(out);
+    wr32(out, 0, FMC_BOOT_PARAMS_MAGIC)?;
+    // u16 size = 256, u16 reserved0 = 0
+    wr32(out, 4, FMC_ARGS_R620_BYTES as u32)?;
+    // bootGspRmParams (+64)
+    wr32(out, 64, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr32(out, 68, 256)?; // sizeof(GspFwWprMeta)
+    wr64(out, 72, wpr_meta_dma)?;
+    // bIsGspRmBoot = 1; bInstInSysMode = bIcuEnabled = bScrubCbcSr = 0
+    wr32(out, 92, 1)?;
+    // gspRmParams (+128)
+    wr32(out, 128, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr64(out, 136, libos_dma)
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
@@ -369,6 +396,27 @@ mod tests {
         assert_eq!(rd32(&a, 40).unwrap(), 1);
         assert_eq!(rd64(&a, 48).unwrap(), 0x2222_2000);
         assert!(a[56..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fmc_args_r620_match_ogkm_620_85_02_gsp_fmc_boot_params() {
+        let mut a = [0xffu8; FMC_ARGS_R620_BYTES];
+        write_fmc_args_r620(&mut a, 0x1111_1000, 0x2222_2000).unwrap();
+        assert_eq!(rd32(&a, 0).unwrap(), 0x2043_4d46);
+        assert_eq!(rd32(&a, 4).unwrap(), 256);
+        assert!(a[8..64].iter().all(|&b| b == 0));
+        assert_eq!((rd32(&a, 64).unwrap(), rd32(&a, 68).unwrap()), (1, 256));
+        assert_eq!(rd64(&a, 72).unwrap(), 0x1111_1000);
+        assert!(a[80..92].iter().all(|&b| b == 0));
+        assert_eq!(rd32(&a, 92).unwrap(), 1);
+        assert!(a[96..128].iter().all(|&b| b == 0));
+        assert_eq!(rd32(&a, 128).unwrap(), 1);
+        assert_eq!(rd32(&a, 132).unwrap(), 0);
+        assert_eq!(rd64(&a, 136).unwrap(), 0x2222_2000);
+        assert!(a[144..].iter().all(|&b| b == 0));
+        // Short buffer rejected cleanly.
+        let mut short = [0u8; FMC_ARGS_BYTES];
+        assert!(write_fmc_args_r620(&mut short, 0x1000, 0x2000).is_err());
     }
 
     #[test]

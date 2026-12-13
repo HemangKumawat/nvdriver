@@ -34,8 +34,22 @@ pub struct GspBootUcode {
     pub version: u32,
 }
 
-/// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
+/// The GSP-FMC of GB202..GB207 (R580), as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
 pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
+/// The GSP-FMC of GB202..GB207 (R620 `620.85.02`), as
+/// `tools/extract_gsp_boot_ucode.py --chip gb202 --suffix 620.85.02` writes it.
+pub const FMC_GB202_FIRMWARE_620: &str = "nvidia/gb202/gsp/fmc-620.85.02.bin";
+/// The RISC-V bootloader of GB202..GB207 (R620 `620.85.02`).
+pub const BOOTLOADER_GB202_FIRMWARE_620: &str = "nvidia/gb202/gsp/bootloader-620.85.02.bin";
+
+/// Returns the GB202..GB207 GSP-FMC firmware filename for the active boot ABI (`gmc` = R620+).
+pub const fn fmc_gb202_firmware_name(gmc: bool) -> &'static str {
+    if gmc {
+        FMC_GB202_FIRMWARE_620
+    } else {
+        FMC_GB202_FIRMWARE
+    }
+}
 
 const TU10X: GspBootUcode = GspBootUcode {
     image: include_bytes!("ucode/gsp_rm_boot_tu10x.bin"),
@@ -165,6 +179,24 @@ pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static
             "nvidia/gb202/gsp/bootloader-580.bin"
         }
         GspFirmwareChipFamily::Null => "",
+    }
+}
+
+/// Firmware filename for external `request_firmware` loading of `gsp_rm_boot`, selecting the
+/// `620.85.02` GB202 bootloader when booting Blackwell under a GMCAPI (`gmc == true`) profile.
+pub const fn bootloader_firmware_name_for(
+    family: GspFirmwareChipFamily,
+    gmc: bool,
+) -> &'static str {
+    if gmc
+        && matches!(
+            family,
+            GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y
+        )
+    {
+        BOOTLOADER_GB202_FIRMWARE_620
+    } else {
+        bootloader_firmware_name(family)
     }
 }
 

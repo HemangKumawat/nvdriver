@@ -435,19 +435,27 @@ impl Ga10xGpu {
         }
     }
 
-    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM 580's
+    /// Applies `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
     /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
+    ///
+    /// When `force_runtime` is `false` (boot), `(0, 0)` is a zero-RPC no-op.
+    /// When `force_runtime` is `true` (live sysfs write), `0` resets previously applied offsets
+    /// back to stock whenever the live `GET_CONTROL` delta differs.
     #[inline(never)]
-    fn apply_boot_clock_offsets_locked(&mut self) {
+    fn apply_clock_offsets_locked(&mut self, force_runtime: bool) -> i32 {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        if self.boot_clk_offsets_applied {
-            return;
+        if !force_runtime && self.boot_clk_offsets_applied {
+            return 0;
         }
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+        if self.gmc() {
             self.boot_clk_offsets_applied = true;
-            return;
+            return if force_runtime { -95 /* -EOPNOTSUPP */ } else { 0 };
+        }
+        if !force_runtime && gpc_mhz == 0 && mem_mhz == 0 {
+            self.boot_clk_offsets_applied = true;
+            return 0;
         }
         let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
             .is_some_and(|m| m.param_size as usize == co::GET_INFO_BYTES)
@@ -457,16 +465,17 @@ impl Ga10xGpu {
                 .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
         if !sizes_ok {
             self.boot_clk_offsets_applied = true;
-            return;
+            return if force_runtime { -95 /* -EOPNOTSUPP */ } else { 0 };
         }
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
         if client == 0 || subdev == 0 {
-            return;
+            return if force_runtime { -19 /* -ENODEV */ } else { 0 };
         }
         let raw = ga10x_gsp::alloc_zeroed(co::CONTROL_BYTES);
         if raw.is_null() {
-            return;
+            return -12 /* -ENOMEM */;
         }
+        let mut rc = 0i32;
         let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::CONTROL_BYTES) };
         let domains = match self.rm_control_with_copyback(
             client,
@@ -475,47 +484,85 @@ impl Ga10xGpu {
             &mut buf[..co::GET_INFO_BYTES],
         ) {
             Ok((0, true)) => co::parse_prog_domains(&buf[..co::GET_INFO_BYTES]),
-            _ => None,
+            Ok((st, _)) => {
+                rc = -status_to_errno(st).abs();
+                None
+            }
+            Err(e) => {
+                rc = -e.abs();
+                None
+            }
         };
         if let Some(domains) = domains {
-            for (tag, d) in [
-                (&b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..], domains.gpc),
-                (&b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..], domains.mclk),
-            ] {
-                if let Some(d) = d {
-                    ga10x_gsp::note(self.pci, tag, d.min_khz as u32 as u64, d.max_khz as u32 as u64, u64::from(d.index), 0);
+            if !self.boot_clk_offsets_applied {
+                for (tag, d) in [
+                    (
+                        &b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..],
+                        domains.gpc,
+                    ),
+                    (
+                        &b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..],
+                        domains.mclk,
+                    ),
+                ] {
+                    if let Some(d) = d {
+                        ga10x_gsp::note(
+                            self.pci,
+                            tag,
+                            d.min_khz as u32 as u64,
+                            d.max_khz as u32 as u64,
+                            u64::from(d.index),
+                            0,
+                        );
+                    }
                 }
             }
             co::prepare_get_control(&domains, buf);
-            if matches!(
-                self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
-                Ok((0, true))
-            ) {
-                let applied = co::patch_control_offsets(&domains, buf, gpc_mhz, mem_mhz);
-                if applied.patched_mask == 0 {
-                    self.boot_clk_offsets_applied = true;
-                } else {
-                    let res = self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
-                    let st = match res {
-                        Ok(0) => {
-                            self.boot_clk_offsets_applied = true;
-                            0
-                        }
-                        Ok(s) => u64::from(s),
-                        Err(e) => e as u64,
-                    };
-                    ga10x_gsp::note(
-                        self.pci,
-                        b"GSP clock offsets (gpc_khz, mclk_khz, mask, status)\0",
-                        u64::from(applied.gpc_khz as u32),
-                        u64::from(applied.mclk_khz as u32),
-                        u64::from(applied.patched_mask),
-                        st,
+            match self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf)
+            {
+                Ok((0, true)) => {
+                    let applied = co::patch_control_offsets_with_zero(
+                        &domains,
+                        buf,
+                        gpc_mhz,
+                        mem_mhz,
+                        force_runtime,
                     );
+                    if applied.patched_mask == 0 {
+                        self.boot_clk_offsets_applied = true;
+                    } else {
+                        let res =
+                            self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
+                        let st = match res {
+                            Ok(0) => {
+                                self.boot_clk_offsets_applied = true;
+                                0
+                            }
+                            Ok(s) => {
+                                rc = -status_to_errno(s).abs();
+                                u64::from(s)
+                            }
+                            Err(e) => {
+                                rc = -e.abs();
+                                e as u64
+                            }
+                        };
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"GSP clock offsets (gpc_khz, mclk_khz, mask, status)\0",
+                            u64::from(applied.gpc_khz as u32),
+                            u64::from(applied.mclk_khz as u32),
+                            u64::from(applied.patched_mask),
+                            st,
+                        );
+                    }
                 }
+                Ok((st, _)) => rc = -status_to_errno(st).abs(),
+                Err(e) => rc = -e.abs(),
             }
         }
         ga10x_gsp::free(raw);
+        rc
     }
 
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
@@ -2344,6 +2391,20 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Applies updated `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` across all active GA10x+ GPUs
+/// after a runtime sysfs parameter write. Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn apply_runtime_clk_offsets() -> i32 {
+    let mut err = 0i32;
+    each_active(|g| {
+        let rc = g.apply_clock_offsets_locked(true);
+        if rc != 0 && err == 0 {
+            err = rc;
+        }
+    });
+    err
+}
+
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
 pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {
@@ -2651,7 +2712,7 @@ fn publish_facts(gpu_id: u32) {
         let mobile = g.mem.info.is_mobile;
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        g.apply_boot_clock_offsets_locked();
+        g.apply_clock_offsets_locked(false);
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };

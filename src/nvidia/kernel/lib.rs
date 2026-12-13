@@ -475,3 +475,17 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
         -19
     }
 }
+
+/// Applies runtime-updated `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` to all active GA10x+ GPUs.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_apply_clk_offsets() -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::apply_runtime_clk_offsets()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}

@@ -34,6 +34,9 @@ pub enum Eng {
     Nvenc(u32),
     Nvjpeg(u32),
     Ofa(u32),
+    /// `ENG_SEC2` (`HOPPER_SEC2_WORK_LAUNCH_A` on GB20x+, checked against `RM_ENGINE_TYPE_SEC2`
+    /// caps in `ogkm-620.85.02` `gpu.c:7018-7020`).
+    Sec2(u32),
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
     Reported(ReportedEngine),
@@ -87,7 +90,7 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         Eng::HdaCodec => false,
         Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
         Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
-        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => {
+        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) | Eng::Sec2(t) => {
             ReportedEngine::Caps(t).present(engines)
         }
         Eng::Reported(report) => report.present(engines),
@@ -157,7 +160,11 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+/// - `0x192..=0x197`: Ada Lovelace (`AD102`, `AD103`, `AD104`, `AD106`, `AD107`)
+/// - `0x1b2..=0x1b7`: Blackwell GeForce/RTX PRO (`GB202`, `GB203`, `GB205`, `GB206`, `GB207`)
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.

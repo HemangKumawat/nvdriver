@@ -53,6 +53,10 @@ impl PeerLink {
             total_link_line_rate_mbps: self.total_line_rate_mbps,
             bar1_dma_address: self.bar1_dma_addr,
             bar1_dma_size: self.bar1_dma_size,
+            // 620.85.02: PCIe atomics over the peer's BAR1. `PeerLink` has no
+            // atomics capability yet, so neither direction is advertised.
+            #[cfg(nv_rs_uvm_abi_620)]
+            bar1_pcie_atomics: [0, 0],
         }
     }
 }

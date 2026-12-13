@@ -1,10 +1,62 @@
 /* SPDX-License-Identifier: MIT */
-/* Self-contained 580.178.04 RM<->UVM C ABI declarations for nvidia_rs_uvm_bridge.ko.
+/* Self-contained RM<->UVM C ABI declarations for nvidia_rs_uvm_bridge.ko.
  * Type names, struct tags, field types, and function prototypes match the Linux
- * kernel ABI expected by stock nvidia-uvm.ko (580.178.04), enabling exact
- * CONFIG_MODVERSIONS genksyms CRC conformance without requiring external headers. */
+ * kernel ABI expected by stock nvidia-uvm.ko, enabling exact CONFIG_MODVERSIONS
+ * genksyms CRC conformance without requiring external headers.
+ *
+ * Two ABI profiles are supported (NV_RS_UVM_ABI):
+ *   580 (default) - stock 580.178.04, the reference driver in version.mk.
+ *   620           - stock 620.85.02 (`common/inc/nv_uvm_types.h`,
+ *                   `nv_uvm_interface.h`, `nv_uvm_user_types.h`). 620 grew
+ *                   UvmGpuInfo, UvmGpuMemoryInfo, UvmGpuChannelInstanceInfo,
+ *                   UvmGpuP2PCapsParams, UvmGpuCopyEngineCaps, UvmPlatformInfo,
+ *                   UvmGpuConfComputeCaps and UvmPmaStatistics, which moves the
+ *                   CRCs of the nine entry points that expose them.
+ * Select it with `make uvm-bridge NV_RS_UVM_ABI=620`, pointing
+ * UVM_CONFORMANCE_ARGS at the 620 modules (`--stock-uvm-ko <nvidia-uvm.ko>
+ * --stock-nvidia-ko <nvidia.ko> --expected-symbol-count 79`). Nothing changes
+ * for 580, which stays the default.
+ *
+ * NOTE: nvidia_rs.ko's Rust side (src/nvidia/src/uvm/interface_abi.rs) mirrors
+ * these layouts under `--cfg nv_rs_uvm_abi_620`, which utils.mk adds for
+ * `NV_RS_UVM_ABI=620`, so build both modules from one
+ * `make ... NV_RS_UVM_ABI=620` invocation.
+ *
+ * Values this driver does not derive yet are left clear: DupMemory's
+ * `fabricmem`, the CE `scrub` bit, `bar1PcieAtomics`, `flaWindowForCpuMemNode`,
+ * and RetainChannel's `workSubmissionOffset`/`workSubmissionToken`/
+ * `pWorkSubmissionToken`. The token fields matter only if a 620 runtime is
+ * paired on Ampere or newer: 620's UVM dereferences `workSubmissionOffset`
+ * whenever it rings a doorbell (uvm_ampere_host.c:141,
+ * uvm_blackwell_host.c:421-437), and 620 has no Volta host path, so they are
+ * unused on the V100 reference target.
+ *
+ * The 620 fields above are the same in 620.73.04 (target/ref/ogkm,
+ * common/inc/nv_uvm_types.h): `fabricmem`, the work-submission token trio,
+ * UVM_GPU_CHANNEL_MAX_RESOURCES 14 and the CE `scrub` bit, so "620" here is not
+ * pinned to a single point release. What the CRC gate proves is narrower than
+ * that: conformance to the exact stock modules it is run against, so run it
+ * against the nvidia-uvm.ko this profile will be paired with. */
 #ifndef _NV_RS_UVM_ABI_H_
 #define _NV_RS_UVM_ABI_H_
+
+#ifndef NV_RS_UVM_ABI
+#define NV_RS_UVM_ABI 580
+#endif
+
+#if NV_RS_UVM_ABI != 580 && NV_RS_UVM_ABI != 620
+#error "NV_RS_UVM_ABI must be 580 (reference driver) or 620 (stock 620.85.02)"
+#endif
+
+#if NV_RS_UVM_ABI >= 620
+/* UvmGpuPlatformInfo (used only by nvUvmInterfaceRegisterGpu) holds a
+ * `struct pci_dev *`. Stock 620.85.02 reaches nv_uvm_interface.h through
+ * nv-linux.h, which mentions that pointer type before <linux/pci.h> defines the
+ * struct, so genksyms names the type instead of inlining its body and
+ * RegisterGpu hashes to 0xf220b7c3. Including <linux/irq.h> first reproduces
+ * exactly that type shape; dropping it hashes to 0x7244dee2 instead. */
+#include <linux/irq.h>
+#endif
 
 #include <linux/utsname.h>
 #include <linux/kernel.h>
@@ -165,6 +217,11 @@ typedef enum {
 	UvmGpuCompressionTypeCount = 2
 } UvmGpuCompressionType;
 
+#if NV_RS_UVM_ABI >= 620
+/* 620.85.02 nv_uvm_user_types.h: localized per-uGPU frame counters. */
+#define UVM_PMA_MAX_LOCALIZED_REGION_COUNT 2
+#endif
+
 typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2m;
 	volatile NvU64 numFreePages64k;
@@ -172,6 +229,11 @@ typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2mProtected;
 	volatile NvU64 numFreePages64kProtected;
 	volatile NvU64 numFreePages2mProtected;
+#if NV_RS_UVM_ABI >= 620
+	volatile NvU64 numPages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages64kLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+#endif
 } UvmPmaStatistics;
 
 typedef enum {
@@ -194,6 +256,9 @@ typedef struct UvmGpuMemoryInfo_tag {
 	NvU32 kind;
 	NvBool sysmem;
 	NvBool egm;
+#if NV_RS_UVM_ABI >= 620
+	NvBool fabricmem;
+#endif
 	NvBool deviceDescendant;
 	NvU64 pageSize;
 	NvBool contig;
@@ -219,7 +284,11 @@ typedef enum {
 	UVM_GPU_CHANNEL_ENGINE_TYPE_SEC2 = 3,
 } UVM_GPU_CHANNEL_ENGINE_TYPE;
 
+#if NV_RS_UVM_ABI >= 620
+#define UVM_GPU_CHANNEL_MAX_RESOURCES 14
+#else
 #define UVM_GPU_CHANNEL_MAX_RESOURCES 13
+#endif
 typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU64 base;
 	NvBool sysmem;
@@ -235,7 +304,15 @@ typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU32 channelEngineType;
 	NvU32 clearFaultedToken;
 	volatile NvU32 *pChramChannelRegister;
+#if NV_RS_UVM_ABI >= 620
+	/* 620.85.02 replaced the 580 pRunlistPRIBaseRegister with the doorbell
+	 * mapping, the (deprecated) token and the live token location. */
+	volatile NvU32 *workSubmissionOffset;
+	NvU32 workSubmissionToken;
+	volatile NvU32 *pWorkSubmissionToken;
+#else
 	volatile NvU32 *pRunlistPRIBaseRegister;
+#endif
 	NvU32 smcEngineId;
 	NvU32 smcEngineVeIdOffset;
 } UvmGpuChannelInstanceInfo;
@@ -297,6 +374,10 @@ typedef struct {
 	NvBool nvlinkP2p:1;
 	NvBool p2p:1;
 	NvBool secure:1;
+#if NV_RS_UVM_ABI >= 620
+	/* 620.85.02 added the fast-scrub capability bit. */
+	NvBool scrub:1;
+#endif
 	NvU32 cePceMask;
 } UvmGpuCopyEngineCaps;
 
@@ -374,11 +455,22 @@ typedef struct UvmGpuP2PCapsParams_tag {
 	NvU32 totalLinkLineRateMBps;
 	NvU64 bar1DmaAddress[2];
 	NvU64 bar1DmaSize[2];
+#if NV_RS_UVM_ABI >= 620
+	/* 620.85.02: PCIe atomics on the peer's BAR1, one flag per GPU. */
+	NvBool bar1PcieAtomics[2];
+#endif
 } UvmGpuP2PCapsParams;
 
 typedef struct UvmPlatformInfo_tag {
 	NvBool atsSupported;
+#if NV_RS_UVM_ABI >= 620
+	NvBool nonAtsDevicePresent;
+#endif
 	NvBool confComputingEnabled;
+#if NV_RS_UVM_ABI >= 620
+	NvBool tdispEnabled;
+	NvBool cdmmEnabled;
+#endif
 } UvmPlatformInfo;
 
 typedef struct UvmGpuClientInfo_tag {
@@ -389,6 +481,10 @@ typedef struct UvmGpuClientInfo_tag {
 typedef struct UvmGpuConfComputeCaps_tag {
 	NvBool bConfComputingEnabled;
 	NvBool bKeyRotationEnabled;
+#if NV_RS_UVM_ABI >= 620
+	/* 620.85.02: baremetal secure AI mode. */
+	NvBool bmsaiEnabled;
+#endif
 } UvmGpuConfComputeCaps;
 
 #define UVM_GPU_NAME_LENGTH 0x40
@@ -428,6 +524,18 @@ typedef struct UvmGpuInfo_tag {
 	NvBool cdmmEnabled;
 	NvBool nvlDirectConnect;
 	NvU64 nvlDirectConnectMemoryWindowStart;
+#if NV_RS_UVM_ABI >= 620
+	/* 620.85.02 tail: zero-FB (iGPU) detection and the FLA window for CPU
+	 * memory nodes. */
+	NvBool gpuArchIsZeroFb;
+	struct {
+		NvBool bSupported;
+		NvU64 flaStart;
+		NvU64 flaSize;
+		NvU64 dmaAddrBase;
+		NvBool bIdentityDmaMap;
+	} flaWindowForCpuMemNode;
+#endif
 } UvmGpuInfo;
 
 typedef struct UvmGpuFbInfo_tag {

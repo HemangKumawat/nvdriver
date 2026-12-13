@@ -4,3 +4,10 @@
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
 nvidia_rs_uvm_bridge-y := uvm_bridge.o
+
+# UVM ABI profile: 580 (reference driver, default) or 620 (stock 620.85.02).
+# `make uvm-bridge NV_RS_UVM_ABI=620` builds the other profile so the exported
+# nvUvmInterface* CONFIG_MODVERSIONS CRCs match that stock nvidia-uvm.ko.
+ifneq ($(NV_RS_UVM_ABI),)
+ccflags-y += -DNV_RS_UVM_ABI=$(NV_RS_UVM_ABI)
+endif

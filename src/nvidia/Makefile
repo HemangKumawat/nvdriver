@@ -16,7 +16,7 @@ ifneq ($(shell compiler=$$($(if $(filter undefined,$(origin PATH)),,PATH=$(call 
 $(error rustc not found (set RUSTC to an executable compiler or add rustc to PATH))
 endif
 endif
-RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
+RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS) $(NV_RS_UVM_ABI_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs

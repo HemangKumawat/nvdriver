@@ -114,6 +114,23 @@ RUST_KERNEL_FLAGS += -C llvm-args=-align-all-functions=4
 endif
 endif
 
+# UVM ABI profile. 620 compiles the 620.85.02 nvUvmInterface layouts into the
+# Rust half of nvidia_rs.ko; it must match the bridge's NV_RS_UVM_ABI, because
+# the Rust structs are written straight into the caller's C block
+# (src/nvidia/src/uvm/interface_abi.rs). The default keeps the 580.178.04
+# reference ABI. The cfg is a mandatory flag of its own, not an append to
+# RUST_KERNEL_EXTRA_FLAGS: GNU make discards an ordinary append when the caller
+# sets that variable on the command line, and a 620 build must never lose the
+# cfg that sizes the structs written into the bridge's C block. It still feeds
+# RUST_FLAGS_STATE, whose receipt below invalidates every Rust artifact, so the
+# two halves cannot drift within one make invocation.
+ifneq ($(filter-out 580 620,$(NV_RS_UVM_ABI)),)
+$(error NV_RS_UVM_ABI must be 580 (default) or 620)
+endif
+ifeq ($(NV_RS_UVM_ABI),620)
+NV_RS_UVM_ABI_FLAGS := --cfg nv_rs_uvm_abi_620
+endif
+
 # Matching580 conftest product selectors: ANY nonempty value enables a role.
 # Export passes both inherited environment and explicit `make NAME=value` as data. No CPUID/Xen detection.
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
@@ -136,7 +153,7 @@ endif
 endif
 RUST_FLAGS_RECEIPT ?= $(RUST_RECEIPT_DIR)/rust-flags.txt
 RUSTC_VERSION_STATE := $(shell cd $(call nv_rs_shell_quote,$(ROOT)) && $(call nv_rs_shell_quote,$(RUSTC)) -vV 2>/dev/null | tr '\n' ' ')
-RUST_FLAGS_STATE := $(RUSTC_VERSION_STATE) $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS)
+RUST_FLAGS_STATE := $(RUSTC_VERSION_STATE) $(RUST_KERNEL_FLAGS) $(RUST_KERNEL_EXTRA_FLAGS) $(NV_RS_UVM_ABI_FLAGS)
 ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_FLAGS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) > $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_FLAGS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust flags receipt $(RUST_FLAGS_RECEIPT))
 endif

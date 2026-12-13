@@ -1043,9 +1043,24 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         });
         Ok((
             handle,
+            // 620.85.02 `nvUvmInterfaceSessionCreate` memsets the
+            // struct and fills it from RM globals: `atsSupported` and
+            // `nonAtsDevicePresent` from the per-GPU probe
+            // (`nv-pci.c:1514-1516`), `confComputingEnabled` from the
+            // module state, `cdmmEnabled = !NVreg_EnableNUMA`, and
+            // `tdispEnabled` from `rm_gpu_ops_is_tdisp_enabled`.
+            // This registry tracks platform ATS only, so a non-ATS
+            // device is reported when the platform has no ATS at all;
+            // TDISP and CDMM are not implemented and stay clear.
             UvmPlatformInfo {
                 ats_supported: u8::from(self.ats_supported),
+                #[cfg(nv_rs_uvm_abi_620)]
+                non_ats_device_present: u8::from(!self.ats_supported),
                 conf_computing_enabled: u8::from(self.conf_computing_enabled),
+                #[cfg(nv_rs_uvm_abi_620)]
+                tdisp_enabled: 0,
+                #[cfg(nv_rs_uvm_abi_620)]
+                cdmm_enabled: 0,
             },
         ))
     }
@@ -1252,6 +1267,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             gpu_conf_compute_caps: UvmGpuConfComputeCaps {
                 b_conf_computing_enabled: u8::from(self.conf_computing_enabled),
                 b_key_rotation_enabled: 0,
+                // 620.85.02: baremetal secure AI mode is not implemented.
+                #[cfg(nv_rs_uvm_abi_620)]
+                bmsai_enabled: 0,
             },
             sysmem_link: UvmLinkType::Pcie as u32,
             sysmem_link_rate_mbps: 16_000,
@@ -1268,6 +1286,20 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             cdmm_enabled: 0,
             nvl_direct_connect: 0,
             nvl_direct_connect_memory_window_start: 0,
+            // 620.85.02 additions. `gpuArchIsZeroFb` is the predicate 620's
+            // `uvm_blackwell.c:128` reads; the FLA window is not advertised
+            // (it would only apply to EGM/NVSwitch fabrics, which this driver
+            // leaves `egmEnabled` clear for).
+            #[cfg(nv_rs_uvm_abi_620)]
+            gpu_arch_is_zero_fb: u8::from(g.is_zero_fb()),
+            #[cfg(nv_rs_uvm_abi_620)]
+            fla_window_for_cpu_mem_node: crate::uvm::interface_abi::UvmFlaWindow {
+                b_supported: 0,
+                fla_start: 0,
+                fla_size: 0,
+                dma_addr_base: 0,
+                b_identity_dma_map: 0,
+            },
         })
     }
 

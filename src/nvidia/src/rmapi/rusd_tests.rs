@@ -661,10 +661,11 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     assert_eq!(read_r620_telemetry(&p), RusdTelemetry::default());
 
     let ts = SEQ_START + 4;
-    // clkPublicDomainInfos @ 72: GPC actual=2610_000 kHz, MCLK target=14001 MHz
+    // clkPublicDomainInfos @ 72: GPC actual=2610_000 kHz, MCLK target=14001 MHz, VIDEO target=1850 MHz
     p.0[72 / 8] = ts;
     p.0[80 / 8] = (2_610_000u64 << 32) | 2500u64;
     p.0[88 / 8] = 14_001u64;
+    p.0[96 / 8] = 1_850u64;
     // clkThrottleInfo @ 112: reasonMask = 0x05
     p.0[112 / 8] = ts;
     p.0[120 / 8] = 0x05;
@@ -686,9 +687,11 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     // temperatures[GPU] @ 2312: 52.5 C = 52*256 + 128 = 13440
     p.0[2312 / 8] = ts;
     p.0[2320 / 8] = (52 * 256 + 128) as u64;
-    // avgPowerUsage @ 2472: 185_400 mW
+    // avgPowerUsage @ 2472: 185_400 mW; instPowerUsage @ 2496: 212_500 mW
     p.0[2472 / 8] = ts;
     p.0[2480 / 8] = 185_400;
+    p.0[2496 / 8] = ts;
+    p.0[2504 / 8] = 212_500;
     // pciBusData @ 2536: packed PCIE_GEN_INFO 0x0044_4000 (CURR_LEVEL bits 19:16 = 4 -> Gen5), crc=2, nonfatal=1
     p.0[2536 / 8] = ts;
     p.0[2544 / 8] = 0x0044_4000u64;
@@ -701,6 +704,7 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     let got = read_r620_telemetry(&p);
     assert_eq!(got.gpc_mhz, Some(2610));
     assert_eq!(got.mem_mhz, Some(14001));
+    assert_eq!(got.video_mhz, Some(1850));
     assert_eq!(got.throttle_reasons, Some(0x05));
     assert_eq!(got.gpu_util_pct, Some(87));
     assert_eq!(got.mem_util_pct, Some(63));
@@ -712,6 +716,7 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     assert_eq!(got.power_cap_uw, Some(295_000_000));
     assert_eq!(got.temp_mc, Some(52_500));
     assert_eq!(got.power_uw, Some(185_400_000));
+    assert_eq!(got.inst_power_uw, Some(212_500_000));
     assert_eq!(got.pcie_gen, Some(5));
     assert_eq!(got.pcie_corr_errors, Some(2));
     assert_eq!(got.pcie_fatal_errors, Some(1));

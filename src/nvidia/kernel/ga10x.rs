@@ -333,6 +333,22 @@ pub(crate) struct Ga10xGpu {
     pub clk_gpc_max_mhz: i32,
     pub clk_mem_min_mhz: i32,
     pub clk_mem_max_mhz: i32,
+    /// Boot-probed R620 deep telemetry metadata (PMGR rails, thermal policies/limits, fan mask, die floorplan).
+    pub r620_static_probed: bool,
+    pub r620_pwr_ch: nv_rs_core::gpu::hwmon_telemetry::R620PwrChannels,
+    pub r620_therm_pol_mask: u32,
+    pub r620_fan_mask: u32,
+    pub r620_temp_target_mc: i32,
+    pub r620_temp_max_mc: i32,
+    pub r620_temp_crit_mc: i32,
+    pub r620_phys_gpc_mask: u32,
+    pub r620_gpc_count: u32,
+    pub r620_tpc_count: u32,
+    pub r620_rop_count: u32,
+    pub r620_l2_kib: u32,
+    pub r620_bus_bits: u32,
+    pub r620_ram_type: u32,
+    pub r620_ram_vendor: u32,
     /// Client subdevices holding overflow NVENC resource locks (`0x2080_8163`) beyond GSP-RM's consumer cap.
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
@@ -1460,6 +1476,143 @@ impl Ga10xGpu {
             .then_some(self.hwmon_volt_rail_idx)
     }
 
+    /// One-shot R620 static hardware discovery (PMGR power channels, thermal slowdown/shutdown
+    /// limits, fan cooler mask, and physical die floorplan + GDDR7 vendor). Uses `self.scratch`
+    /// exclusively (zero stack arrays, zero per-poll allocations).
+    #[inline(never)]
+    fn probe_r620_static_locked(&mut self) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if !self.gmc() || self.r620_static_probed {
+            return;
+        }
+        self.r620_static_probed = true;
+        // 1. PMGR_PWR_MONITOR_GET_INFO (54352 B): discover 12V-2x6, PCIe 12V, NVVDD, MSVDD rails.
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
+            ht::LEN_PMGR_PWR_MONITOR_GET_INFO_R620,
+            |_| {},
+        ) {
+            if let Some(ch) = ht::parse_r620_pwr_monitor_info(rsp) {
+                self.r620_pwr_ch = ch;
+            }
+        }
+        // 2. THERMAL_POLICY_GET_INFO (1784 B) + GET_CONTROL (1440 B): mask + slowdown/shutdown limits.
+        let mut gpu_max_idx = 0u8;
+        let mut pol_mask = 0u32;
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_THERMAL_POLICY_GET_INFO,
+            ht::LEN_THERMAL_POLICY_GET_INFO,
+            |_| {},
+        ) {
+            let mask = fw::rd32(rsp, 0x04)
+                .ok()
+                .filter(|&m| m != 0)
+                .or_else(|| fw::rd32(rsp, 0x08).ok())
+                .unwrap_or(0);
+            if mask != 0 {
+                pol_mask = mask;
+                if let Some(&idx) = rsp.get(0x13) {
+                    if idx < 16 && (mask & (1u32 << idx)) != 0 {
+                        gpu_max_idx = idx;
+                    }
+                }
+            }
+        }
+        if pol_mask != 0 {
+            self.r620_therm_pol_mask = pol_mask;
+        }
+        if self.r620_therm_pol_mask != 0 {
+            let mask = self.r620_therm_pol_mask;
+            let mut limits: Option<(i32, i32, i32)> = None;
+            if let Ok(rsp) = self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_POLICY_GET_CONTROL,
+                ht::LEN_THERMAL_POLICY_GET_CONTROL,
+                |buf| {
+                    let _ = ht::encode_r620_boardobj_req(buf, mask);
+                },
+            ) {
+                limits = ht::decode_r620_thermal_policy_limits(rsp, gpu_max_idx);
+            }
+            if let Some((tgt, slow, shut)) = limits {
+                self.r620_temp_target_mc = tgt;
+                self.r620_temp_max_mc = slow;
+                self.r620_temp_crit_mc = shut;
+            }
+        }
+        // 3. FAN_COOLER_GET_INFO (1432 B): discover fan mask.
+        let mut fan_mask = 0u32;
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_FAN_COOLER_GET_INFO,
+            ht::LEN_FAN_COOLER_GET_INFO_R620,
+            |_| {},
+        ) {
+            fan_mask = fw::rd32(rsp, 0x04)
+                .ok()
+                .filter(|&m| m != 0)
+                .or_else(|| fw::rd32(rsp, 0x08).ok())
+                .unwrap_or(0);
+        }
+        if fan_mask != 0 {
+            self.r620_fan_mask = fan_mask;
+        }
+        // 4. Die floorplan: PHYS_GPC_MASK (8 B), per-GPC TPC_MASK (24 B), ROP_INFO (12 B), FB_INFO_V2 (1028 B).
+        let mut gpc_mask = 0u32;
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_GR_GET_PHYS_GPC_MASK,
+            ht::LEN_GR_GET_PHYS_GPC_MASK,
+            |_| {},
+        ) {
+            gpc_mask = fw::rd32(rsp, 4).unwrap_or(0);
+        }
+        if gpc_mask != 0 {
+            self.r620_phys_gpc_mask = gpc_mask;
+            self.r620_gpc_count = gpc_mask.count_ones();
+            let mut total_tpcs = 0u32;
+            for g in 0u32..16 {
+                if (gpc_mask & (1u32 << g)) == 0 {
+                    continue;
+                }
+                if let Ok(trsp) = self.scratch_subdev_control_status(
+                    ht::CMD_GR_GET_TPC_MASK,
+                    ht::LEN_GR_GET_TPC_MASK,
+                    |buf| {
+                        let _ = fw::wr32(buf, 16, g);
+                    },
+                ) {
+                    total_tpcs += fw::rd32(trsp, 20).unwrap_or(0).count_ones();
+                }
+            }
+            self.r620_tpc_count = total_tpcs;
+        }
+        let mut rop_count = 0u32;
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_GR_GET_ROP_INFO,
+            ht::LEN_GR_GET_ROP_INFO,
+            |_| {},
+        ) {
+            rop_count = fw::rd32(rsp, 8).unwrap_or(0);
+        }
+        if rop_count != 0 {
+            self.r620_rop_count = rop_count;
+        }
+        let mut fb_info: Option<(u32, u32, u32, u32)> = None;
+        if let Ok(rsp) = self.scratch_subdev_control_status(
+            ht::CMD_FB_GET_INFO_V2,
+            ht::LEN_FB_GET_INFO_V2,
+            |buf| {
+                let _ = ht::encode_r620_fb_info_v2_req(buf);
+            },
+        ) {
+            fb_info = ht::decode_r620_fb_info_v2(rsp);
+        }
+        if let Some((bus_bits, ram_type, l2_kib, ram_vendor)) = fb_info {
+            self.r620_bus_bits = bus_bits;
+            self.r620_ram_type = ram_type;
+            self.r620_l2_kib = l2_kib;
+            self.r620_ram_vendor = ram_vendor;
+        }
+    }
+
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
     /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
     /// fields are still published without serializing further 10-second timeouts under the RM lock.
@@ -1467,7 +1620,18 @@ impl Ga10xGpu {
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         if self.gmc() {
+            if !self.r620_static_probed {
+                self.probe_r620_static_locked();
+            }
             let mut s = ht::HwmonSample::default();
+            if self.r620_temp_max_mc > 0 {
+                s.temp_max_mc = self.r620_temp_max_mc;
+                s.valid_mask |= ht::VALID_TEMP_MAX;
+            }
+            if self.r620_temp_crit_mc > 0 {
+                s.temp_crit_mc = self.r620_temp_crit_mc;
+                s.valid_mask |= ht::VALID_TEMP_CRIT;
+            }
             if self.rusd_linked && self.rusd_kaddr != 0 {
                 let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(
                     self.rusd_kaddr,
@@ -1503,6 +1667,23 @@ impl Ga10xGpu {
                 if let Some(ps) = t.pstate {
                     s.pstate = ps;
                     s.valid_mask |= ht::VALID_PSTATE;
+                }
+            }
+            if self.r620_pwr_ch.mask != 0 && self.r620_pwr_ch.nvvdd != ht::R620_CH_NONE {
+                let ch = self.r620_pwr_ch;
+                if let Ok(rsp) = self.scratch_subdev_control_status(
+                    ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                    ht::LEN_PMGR_PWR_MONITOR_GET_STATUS_R620,
+                    |buf| {
+                        let _ = ht::encode_r620_pwr_monitor_status_req(buf, ch.mask);
+                    },
+                ) {
+                    if let Some(rails) = ht::decode_r620_pwr_monitor_status(rsp, &ch) {
+                        if (200..=2_500).contains(&rails.nvvdd_mv) {
+                            s.volt_mv = rails.nvvdd_mv;
+                            s.valid_mask |= ht::VALID_VOLT;
+                        }
+                    }
                 }
             }
             return s;
@@ -2607,6 +2788,172 @@ pub struct LlmHealth {
 
 const _: () = assert!(core::mem::size_of::<LlmHealth>() == 128);
 
+/// Bitmask bits for [`R620DeepTelemetry::valid_mask`] (must match `NV_RS_DEEP_VALID_*` in `hwmon_adapter.h`).
+const DEEP_VALID_RAILS: u32 = 1 << 0;
+const DEEP_VALID_THERMALS: u32 = 1 << 1;
+const DEEP_VALID_FAN_PWM: u32 = 1 << 2;
+const DEEP_VALID_DIE_INFO: u32 = 1 << 3;
+const DEEP_VALID_RUSD_EXTRA: u32 = 1 << 4;
+
+/// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (144 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct R620DeepTelemetry {
+    pub valid_mask: u32,
+    pub total_mw: u32,
+    pub total_ma: u32,
+    pub total_mv: u32,
+    pub pex12v_mw: u32,
+    pub pex12v_ma: u32,
+    pub pex12v_mv: u32,
+    pub ext12v_mw: u32,
+    pub ext12v_ma: u32,
+    pub ext12v_mv: u32,
+    pub nvvdd_mw: u32,
+    pub nvvdd_ma: u32,
+    pub nvvdd_mv: u32,
+    pub msvdd_mw: u32,
+    pub msvdd_ma: u32,
+    pub msvdd_mv: u32,
+    pub inst_power_mw: u32,
+    pub video_clock_mhz: u32,
+    pub core_mc: i32,
+    pub hotspot_mc: i32,
+    pub mem_mc: i32,
+    pub target_mc: i32,
+    pub slowdown_mc: i32,
+    pub shutdown_mc: i32,
+    pub hotspot_max_mc: i32,
+    pub mem_max_mc: i32,
+    pub fan0_pwm_pct: u32,
+    pub fan1_pwm_pct: u32,
+    pub phys_gpc_mask: u32,
+    pub gpc_count: u32,
+    pub tpc_count: u32,
+    pub sm_count: u32,
+    pub rop_count: u32,
+    pub l2_kib: u32,
+    pub bus_bits: u32,
+    pub ram_type_vendor: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<R620DeepTelemetry>() == 144);
+
+/// Populates deep R620 electrical rails (12V-2x6 / PCIe 12V / NVVDD / MSVDD), thermal junctions
+/// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
+/// `query_mask` selects which live RPC groups to refresh (bits matching `DEEP_VALID_*`);
+/// `0` refreshes only static die info + zero-RPC RUSD extra fields.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTelemetry) -> i32 {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    if out.is_null() {
+        return EINVAL;
+    }
+    let Some(g) = get(gpu_id) else {
+        return ENODEV;
+    };
+    if !g.gmc() {
+        return EOPNOTSUPP;
+    }
+    if !g.r620_static_probed {
+        g.probe_r620_static_locked();
+    }
+    let mut d = R620DeepTelemetry::default();
+    if g.r620_gpc_count > 0 {
+        d.phys_gpc_mask = g.r620_phys_gpc_mask;
+        d.gpc_count = g.r620_gpc_count;
+        d.tpc_count = g.r620_tpc_count;
+        d.sm_count = g.r620_tpc_count.saturating_mul(2);
+        d.rop_count = g.r620_rop_count;
+        d.l2_kib = g.r620_l2_kib;
+        d.bus_bits = g.r620_bus_bits;
+        d.ram_type_vendor = (g.r620_ram_type & 0xffff) | ((g.r620_ram_vendor & 0xffff) << 16);
+        d.valid_mask |= DEEP_VALID_DIE_INFO;
+    }
+    if g.rusd_linked && g.rusd_kaddr != 0 {
+        let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(g.rusd_kaddr));
+        if let Some(inst_uw) = t.inst_power_uw {
+            d.inst_power_mw = (inst_uw / 1000).min(u64::from(u32::MAX)) as u32;
+            d.valid_mask |= DEEP_VALID_RUSD_EXTRA;
+        }
+        if let Some(vmhz) = t.video_mhz {
+            d.video_clock_mhz = vmhz;
+            d.valid_mask |= DEEP_VALID_RUSD_EXTRA;
+        }
+    }
+    if (query_mask & DEEP_VALID_RAILS) != 0 && g.r620_pwr_ch.mask != 0 {
+        let ch = g.r620_pwr_ch;
+        if let Ok(rsp) = g.scratch_subdev_control_status(
+            ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            ht::LEN_PMGR_PWR_MONITOR_GET_STATUS_R620,
+            |buf| {
+                let _ = ht::encode_r620_pwr_monitor_status_req(buf, ch.mask);
+            },
+        ) {
+            if let Some(r) = ht::decode_r620_pwr_monitor_status(rsp, &ch) {
+                d.total_mw = r.total_mw;
+                d.total_ma = r.total_ma;
+                d.total_mv = r.total_mv;
+                d.pex12v_mw = r.pex12v_mw;
+                d.pex12v_ma = r.pex12v_ma;
+                d.pex12v_mv = r.pex12v_mv;
+                d.ext12v_mw = r.ext12v_mw;
+                d.ext12v_ma = r.ext12v_ma;
+                d.ext12v_mv = r.ext12v_mv;
+                d.nvvdd_mw = r.nvvdd_mw;
+                d.nvvdd_ma = r.nvvdd_ma;
+                d.nvvdd_mv = r.nvvdd_mv;
+                d.msvdd_mw = r.msvdd_mw;
+                d.msvdd_ma = r.msvdd_ma;
+                d.msvdd_mv = r.msvdd_mv;
+                d.valid_mask |= DEEP_VALID_RAILS;
+            }
+        }
+    }
+    if (query_mask & DEEP_VALID_THERMALS) != 0 && g.r620_therm_pol_mask != 0 {
+        let mask = g.r620_therm_pol_mask;
+        if let Ok(rsp) = g.scratch_subdev_control_status(
+            ht::CMD_THERMAL_POLICY_GET_STATUS,
+            ht::LEN_THERMAL_POLICY_GET_STATUS_R620,
+            |buf| {
+                let _ = ht::encode_r620_boardobj_req(buf, mask);
+            },
+        ) {
+            let th = ht::decode_r620_thermal_policy_status(rsp, mask);
+            d.core_mc = th.core_mc.unwrap_or(0);
+            d.hotspot_mc = th.hotspot_mc.unwrap_or(0);
+            d.mem_mc = th.mem_mc.unwrap_or(0);
+            d.target_mc = g.r620_temp_target_mc;
+            d.slowdown_mc = g.r620_temp_max_mc;
+            d.shutdown_mc = g.r620_temp_crit_mc;
+            d.hotspot_max_mc = th.hotspot_max_mc.unwrap_or(0);
+            d.mem_max_mc = th.mem_max_mc.unwrap_or(0);
+            if d.core_mc != 0 || d.hotspot_mc != 0 || d.mem_mc != 0 {
+                d.valid_mask |= DEEP_VALID_THERMALS;
+            }
+        }
+    }
+    if (query_mask & DEEP_VALID_FAN_PWM) != 0 && g.r620_fan_mask != 0 {
+        let mask = g.r620_fan_mask;
+        if let Ok(rsp) = g.scratch_subdev_control_status(
+            ht::CMD_FAN_COOLER_GET_STATUS,
+            ht::LEN_FAN_COOLER_GET_STATUS_R620,
+            |buf| {
+                let _ = ht::encode_r620_boardobj_req(buf, mask);
+            },
+        ) {
+            if let Some((f0, f1)) = ht::decode_r620_fan_cooler_pwm(rsp, mask) {
+                d.fan0_pwm_pct = u32::from(f0);
+                d.fan1_pwm_pct = u32::from(f1);
+                d.valid_mask |= DEEP_VALID_FAN_PWM;
+            }
+        }
+    }
+    unsafe { core::ptr::write(out, d) };
+    0
+}
+
 /// Sets live GPU TGP power limit in milliwatts via `0x2080_e61e`
 /// (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`, 12 B), VBIOS-enforced by GSP-RM.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
@@ -3064,6 +3411,7 @@ fn publish_facts(gpu_id: u32) {
         let mobile = g.mem.info.is_mobile;
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        g.probe_r620_static_locked();
         g.apply_clock_offsets_locked(false);
         g.poll_telemetry_locked(true);
     }

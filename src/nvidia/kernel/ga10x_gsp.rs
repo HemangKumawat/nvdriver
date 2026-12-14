@@ -3524,8 +3524,12 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-        let pmu =
-            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
+        let pmu = if self.gmc {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile_r620(&profile, false)
+        } else {
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false)
+        }
+        .pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
         let path = nv_rs_core::gpu::gsp_ucode::fmc_gb202_firmware_name(self.gmc);
         let (data, size, handle) = self.request_fw_path(path)?;
@@ -3616,7 +3620,11 @@ impl Ga10xGsp {
             &fmc,
             self.fmc.addr(),
             self.fmc_args.addr(),
-            fsp::frts_offset_from_fb_end(pmu_reserved),
+            if self.gmc {
+                fsp::frts_offset_from_fb_end_r620(pmu_reserved)
+            } else {
+                fsp::frts_offset_from_fb_end(pmu_reserved)
+            },
         )
         .map_err(fw_errno)
     }
@@ -3684,10 +3692,14 @@ impl Ga10xGsp {
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
                 calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_profile, Gh100WprInputs,
+                wpr_params_for_profile, wpr_params_for_profile_r620, Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-            let wp = wpr_params_for_profile(&profile, false);
+            let wp = if self.gmc {
+                wpr_params_for_profile_r620(&profile, false)
+            } else {
+                wpr_params_for_profile(&profile, false)
+            };
             let heap_size = calculate_wpr_heap_size(
                 self.layout.fb_size,
                 0,

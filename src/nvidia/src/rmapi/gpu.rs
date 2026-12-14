@@ -2776,6 +2776,9 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
+    /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
+    /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
+    pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
     /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
@@ -3070,6 +3073,7 @@ impl GpuFacts {
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            vbios_volt_pwm: None,
             live_fan_pwm_fxp16: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
@@ -3293,9 +3297,11 @@ impl GpuFacts {
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
         let [architecture, implementation, _] = self.arch();
-        let family = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)?;
+        let boot42_arch = architecture >> 4;
+        let family = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(boot42_arch)?;
         Some(crate::gpu::display::DisplayProfile::for_chip(
             family,
+            boot42_arch,
             implementation,
         ))
     }
@@ -4286,23 +4292,29 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     )
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fb_info_v2_with_arch_heap_opt(
+struct FbInfoKib {
+    ram_kib: u32,
+    heap_kib: u32,
+    free_kib: u32,
+    heap_base_kib: u32,
+    largest_free_kib: u32,
+    largest_base_kib: u32,
+    bar1_kib: u32,
+    bar1_avail_kib: u32,
+    bar1_max_contig_kib: u32,
+}
+
+/// KiB fields shared by the v1 and deprecated v2 `FB_GET_INFO` replies. Keeping
+/// one computation is what makes `vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info`
+/// meaningful: both replies clamp and subtract the same numbers.
+fn fb_info_kib(
     bars: &PciBars,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
     bar1_stats: Option<(u64, u64)>,
-    topology: Option<FbTopology>,
-    cache_only_mode: Option<bool>,
-    params: &mut [u8],
-) -> NvStatus {
-    let count = get(params, 0) as usize;
-    if count == 0 || count > 128 {
-        return status::INVALID_ARGUMENT;
-    }
+) -> FbInfoKib {
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -4324,19 +4336,57 @@ fn fb_info_v2_with_arch_heap_opt(
         None => (0, free_kib, 0),
     };
     let (bar1_kib, bar1_avail_kib, bar1_max_contig_kib) = fb_info_bar1_kib(bars, bar1_stats);
+    FbInfoKib {
+        ram_kib,
+        heap_kib,
+        free_kib,
+        heap_base_kib,
+        largest_free_kib,
+        largest_base_kib,
+        bar1_kib,
+        bar1_avail_kib,
+        bar1_max_contig_kib,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fb_info_v2_with_arch_heap_opt(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    heap_stats: Option<(u64, u64, u64)>,
+    bar1_stats: Option<(u64, u64)>,
+    topology: Option<FbTopology>,
+    cache_only_mode: Option<bool>,
+    params: &mut [u8],
+) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 {
+        return status::INVALID_ARGUMENT;
+    }
+    let info = fb_info_kib(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        heap_stats,
+        bar1_stats,
+    );
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
         match fb_info_index_val(
-            ram_kib,
-            heap_kib,
-            free_kib,
-            heap_base_kib,
-            largest_free_kib,
-            largest_base_kib,
-            bar1_kib,
-            bar1_avail_kib,
-            bar1_max_contig_kib,
+            info.ram_kib,
+            info.heap_kib,
+            info.free_kib,
+            info.heap_base_kib,
+            info.largest_free_kib,
+            info.largest_base_kib,
+            info.bar1_kib,
+            info.bar1_avail_kib,
+            info.bar1_max_contig_kib,
             topology,
             cache_only_mode,
             idx,
@@ -4393,40 +4443,27 @@ fn fb_info_v1_with_stats(
         Ok(n) => n,
         Err(st) => return st,
     };
-    let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
-        (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
-    } else if bars.bar1_size >= (1u64 << 30) {
-        (bars.bar1_size >> 10) as u32
-    } else {
-        0x200_0000 // 32 GiB in KiB
-    };
-    let heap_kib = match explicit_heap_bytes {
-        Some(heap_bytes) => (heap_bytes >> 10).min(u64::from(ram_kib)) as u32,
-        None => ram_kib.saturating_sub(0x4_4780),
-    };
-    let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
-    let (heap_base_kib, largest_free_kib, largest_base_kib) = match heap_stats {
-        Some((heap_base, largest_sz, largest_base)) => (
-            (heap_base >> 10) as u32,
-            (largest_sz >> 10).min(u64::from(free_kib)) as u32,
-            (largest_base >> 10) as u32,
-        ),
-        None => (0, free_kib, 0),
-    };
-    let (bar1_kib, bar1_avail_kib, bar1_max_contig_kib) = fb_info_bar1_kib(bars, bar1_stats);
+    let info = fb_info_kib(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        heap_stats,
+        bar1_stats,
+    );
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(nested, 8 * i);
         match fb_info_index_val(
-            ram_kib,
-            heap_kib,
-            free_kib,
-            heap_base_kib,
-            largest_free_kib,
-            largest_base_kib,
-            bar1_kib,
-            bar1_avail_kib,
-            bar1_max_contig_kib,
+            info.ram_kib,
+            info.heap_kib,
+            info.free_kib,
+            info.heap_base_kib,
+            info.largest_free_kib,
+            info.largest_base_kib,
+            info.bar1_kib,
+            info.bar1_avail_kib,
+            info.bar1_max_contig_kib,
             topology,
             cache_only_mode,
             idx,
@@ -5061,55 +5098,65 @@ pub fn ce_all_caps_for_arch(
             status::OK
         }
         0x140 => {
-            // Volta (GV100): derive presentMask and per-LCE capabilities directly from the
-            // programmed `CeMapping` (`_nv018882rm` + `_nv039741rm`) so topologies with fewer
-            // than 8 LCEs (4-GPU NV2 `0x7f`, dual-V100 NV6 `0x3f`, dual-V100 NV2 `0x1f`,
-            // PCIe `0x0f`) never advertise stubbed 0-PCE LCEs (#486) and unshared 2-PCE P2P
-            // LCEs report `0x03f0` instead of `SHARED` `0x01f2`.
             clear(params);
-            let max_mask: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
-            let mut present = (!mapping.stubbed()) & max_mask;
-            if present == 0 {
-                present = max_mask;
-            }
-            for lce in 0..8usize {
-                if (present >> lce) & 1 == 0 {
-                    continue;
-                }
-                let shared = mapping.is_lce_shared(lce);
-                let pce_count = mapping.pce_mask_for_lce(lce).count_ones();
-                let bl_bits: u16 = if !shared {
-                    0x0300
-                } else {
-                    let pipelined = if pce_count <= 2 { 0x0100 } else { 0 };
-                    let nonpipelined = if pce_count == 1 { 0x0200 } else { 0 };
-                    pipelined | nonpipelined
-                };
-                let role_bits: u16 = match lce {
-                    0 | 1 => 0x0001,
-                    2 => 0x0004,
-                    3 => 0x0008,
-                    _ => {
-                        if active_nvlink_mask != 0 {
-                            0x0010
-                        } else {
-                            0
-                        }
-                    }
-                };
-                let cap: u16 = 0x00e0 | bl_bits | role_bits | if shared { 0x0002 } else { 0 };
-                if 2 * lce + 1 < params.len() {
+            let (present, words) = gv100_ce_caps(active_nvlink_mask, mapping);
+            for (lce, &cap) in words.iter().enumerate() {
+                if (present >> lce) & 1 != 0 && 2 * lce + 1 < params.len() {
                     params[2 * lce] = (cap & 0xff) as u8;
                     params[2 * lce + 1] = (cap >> 8) as u8;
                 }
             }
             if params.len() >= 0x84 {
-                params[0x80] = present as u8;
+                params[0x80] = present;
             }
             status::OK
         }
         _ => ce_all_caps(active_nvlink_mask, params),
     }
+}
+
+/// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
+/// LCE `0..8` (zero for an LCE not present), derived from the programmed `CeMapping`
+/// (`_nv018882rm` + `_nv039741rm`) so topologies with fewer than 8 LCEs (4-GPU NV2 `0x7f`,
+/// dual-V100 NV6 `0x3f`, dual-V100 NV2 `0x1f`, PCIe `0x0f`) never advertise stubbed 0-PCE
+/// LCEs (#486) and unshared 2-PCE P2P LCEs report `0x03f0` instead of `SHARED` `0x01f2`.
+/// [`ce_all_caps_for_arch`] writes these as the control's bytes; the UVM copy-engine caps
+/// reply (`query_copy_engines_caps_with_rm_into`) reads the same words.
+pub fn gv100_ce_caps(active_nvlink_mask: u32, mapping: &CeMapping) -> (u8, [u16; 8]) {
+    let max_mask: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
+    let mut present = (!mapping.stubbed()) & max_mask;
+    if present == 0 {
+        present = max_mask;
+    }
+    let mut words = [0u16; 8];
+    for (lce, word) in words.iter_mut().enumerate() {
+        if (present >> lce) & 1 == 0 {
+            continue;
+        }
+        let shared = mapping.is_lce_shared(lce);
+        let pce_count = mapping.pce_mask_for_lce(lce).count_ones();
+        let bl_bits: u16 = if !shared {
+            0x0300
+        } else {
+            let pipelined = if pce_count <= 2 { 0x0100 } else { 0 };
+            let nonpipelined = if pce_count == 1 { 0x0200 } else { 0 };
+            pipelined | nonpipelined
+        };
+        let role_bits: u16 = match lce {
+            0 | 1 => 0x0001,
+            2 => 0x0004,
+            3 => 0x0008,
+            _ => {
+                if active_nvlink_mask != 0 {
+                    0x0010
+                } else {
+                    0
+                }
+            }
+        };
+        *word = 0x00e0 | bl_bits | role_bits | if shared { 0x0002 } else { 0 };
+    }
+    (present as u8, words)
 }
 
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)

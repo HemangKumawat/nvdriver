@@ -75,19 +75,11 @@ static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
 #[inline(always)]
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
     use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match (boot0 >> 20) & 0x1ff {
-        0x110..=0x11f => ArchFamily::Maxwell1,
-        0x120..=0x12f => ArchFamily::Maxwell2,
-        0x130..=0x13f => ArchFamily::Pascal,
-        0x140..=0x14f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        0x1c0..=0x1cf => ArchFamily::Rubin,
-        _ => ArchFamily::Volta,
+    // The arch ladder lives in one place: `ArchFamily::from_boot0_arch`.
+    // An unrecognised architecture keeps the historical Volta fallback.
+    match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
+        Some(family) => family,
+        None => ArchFamily::Volta,
     }
 }
 
@@ -762,9 +754,10 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         let arch_id = (boot0 >> 20) & 0x1ff;
-        let boot42_impl = (boot0 >> 20) & 0xf;
+        let boot42_arch = (arch_id & 0x1f0) >> 4;
+        let boot42_impl = arch_id & 0xf;
         let family = arch_family_from_boot0(boot0);
-        let prof = DisplayProfile::for_chip(family, boot42_impl);
+        let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
         let is_turing_plus = matches!(
             family,
             ArchFamily::Turing

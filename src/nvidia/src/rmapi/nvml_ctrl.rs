@@ -3180,6 +3180,121 @@ pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP
     with_vpstate_v10_boost(clocks, read_prom_vbios_vpstate_v10_boost_khz(&mut rd32))
 }
 
+/// VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`, regulator mode `3` = PWM)
+/// parameters verified against 580.178.04 `_nv000251rm` (`6b5d1b1w`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltPwmV50 {
+    pub min_uv: u32,
+    pub max_uv: u32,
+    pub base_uv: i32,
+    pub offset_scale_uv: i32,
+}
+
+impl VbiosVoltPwmV50 {
+    /// Reads live core voltage (uV) from `NV_THERM_VID0_PWM` (`0x2_0340`, period bits `[11:0]`)
+    /// and `NV_THERM_VID1_PWM` (`0x2_0344`, duty bits `[11:0]`), matching 580.178.04
+    /// `_nv059252rm` (`edx == 4`) and `_nv000251rm` (`0x2a7630..0x2a7669`).
+    #[inline(never)]
+    pub fn live_volt_uv(&self, mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
+        let raw_period = rd32(0x2_0340);
+        let raw_duty = rd32(0x2_0344);
+        if (raw_period >> 20) == 0xbad
+            || raw_period == u32::MAX
+            || (raw_duty >> 20) == 0xbad
+            || raw_duty == u32::MAX
+        {
+            return None;
+        }
+        let period = raw_period & 0x0fff;
+        let duty = raw_duty & 0x0fff;
+        if period == 0 || duty > period {
+            return None;
+        }
+        // `_nv000251rm` `0x2a7662..0x2a7669`: negative `offset_scale_uv` inverts raw duty.
+        let eff_duty = if self.offset_scale_uv < 0 {
+            period - duty
+        } else {
+            duty
+        };
+        let delta = (i64::from(eff_duty) * i64::from(self.offset_scale_uv)) / i64::from(period);
+        let uv = i64::from(self.base_uv).checked_add(delta)?;
+        if uv < i64::from(self.min_uv) || uv > i64::from(self.max_uv) {
+            return None;
+        }
+        let uv = u32::try_from(uv).ok()?;
+        (500_000..=1_500_000).contains(&uv).then_some(uv)
+    }
+}
+
+/// Sign-extends the 22-bit signed voltage field in Voltage Device Table 5.0
+/// (`_nv000251rm` `0x2a74f3..0x2a7506`: `shl $10; sar $31; shl $22; or (raw & 0xffffff)`).
+#[inline(always)]
+const fn sign_extend_volt_v50_22(raw: u32) -> i32 {
+    let sign = (((raw << 10) as i32) >> 31) as u32;
+    ((raw & 0x00ff_ffff) | (sign << 22)) as i32
+}
+
+/// Reads Maxwell/Kepler VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`,
+/// header version `0x50`, format `6b5d1b1w`, mode `3` = PWM) through 32-bit BAR0 reads
+/// with no stack ROM buffer.
+#[inline(never)]
+pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosVoltPwmV50> {
+    const TOKEN_PERF: u8 = 0x50;
+    const VOLT_DEV_SLOT: u32 = 0x0c;
+    const HEADER_MIN_BYTES: u32 = 26;
+    const REGULATOR_MODE_PWM: u8 = 3;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if size > PROM_BYTES - dptr || size < VOLT_DEV_SLOT + 4 {
+            continue;
+        }
+        let raw_ptr = prom_u32(&mut rd32, dptr + VOLT_DEV_SLOT);
+        let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
+        if ptr.checked_add(HEADER_MIN_BYTES)? > PROM_BYTES {
+            return None;
+        }
+        let ver = prom_u8(&mut rd32, ptr);
+        let hsz = u32::from(prom_u8(&mut rd32, ptr + 1));
+        if ver != 0x50 || hsz < HEADER_MIN_BYTES || ptr.checked_add(hsz)? > PROM_BYTES {
+            return None;
+        }
+        let mode = prom_u8(&mut rd32, ptr + 4) & 0x0f;
+        if mode != REGULATOR_MODE_PWM {
+            return None;
+        }
+        let min_uv = prom_u32(&mut rd32, ptr + 10) & 0x001f_ffff;
+        let max_uv = prom_u32(&mut rd32, ptr + 14) & 0x001f_ffff;
+        let base_uv = sign_extend_volt_v50_22(prom_u32(&mut rd32, ptr + 18));
+        let offset_scale_uv = sign_extend_volt_v50_22(prom_u32(&mut rd32, ptr + 22));
+        if min_uv < 400_000 || max_uv > 1_600_000 || min_uv > max_uv || offset_scale_uv == 0 {
+            return None;
+        }
+        return Some(VbiosVoltPwmV50 {
+            min_uv,
+            max_uv,
+            base_uv,
+            offset_scale_uv,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4558,6 +4673,141 @@ mod tests {
         );
         assert!(refetched_page0);
         assert!(!cache.take_read_failure());
+    }
+
+    #[test]
+    fn read_prom_vbios_volt_pwm_v50_parses_gm200_and_decodes_live_vid0() {
+        // Exact MSI GTX 980 Ti GAMING 6G (GM200, VBIOS 84.00.36.00.07) Voltage Device Table 5.0
+        // header (29 bytes) at BIT 'P' slot +0x0c.
+        let mut prom = [0u8; 0x500];
+        let mut bit_p = [0u8; 0x10];
+        bit_p[0x0c..0x10].copy_from_slice(&0x380u32.to_le_bytes());
+        prom[0x280..0x290].copy_from_slice(&bit_p);
+        prom[0x380..0x39d].copy_from_slice(&[
+            0x50, 0x1d, 0x04, 0x08, 0x03, 0x03, 0xf0, 0x41, 0x0f, 0xff, 0x1a, 0x28, 0x09, 0x00,
+            0x78, 0x74, 0x13, 0x00, 0x1a, 0x28, 0x09, 0x01, 0x56, 0x4a, 0x0a, 0x00, 0x00, 0x80,
+            0x00,
+        ]);
+        // BIT header at 0x1b0 with 1 token ('P' v2) and valid zero-sum checksum.
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x10, 0x00, 0x80, 0x02]);
+
+        let vp = read_prom_vbios_volt_pwm_v50(prom_reader(&prom)).expect("valid v5.0 PWM table");
+        assert_eq!(
+            vp,
+            VbiosVoltPwmV50 {
+                min_uv: 600_090,
+                max_uv: 1_275_000,
+                base_uv: 600_090,
+                offset_scale_uv: 674_390,
+            }
+        );
+
+        // Live GM200 P8 idle VID0 PWM: 0x20340 = 0x84 (period 132), 0x20344 = 0x49 (duty 73)
+        // -> 600_090 + (73 * 674_390) / 132 = 973_048 uV.
+        let uv = vp.live_volt_uv(|off| match off {
+            0x2_0340 => 0x0000_0084,
+            0x2_0344 => 0x0000_0049,
+            _ => 0,
+        });
+        assert_eq!(uv, Some(973_048));
+
+        // Reject bad PRI reads, zero period, duty > period.
+        assert_eq!(vp.live_volt_uv(|_| 0xbadf_1234), None);
+        assert_eq!(vp.live_volt_uv(|_| 0), None);
+        assert_eq!(
+            vp.live_volt_uv(|off| if off == 0x2_0340 { 100 } else { 101 }),
+            None
+        );
+
+        // Non-PWM mode (byte4 & 0x0f != 3) or wrong version returns None.
+        prom[0x384] = 0x01;
+        assert_eq!(read_prom_vbios_volt_pwm_v50(prom_reader(&prom)), None);
+        prom[0x384] = 0x03;
+        prom[0x380] = 0x40;
+        assert_eq!(read_prom_vbios_volt_pwm_v50(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn volt_pwm_v50_handles_negative_offset_scale_inversion() {
+        // Signed 22-bit negative offset_scale_uv (-500_000 uV) inverts duty = period - raw_duty.
+        let neg_raw = (-500_000i32 as u32) & 0x003f_ffff;
+        assert_eq!(sign_extend_volt_v50_22(neg_raw), -500_000);
+
+        let vp = VbiosVoltPwmV50 {
+            min_uv: 700_000,
+            max_uv: 1_250_000,
+            base_uv: 1_200_000,
+            offset_scale_uv: -500_000,
+        };
+        // period = 100, raw duty = 60 -> eff_duty = 40 -> 1_200_000 + (40 * -500_000) / 100 = 1_000_000 uV.
+        let uv = vp.live_volt_uv(|off| match off {
+            0x2_0340 => 100,
+            0x2_0344 => 60,
+            _ => 0,
+        });
+        assert_eq!(uv, Some(1_000_000));
+    }
+
+    #[test]
+    fn read_prom_vbios_volt_pwm_v50_parses_gm107_and_decodes_stock_vid_duties() {
+        // EVGA GeForce GTX 750 Ti (GM107, 10de:1380, subsystem 3842:3751, VBIOS 82.07.32.00.50).
+        // Voltage Device Table 5.0 header (29 bytes) at ROM 0x77eb, BIT 'P' v2 data 0x2c1,
+        // slot +0x0c. ROM sha256 6c967247...d9ee1733 (166,912 bytes).
+        let mut prom = [0u8; 0x500];
+        let mut bit_p = [0u8; 0x10];
+        bit_p[0x0c..0x10].copy_from_slice(&0x380u32.to_le_bytes());
+        prom[0x280..0x290].copy_from_slice(&bit_p);
+        prom[0x380..0x39d].copy_from_slice(&[
+            0x50, 0x1d, 0x04, 0x08, 0x03, 0x03, 0x88, 0x2a, 0x11, 0xff, 0xc0, 0x27, 0x09, 0x00,
+            0x80, 0x4f, 0x12, 0x00, 0xc0, 0x27, 0x09, 0x01, 0xc0, 0x27, 0x09, 0x00, 0x00, 0x80,
+            0x00,
+        ]);
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x10, 0x00, 0x80, 0x02]);
+
+        let vp = read_prom_vbios_volt_pwm_v50(prom_reader(&prom)).expect("valid v5.0 PWM table");
+        assert_eq!(
+            vp,
+            VbiosVoltPwmV50 {
+                min_uv: 600_000,
+                max_uv: 1_200_000,
+                base_uv: 600_000,
+                offset_scale_uv: 600_000,
+            }
+        );
+
+        // (0x20340, 0x20344) values that stock 580.178.04 read back on this board
+        // (mmiotrace stock-clock.HCQg1REx). 600_000 / 96 = 6_250 uV per duty step, exact.
+        for (period, duty, uv) in [
+            (0x60, 0x36, 937_500),   // before the driver's first write (POST value)
+            (0x60, 0x41, 1_006_250), // first write after load
+            (0x60, 0x3a, 962_500),   // idle
+            (0x60, 0x48, 1_050_000), // P0 step 42
+            (0x60, 0x58, 1_150_000), // P0 step 50
+            (0x60, 0x60, 1_200_000), // P0 step 52: duty == period gives max_uv
+        ] {
+            let got = vp.live_volt_uv(|off| match off {
+                0x2_0340 => period,
+                0x2_0344 => duty,
+                _ => 0,
+            });
+            assert_eq!(got, Some(uv), "period {period:#x} duty {duty:#x}");
+        }
     }
 
     #[test]

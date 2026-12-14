@@ -817,6 +817,21 @@ pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
     }
 }
 
+/// Returns the `PMC_BOOT_0` implementation nibble for `minor` (0 if unknown).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_impl_of_minor(minor: u8) -> u32 {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(gpu_id) = (&*ptr).gpus.gpu_id_of_minor(u32::from(minor)) else {
+            return 0;
+        };
+        (&*ptr).gpus.facts(gpu_id).map_or(0, |f| f.arch()[1])
+    }
+}
+
 /// Returns the allocation page size (in bytes) of a `0x40` video memory object.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {
@@ -2391,13 +2406,10 @@ pub(crate) unsafe fn activate_runtime(
             });
             ANY_CE_INVALIDATED =
                 node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
-        } else if node
-            .gpus
-            .facts(gpu_id)
-            .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
-        {
-            // A GPU parked while `Invalidated` reactivated without `nvlink_ready`: retry its
-            // live CE register snapshot immediately now that its engine is active again.
+        } else if node.gpus.invalidate_gv100_ce_from_earlier_runtime(gpu_id) {
+            // Reactivated without `nvlink_ready`: a GV100 map published by an earlier runtime,
+            // or one parked while `Invalidated`, is re-read from the live CE registers now that
+            // the engine is active again; a failed read keeps it `Invalidated` (#500).
             refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
@@ -2619,7 +2631,11 @@ pub(crate) unsafe fn update_live_telemetry(
             }
         }
         if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_200_000).contains(&uv) {
+            if (500_000..=1_500_000).contains(&uv) {
+                f.live_volt_uv = uv;
+            }
+        } else if let Some(vp) = f.vbios_volt_pwm {
+            if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
         }
@@ -2765,6 +2781,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                facts.vbios_volt_pwm =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
             } else {
                 // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
@@ -2838,6 +2856,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             facts.vbios_clocks,
                             boost,
                         );
+                        let acpi_volt =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_volt = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_volt
+                        };
+                        facts.vbios_volt_pwm = acpi_volt.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
+                        });
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -2861,6 +2891,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                    facts.vbios_volt_pwm =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 }
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
@@ -4770,10 +4802,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
                 nonstall_bits: (1u32 << 1) | (1u32 << 2),
                 other_bits: 0,
             },
-            msi_policy: GspSingleMsiPolicy {
-                rearm_msi: false,
-                gsp_retrigger: false,
-            },
+            msi_policy: GspSingleMsiPolicy::ZERO,
             fault_attached: false,
             fault_top_bit: 0,
             slot_gsp: crate::ga10x_events::SLOT_GSP,
@@ -5489,6 +5518,38 @@ pub(crate) unsafe fn query_gpu_hw_facts(
             bar1_size,
             uses_gsp,
         ))
+    }
+}
+
+/// Runs `f` with the RM facts of `gpu_id` (`None` when the node or the GPU is absent),
+/// holding the node mutex for the whole call. The first open of a device node writes those
+/// facts (`nv_rs_rmapi_gpu_open`, the attach register read) holding only that mutex, so a
+/// reader under `nv_rs_rm_api_lock` alone could see a `CeState` half-stored.
+///
+/// # Safety
+/// The caller does not hold the node mutex. It may hold `nv_rs_rm_api_lock`: the lock order
+/// is `nv_rs_rm_api_lock`, then the node mutex, never the reverse.
+#[inline(never)]
+pub(crate) unsafe fn with_gpu_facts<T>(
+    gpu_id: Option<u32>,
+    f: impl FnOnce(Option<&nv_rs_core::rmapi::gpu::GpuFacts>) -> T,
+) -> T {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let node = RMAPI_NODE_PTR;
+        let facts = match gpu_id {
+            Some(id) if valid(node) => (&*node).gpus.facts(id),
+            _ => None,
+        };
+        let out = f(facts);
+        nv_rs_rmapi_node_unlock();
+        out
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        f(None)
     }
 }
 

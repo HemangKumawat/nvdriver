@@ -1330,12 +1330,22 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3
-            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
-        {
-            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() } {
+            // CEs were left disabled with another PCE2LCE map (warm handoff, #134): bond the
+            // bring-up record (#500) before they run. If it does not read back, stop here,
+            // before the engine reset releases the CEs; teardown restores the saved
+            // NV_PMC_ENABLE, which has every CE bit clear, so they stay held.
+            // With nvlink=0 it still repairs a half-written map left by an earlier failed step.
+            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard, unsafe {
+                nv_rs_nvlink_enabled()
+            }) {
+                Ok(false) => {}
+                Ok(true) => unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) },
+                Err(status) => {
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 2) };
+                    return Err(status);
+                }
+            }
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
@@ -1510,6 +1520,15 @@ impl<'a> StageOwner<'a> {
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(mut guard) => {
+                // A failed CE map step leaves CE0..CE8 held on a map that may be half written
+                // (#500). Do not release them here unless the map reads back as the default or
+                // a stock record. Another chip, and a GV100 with no CE held, write `saved` as
+                // before.
+                let saved = if self.level >= 3 {
+                    nv_rs_core::gpu::nvlink_gv100::gv100_ce_teardown_pmc_enable(&mut guard, saved)
+                } else {
+                    saved
+                };
                 let pmc = guard.write(mc_load::PMC_ENABLE, saved);
                 unsafe { nv_rs_os_busy_us(2) };
                 let bus = if self.mc_reset_status.is_some() {

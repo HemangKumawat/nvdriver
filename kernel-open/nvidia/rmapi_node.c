@@ -4303,6 +4303,33 @@ static void nv_rs_rmapi_sync_bounced_range_locked(struct nv_rs_rmapi_alloc *allo
                                                   bool for_device);
 
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
+/* Validates a kernel-accessible range and makes sure the kernel mapping
+ * exists. Caller holds `nv_rs_rmapi_alloc_lock` and has checked `external_dma`
+ * and the total-size bounds. */
+static u32 nv_rs_rmapi_kernel_range_locked(struct nv_rs_rmapi_alloc *alloc,
+                                           u64 offset, size_t length)
+{
+    u32 rc = 0;
+
+    if (length > 0) {
+        u64 start_pg = offset >> PAGE_SHIFT;
+        u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
+        int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+                                                            end_pg - start_pg + 1);
+
+        if (pend < 0)
+            rc = NV_RS_STATUS_NO_MEMORY;
+        else if (pend > 0)
+            rc = NV_RS_STATUS_BUSY_RETRY;
+    }
+    if (!rc && !alloc->kernel) {
+        alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+        if (!alloc->kernel)
+            rc = NV_RS_STATUS_NO_MEMORY;
+    }
+    return rc;
+}
+
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -4320,22 +4347,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            if (length > 0) {
-                u64 start_pg = offset >> PAGE_SHIFT;
-                u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
-                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                    end_pg - start_pg + 1);
-
-                if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-                else if (pend > 0)
-                    rc = NV_RS_STATUS_BUSY_RETRY;
-            }
-            if (!rc && !alloc->kernel) {
-                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                if (!alloc->kernel)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-            }
+            rc = nv_rs_rmapi_kernel_range_locked(alloc, offset, length);
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
                     .offset = offset,
@@ -4397,22 +4409,7 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            if (length > 0) {
-                u64 start_pg = offset >> PAGE_SHIFT;
-                u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
-                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                    end_pg - start_pg + 1);
-
-                if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-                else if (pend > 0)
-                    rc = NV_RS_STATUS_BUSY_RETRY;
-            }
-            if (!rc && !alloc->kernel) {
-                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                if (!alloc->kernel)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-            }
+            rc = nv_rs_rmapi_kernel_range_locked(alloc, offset, length);
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
                     .offset = offset,
@@ -5994,59 +5991,66 @@ static u32 nv_rs_rmapi_dma_mark_needs_sync_range_locked(struct nv_rs_rmapi_alloc
                                                               pg_count, NULL, &scan_budget);
 }
 
+/* Common atomic-range validation: bounds, pending unmaps, and any bounced or
+ * non-coherent streaming DMA that would invalidate a bare CPU atomic. Returns 0
+ * when the range is safe. Caller holds `nv_rs_rmapi_alloc_lock` and has already
+ * checked `external_dma`/`writable`. */
+static u32 nv_rs_rmapi_atomic_range_status_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                  u64 offset, u64 length)
+{
+	u64 total = alloc->count << PAGE_SHIFT;
+	u64 start_pg;
+	u64 end_pg;
+	int pend;
+	struct nv_rs_dma_check_ctx check_ctx = {
+		.alloc = alloc,
+		.offset = offset,
+		.length = length,
+		.needs_sync = false,
+	};
+	int alias_rc;
+
+	if (offset > total || length > total - offset)
+		return NV_RS_STATUS_INVALID_ARGUMENT;
+	start_pg = offset >> PAGE_SHIFT;
+	end_pg = (offset + length - 1) >> PAGE_SHIFT;
+	pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+	                                                end_pg - start_pg + 1);
+
+	if (pend < 0)
+		return NV_RS_STATUS_NO_MEMORY;
+	if (pend > 0)
+		return NV_RS_STATUS_BUSY_RETRY;
+	nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
+	if (!check_ctx.needs_sync) {
+		alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
+
+		if (alias_rc < 0)
+			return NV_RS_STATUS_NO_MEMORY;
+		if (alias_rc > 0)
+			check_ctx.needs_sync = true;
+	}
+	return check_ctx.needs_sync ? NV_RS_STATUS_NOT_SUPPORTED : 0;
+}
+
 /* Validates that `[offset, offset + length)` on `token` has no active bounced/non-coherent
  * streaming DMA mappings that would invalidate bare CPU atomic CAS. */
 u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
 {
-    struct nv_rs_rmapi_alloc *alloc;
-    u64 total;
-    u32 rc = 0;
+	struct nv_rs_rmapi_alloc *alloc;
+	u32 rc;
 
-    (void)gpu_id;
-    if (length == 0)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || alloc->external_dma || !alloc->writable) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else {
-        total = alloc->count << PAGE_SHIFT;
-        if (offset > total || length > total - offset) {
-            rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            u64 start_pg = offset >> PAGE_SHIFT;
-            u64 end_pg = (offset + length - 1) >> PAGE_SHIFT;
-            int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                end_pg - start_pg + 1);
-
-            if (pend < 0) {
-                rc = NV_RS_STATUS_NO_MEMORY;
-            } else if (pend > 0) {
-                rc = NV_RS_STATUS_BUSY_RETRY;
-            } else {
-                struct nv_rs_dma_check_ctx check_ctx = {
-                    .alloc = alloc,
-                    .offset = offset,
-                    .length = length,
-                    .needs_sync = false,
-                };
-
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-                if (!check_ctx.needs_sync) {
-                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
-
-                    if (alias_rc < 0)
-                        rc = NV_RS_STATUS_NO_MEMORY;
-                    else if (alias_rc > 0)
-                        check_ctx.needs_sync = true;
-                }
-                if (!rc && check_ctx.needs_sync)
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
-            }
-        }
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    return rc;
+	(void)gpu_id;
+	if (length == 0)
+		return NV_RS_STATUS_INVALID_ARGUMENT;
+	mutex_lock(&nv_rs_rmapi_alloc_lock);
+	alloc = nv_rs_rmapi_alloc_find(token);
+	if (!alloc || alloc->external_dma || !alloc->writable)
+		rc = NV_RS_STATUS_INVALID_ARGUMENT;
+	else
+		rc = nv_rs_rmapi_atomic_range_status_locked(alloc, offset, length);
+	mutex_unlock(&nv_rs_rmapi_alloc_lock);
+	return rc;
 }
 
 /* Shared locked helper validating that `[offset, offset + length)` on `alloc` has no
@@ -6055,33 +6059,10 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
 static u32 nv_rs_rmapi_pin_atomic_locked(struct nv_rs_rmapi_alloc *alloc,
                                          u64 offset, u64 length)
 {
-    u64 start_pg = offset >> PAGE_SHIFT;
-    u64 end_pg = (offset + length - 1) >> PAGE_SHIFT;
-    int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                        end_pg - start_pg + 1);
-    struct nv_rs_dma_check_ctx check_ctx = {
-        .alloc = alloc,
-        .offset = offset,
-        .length = length,
-        .needs_sync = false,
-    };
+    u32 rc = nv_rs_rmapi_atomic_range_status_locked(alloc, offset, length);
 
-    if (pend < 0)
-        return NV_RS_STATUS_NO_MEMORY;
-    if (pend > 0)
-        return NV_RS_STATUS_BUSY_RETRY;
-
-    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-    if (!check_ctx.needs_sync) {
-        int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
-
-        if (alias_rc < 0)
-            return NV_RS_STATUS_NO_MEMORY;
-        if (alias_rc > 0)
-            check_ctx.needs_sync = true;
-    }
-    if (check_ctx.needs_sync)
-        return NV_RS_STATUS_NOT_SUPPORTED;
+    if (rc)
+        return rc;
     if (alloc->atomic_pin_count == U64_MAX || nv_rs_rmapi_total_atomic_pins == U64_MAX)
         return NV_RS_STATUS_NO_MEMORY;
     alloc->atomic_pin_count++;
@@ -6094,26 +6075,20 @@ static u32 nv_rs_rmapi_pin_atomic_locked(struct nv_rs_rmapi_alloc *alloc,
  * cannot silently introduce a bounced or non-coherent mapping on this allocation. */
 u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length)
 {
-    struct nv_rs_rmapi_alloc *alloc;
-    u64 total;
-    u32 rc = 0;
+	struct nv_rs_rmapi_alloc *alloc;
+	u32 rc;
 
-    (void)gpu_id;
-    if (length == 0)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || alloc->external_dma || !alloc->writable) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else {
-        total = alloc->count << PAGE_SHIFT;
-        if (offset > total || length > total - offset)
-            rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        else
-            rc = nv_rs_rmapi_pin_atomic_locked(alloc, offset, length);
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    return rc;
+	(void)gpu_id;
+	if (length == 0)
+		return NV_RS_STATUS_INVALID_ARGUMENT;
+	mutex_lock(&nv_rs_rmapi_alloc_lock);
+	alloc = nv_rs_rmapi_alloc_find(token);
+	if (!alloc || alloc->external_dma || !alloc->writable)
+		rc = NV_RS_STATUS_INVALID_ARGUMENT;
+	else
+		rc = nv_rs_rmapi_pin_atomic_locked(alloc, offset, length);
+	mutex_unlock(&nv_rs_rmapi_alloc_lock);
+	return rc;
 }
 
 /* Releases one atomic CAS pin acquired by `nv_rs_rmapi_os_mem_pin_atomic`.

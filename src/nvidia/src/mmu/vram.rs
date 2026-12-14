@@ -197,15 +197,24 @@ const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64
 /// claim that an unknown device implements these registers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VramSizing {
-    MaxwellFbpa { gm20x: bool },
+    MaxwellFbpa {
+        gm20x: bool,
+    },
     LocalMemoryRange,
     FbSizeMbWithGa100Fallback,
+    /// Kepler GK10x/GK11x.
+    ///
+    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
+    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
+    /// `0x10ce0` path is the one the original uses.  No size is claimed.
+    Kepler,
 }
 
 impl VramSizing {
     pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
         use crate::gpu::chip_arch::ArchFamily as A;
         match family {
+            A::Kepler => Self::Kepler,
             A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
             A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
             A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,
@@ -241,6 +250,13 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
+        VramSizing::Kepler => {
+            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
+            // `0x10ce0` paths are not the ones the original uses.  The 470
+            // driver's Kepler VRAM sizing is not modelled yet, so no size is
+            // claimed here.
+            return None;
+        }
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.

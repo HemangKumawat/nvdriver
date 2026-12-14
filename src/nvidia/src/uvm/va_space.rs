@@ -149,9 +149,28 @@ impl GpuProperties {
 
     /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
-    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
-    /// GV11B Xavier, or unknown `0`) supports both.
+    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta (`0x140` GV100, `0x150`
+    /// GV11B Xavier, or unknown `0`) keeps the 49-bit window. Blackwell2 (`0x1b0`,
+    /// GB202 and the other GB20x dies) uses the 57-bit MMU already in
+    /// `mmu::Architecture::Blackwell` and `mmu_v3::NUM_VA_BITS`. Stock
+    /// `uvm_hal_blackwell_arch_init_properties` (580.178.04) sets `max_channel_va`
+    /// to `1 << 57`. `can_address` still admits the lower canonical half
+    /// (`end < 1 << 56`) when `va_bits == 57`. `page_sizes` is what
+    /// `map_sked_reflected` admits. Stock `page_sizes_blackwell` also lists
+    /// 512M and 256G, but the kernel writes one 4 KiB SKED PTE per page while
+    /// `nv_rs_uvm_ioctl` holds the RM node lock and `nv_rs_uvm_lock`. A 256 GiB
+    /// length is 67,108,864 iterations, so those two sizes stay out of the
+    /// discrete mask until one large SKED PTE exists. The MMU walker in
+    /// `mmu.rs` still lists them. Implementation `0xb` (GB20B) keeps the
+    /// integrated set, 4K, 64K and 2M, which is also the discrete set here.
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
+        Self::for_arch_impl(id, uuid, arch, 0)
+    }
+
+    /// Same as [`Self::for_arch`], with the `PMC_BOOT_0` implementation nibble.
+    /// GB20B is `0xb`. Discrete Blackwell2, including GB202 implementation 2,
+    /// does not add 512M or 256G to `page_sizes`.
+    pub const fn for_arch_impl(id: u8, uuid: [u8; 16], arch: u32, implementation: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
@@ -163,6 +182,15 @@ impl GpuProperties {
                 props.replayable_faults_supported = true;
             }
             0x140 | 0x150 => {}
+            0x1b0 => {
+                props.va_bits = 57;
+                props.max_channel_va = 1 << 57;
+                // Discrete dies share the integrated sizes. 512M and 256G would
+                // pass the SKED gate and then loop as 4 KiB PTEs under both locks.
+                if implementation != 0xb {
+                    props.page_sizes = 0x1000 | 0x1_0000 | 0x20_0000;
+                }
+            }
             _ => {}
         }
         props
@@ -287,8 +315,20 @@ pub trait Backend {
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
-    /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
-    /// of overlapping mappings: `DupMemory`, placement and size checks,
+    /// Object ownership and backing bounds, before an overlapping external mapping
+    /// is removed. The default accepts. The kernel backend rejects an unauthorized
+    /// object and a range that runs past the allocation.
+    fn external_alloc_bounds(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// `uvm_map_external_allocation_on_gpu` after its address checks, the bounds
+    /// preflight, and the removal of overlapping mappings: placement,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
     fn map_external(
         &mut self,
@@ -701,6 +741,17 @@ fn can_address(environment: &Environment, gpu: &GpuProperties, address: u64, siz
         (1u64 << shift, u64::MAX)
     };
     end < first || address >= outer
+}
+
+/// A 57-bit channel window must sit in one canonical half. `mmu_v3::va_indices_4k`
+/// keeps bit 56 alone, so `1 << 56` and `0xff00_0000_0000_0000` select the same
+/// PTE. External maps already refuse that hole. Other VA widths keep the numeric
+/// `max_channel_va` check only.
+fn channel_window_canonical(va_bits: u8, base: u64, end: u64) -> bool {
+    if va_bits != 57 {
+        return true;
+    }
+    end < (1u64 << 56) || (base >= 0xff00_0000_0000_0000 && end >= base)
 }
 
 impl<const R: usize, const C: usize> VaSpace<R, C> {
@@ -1568,6 +1619,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::OUT_OF_RANGE;
                 break;
             }
+            // A rejected object or a range past the allocation must not drop the
+            // mapping that already covers this VA. Addressability alone does not
+            // check either. The 57-bit window reaches this path; the old 49-bit
+            // window returned OUT_OF_RANGE first.
+            let bounds = backend.external_alloc_bounds(token, &memory, length, offset)?;
+            if bounds != status::OK {
+                result = bounds;
+                break;
+            }
+            // Video and system memory reject an offset that is not a multiple of
+            // 4 KiB. That used to run after the unmap below. Base and length
+            // already failed above. Refuse here so the old mapping stays.
+            if !offset.is_multiple_of(PAGE_SIZE_4K) {
+                result = status::INVALID_ARGUMENT;
+                break;
+            }
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
@@ -2062,7 +2129,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
             let end = base + length - 1;
-            if end >= gpu.max_channel_va {
+            // The numeric limit stays `1 << 57`. The hole under that limit is not
+            // a distinct address: it selects the upper-canonical PTE.
+            if end >= gpu.max_channel_va || !channel_window_canonical(gpu.va_bits, base, end) {
                 result = status::OUT_OF_RANGE;
             }
             // create_va_ranges.

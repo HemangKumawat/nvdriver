@@ -43,6 +43,7 @@ struct nv_rs_hwmon_sample {
 #define NV_RS_LLM_VALID_ECC        (1u << 3)
 #define NV_RS_LLM_VALID_PCIE       (1u << 4)
 #define NV_RS_LLM_VALID_CLK_BOUNDS (1u << 5)
+#define NV_RS_LLM_VALID_VRAM_FREE  (1u << 6)
 
 /* Layout-identical to Rust `kernel::ga10x::LlmHealth` (128 bytes, explicit padding). */
 struct nv_rs_llm_health {
@@ -82,6 +83,9 @@ struct nv_rs_llm_health {
 #define NV_RS_DEEP_VALID_FAN_PWM    (1u << 2)
 #define NV_RS_DEEP_VALID_DIE_INFO   (1u << 3)
 #define NV_RS_DEEP_VALID_RUSD_EXTRA (1u << 4)
+#define NV_RS_DEEP_VALID_PEX12V     (1u << 5)
+#define NV_RS_DEEP_VALID_EXT12V     (1u << 6)
+#define NV_RS_DEEP_VALID_TPC        (1u << 7)
 
 /* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (144 bytes, zero padding). */
 struct nv_rs_deep_telemetry {

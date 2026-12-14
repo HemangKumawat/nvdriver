@@ -1020,3 +1020,13 @@ unsafe fn device_software_run(
         checks
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_apply_clk_offsets(_domain_mask: u32) -> i32 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    0
+}

@@ -692,7 +692,8 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     p.0[2480 / 8] = 185_400;
     p.0[2496 / 8] = ts;
     p.0[2504 / 8] = 212_500;
-    // pciBusData @ 2536: packed PCIE_GEN_INFO 0x0044_4000 (CURR_LEVEL bits 19:16 = 4 -> Gen5), crc=2, nonfatal=1
+    // pciBusData @ 2536: packed PCIE_GEN_INFO 0x0044_4000 (CURR_LEVEL bits 19:16 = 4 -> Gen5),
+    // data[2]=crc=2, data[6]=nonfatal=1 (must NOT inflate fatal), data[7]=fatal=0.
     p.0[2536 / 8] = ts;
     p.0[2544 / 8] = 0x0044_4000u64;
     p.0[2552 / 8] = 2u64;
@@ -719,11 +720,43 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     assert_eq!(got.inst_power_uw, Some(212_500_000));
     assert_eq!(got.pcie_gen, Some(5));
     assert_eq!(got.pcie_corr_errors, Some(2));
-    assert_eq!(got.pcie_fatal_errors, Some(1));
+    assert_eq!(got.pcie_fatal_errors, Some(0));
     assert_eq!(got.fan_rpm_0, Some(1450));
     assert_eq!(got.fan_rpm_1, Some(1420));
 
+    // Actual fatal counter (data[7], upper 32 bits of word at +32) is reported on its own.
+    p.0[2568 / 8] = (3u64 << 32) | 1u64;
+    assert_eq!(read_r620_telemetry(&p).pcie_fatal_errors, Some(3));
+
+    // Overflowing raw S24.8 temperature (1_099_520_000 -> 4_295_000_000 mC) must NOT wrap into valid range.
+    p.0[2320 / 8] = 1_099_520_000u64;
+    assert_eq!(read_r620_telemetry(&p).temp_mc, None);
+
     // Write-in-progress timestamp (odd sequence) rejects that block cleanly.
     p.0[2312 / 8] = SEQ_START + 5;
+    p.0[2320 / 8] = (52 * 256 + 128) as u64;
     assert_eq!(read_r620_telemetry(&p).temp_mc, None);
+}
+
+#[test]
+fn failed_initial_kernel_poll_mask_is_retained_and_retried_by_reconcile() {
+    let mut t: Table = Table::new();
+    t.add_buffer(1, 0x100, false, false).unwrap();
+    assert_eq!(t.link(1, |_, _| status::OK), status::OK);
+
+    // Initial kernel poll mask RPC fails transiently; desired mask must remain set and dirty.
+    assert_eq!(
+        t.set_kernel_poll_mask(1, KERNEL_TELEMETRY_MASK, |_, _| status::TIMEOUT),
+        status::TIMEOUT
+    );
+    let mut retried = Vec::new();
+    assert_eq!(
+        t.reconcile(1, |gpu, req| {
+            retried.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].1.mask, KERNEL_TELEMETRY_MASK);
 }

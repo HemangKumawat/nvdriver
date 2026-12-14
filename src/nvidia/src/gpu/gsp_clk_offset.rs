@@ -34,6 +34,11 @@ const CTRL_STRIDE: usize = 48;
 pub const CLK_DOMAIN_GPCCLK: u32 = 0x0000_0001;
 pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
 
+/// Domain selection bits for masked clock-offset patching.
+pub const DOMAIN_MASK_GPC: u32 = 1 << 0;
+pub const DOMAIN_MASK_MEM: u32 = 1 << 1;
+pub const DOMAIN_MASK_BOTH: u32 = DOMAIN_MASK_GPC | DOMAIN_MASK_MEM;
+
 /// One programmable clock domain entry extracted from `0x2080_9029`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DomainRange {
@@ -70,6 +75,17 @@ pub struct AppliedOffsets {
     pub mclk_khz: i32,
     /// Bit 0 = GPCCLK patched, bit 1 = MCLK patched.
     pub patched_mask: u32,
+}
+
+/// Extended patch outcome including previous hardware deltas (for rollback) and
+/// any requested domain whose programmable bit was absent from `0x2080_9029`/`0x2080_9030`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaskedPatch {
+    pub applied: AppliedOffsets,
+    pub prev_gpc_khz: i32,
+    pub prev_mclk_khz: i32,
+    /// Bit 0 = GPCCLK requested in `domain_mask` but unprogrammable/missing, bit 1 = MCLK.
+    pub missing_mask: u32,
 }
 
 /// Parses `0x2080_9029` (`GET_INFO`, 904 B on R580) and returns programmable GPCCLK/MCLK ranges.
@@ -166,40 +182,77 @@ pub fn patch_control_offsets_with_zero(
     mem_offset_mhz: i32,
     allow_zero: bool,
 ) -> AppliedOffsets {
-    let mut out = AppliedOffsets::default();
+    patch_control_offsets_khz_masked(
+        domains,
+        control,
+        i64::from(gpc_offset_mhz).saturating_mul(1000),
+        i64::from(mem_offset_mhz).saturating_mul(500),
+        allow_zero,
+        DOMAIN_MASK_BOTH,
+    )
+    .applied
+}
+
+/// Patches only the domains selected by `domain_mask` (`DOMAIN_MASK_GPC` / `DOMAIN_MASK_MEM`)
+/// using target real deltas in kHz, preserving untouched domains and recording the previous
+/// hardware kHz delta (for multi-GPU rollback) plus any requested domain missing its
+/// programmable bit in `domains` or `control`.
+#[inline(never)]
+pub fn patch_control_offsets_khz_masked(
+    domains: &ProgDomains,
+    control: &mut [u8],
+    gpc_target_khz: i64,
+    mclk_target_khz: i64,
+    allow_zero: bool,
+    domain_mask: u32,
+) -> MaskedPatch {
+    let mut out = MaskedPatch::default();
     if control.len() < CONTROL_BYTES {
+        out.missing_mask = domain_mask & DOMAIN_MASK_BOTH;
         return out;
     }
     let obj_mask = get::u32(control, 0).unwrap_or(0);
     let prog_mask = get::u32(control, 4).unwrap_or(0) & obj_mask;
-    if allow_zero || gpc_offset_mhz != 0 {
+    if (domain_mask & DOMAIN_MASK_GPC) != 0 && (allow_zero || gpc_target_khz != 0) {
+        let mut ok = false;
         if let Some(gpc) = domains.gpc {
             let idx = usize::from(gpc.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
-                let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
+                ok = true;
+                let khz = gpc.clamp_khz(gpc_target_khz);
                 let off = HEADER_BYTES + idx * CTRL_STRIDE + 0x08;
                 let cur = get::u32(control, off).unwrap_or(0) as i32;
+                out.prev_gpc_khz = cur;
                 if (allow_zero && cur != khz) || (!allow_zero && khz != 0) {
                     set::u32(control, off, khz as u32);
-                    out.gpc_khz = khz;
-                    out.patched_mask |= 1;
+                    out.applied.gpc_khz = khz;
+                    out.applied.patched_mask |= DOMAIN_MASK_GPC;
                 }
             }
         }
+        if !ok {
+            out.missing_mask |= DOMAIN_MASK_GPC;
+        }
     }
-    if allow_zero || mem_offset_mhz != 0 {
+    if (domain_mask & DOMAIN_MASK_MEM) != 0 && (allow_zero || mclk_target_khz != 0) {
+        let mut ok = false;
         if let Some(mclk) = domains.mclk {
             let idx = usize::from(mclk.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
-                let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
+                ok = true;
+                let khz = mclk.clamp_khz(mclk_target_khz);
                 let off = HEADER_BYTES + idx * CTRL_STRIDE + 0x08;
                 let cur = get::u32(control, off).unwrap_or(0) as i32;
+                out.prev_mclk_khz = cur;
                 if (allow_zero && cur != khz) || (!allow_zero && khz != 0) {
                     set::u32(control, off, khz as u32);
-                    out.mclk_khz = khz;
-                    out.patched_mask |= 2;
+                    out.applied.mclk_khz = khz;
+                    out.applied.patched_mask |= DOMAIN_MASK_MEM;
                 }
             }
+        }
+        if !ok {
+            out.missing_mask |= DOMAIN_MASK_MEM;
         }
     }
     out
@@ -368,5 +421,35 @@ mod tests {
         assert_eq!(applied.gpc_khz, 120_000);
         assert_eq!(applied.mclk_khz, 500_000);
         assert_eq!(applied.patched_mask, 3);
+    }
+
+    #[test]
+    fn masked_patch_preserves_other_domain_and_reports_missing_prog_bit() {
+        let domains = parse_prog_domains(&rtx4060_info_fixture()).unwrap();
+        let mut ctrl = rtx4060_ctrl_fixture();
+        // Seed live hardware offsets (e.g. set by NVML): GPC=+100 MHz, MCLK=+500 MHz real.
+        set::u32(&mut ctrl, 0x0010, 100_000u32);
+        set::u32(&mut ctrl, 0x0040, 500_000u32);
+
+        // Writing GPCCLK alone to 0 must NOT clobber MCLK and must capture prev_gpc_khz for rollback.
+        let p = patch_control_offsets_khz_masked(&domains, &mut ctrl, 0, 0, true, DOMAIN_MASK_GPC);
+        assert_eq!(p.missing_mask, 0);
+        assert_eq!(p.prev_gpc_khz, 100_000);
+        assert_eq!(p.applied.patched_mask, DOMAIN_MASK_GPC);
+        assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
+        assert_eq!(get::u32(&ctrl, 0x0040), Some(500_000));
+
+        // Clear MCLK programmable bit in GET_CONTROL -> writing MCLK must report missing_mask.
+        set::u32(&mut ctrl, 0x04, 0x0000_0001);
+        let p2 = patch_control_offsets_khz_masked(
+            &domains,
+            &mut ctrl,
+            0,
+            250_000,
+            true,
+            DOMAIN_MASK_MEM,
+        );
+        assert_eq!(p2.missing_mask, DOMAIN_MASK_MEM);
+        assert_eq!(p2.applied.patched_mask, 0);
     }
 }

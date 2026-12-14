@@ -330,9 +330,9 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     // temperatures[GPU=0] @ 2312: NvTemp (24.8 fixed-point deg C) @ +8.
     if let Some([w0]) = read_seqlock_words::<1>(io, 2312) {
         let raw = w0 as u32 as i32;
-        let mc = ((i64::from(raw) * 1000) >> 8) as i32;
+        let mc = (i64::from(raw) * 1000) >> 8;
         if (-40_000..=150_000).contains(&mc) {
-            out.temp_mc = Some(mc);
+            out.temp_mc = Some(mc as i32);
         }
     }
 
@@ -363,9 +363,9 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
         out.power_uw = Some(u64::from(pwr_mw).saturating_mul(1000));
     }
 
-    // pciBusData @ 2536: data[0..9] @ +8 (0=PCIE_GEN_INFO bitfield per ctrl2080bus.h:425-431,
-    // bits 19:16 = CURR_LEVEL 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr, 6..8=nonfatal/fatal/unsup).
-    if let Some([w0, w1, w2, w3, w4]) = read_seqlock_words::<5>(io, 2536) {
+    // pciBusData @ 2536: data[0..9] @ +8 (cl00de.h:322-330: 0=PCIE_GEN_INFO bits 19:16 = CURR_LEVEL
+    // 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr; 6=nonfatal, 7=fatal, 8=unsupported_req).
+    if let Some([w0, w1, w2, w3, _w4]) = read_seqlock_words::<5>(io, 2536) {
         let raw_gen = w0 as u32;
         let link_gen = if raw_gen == 0 {
             0
@@ -377,9 +377,7 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
             .saturating_add((w1 >> 32) as u32)
             .saturating_add(w2 as u32)
             .saturating_add((w2 >> 32) as u32);
-        let fatal = (w3 as u32)
-            .saturating_add((w3 >> 32) as u32)
-            .saturating_add(w4 as u32);
+        let fatal = (w3 >> 32) as u32;
         out.pcie_gen = Some(link_gen);
         out.pcie_corr_errors = Some(corr);
         out.pcie_fatal_errors = Some(fatal);
@@ -639,12 +637,12 @@ impl<A: RmAlloc> Table<A> {
         let Some(b) = self.buffer_mut(gpu) else {
             return status::NOT_SUPPORTED;
         };
-        let prev = b.kernel_mask;
+        // Keep the desired kernel mask on failure so subsequent reconciles retry it
+        // instead of dropping kernel telemetry for the lifetime of the module.
         b.kernel_mask = mask;
         let st = self.helper(gpu, send);
         if st != status::OK {
             if let Some(b) = self.buffer_mut(gpu) {
-                b.kernel_mask = prev;
                 b.dirty = true;
             }
         }

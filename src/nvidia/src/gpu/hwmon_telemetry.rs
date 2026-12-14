@@ -739,9 +739,18 @@ impl Default for R620PwrChannels {
     }
 }
 
+/// Presence bitmask bits for [`R620PowerRails::rail_mask`].
+pub const R620_RAIL_TOTAL: u32 = 1 << 0;
+pub const R620_RAIL_PEX12V: u32 = 1 << 1;
+pub const R620_RAIL_EXT12V: u32 = 1 << 2;
+pub const R620_RAIL_NVVDD: u32 = 1 << 3;
+pub const R620_RAIL_MSVDD: u32 = 1 << 4;
+
 /// Decoded per-rail electrical snapshot from R620 `0x2080_a613` (79936 B).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct R620PowerRails {
+    /// Bitmask of rails actually measured (`R620_RAIL_*`).
+    pub rail_mask: u32,
     pub total_mw: u32,
     pub total_ma: u32,
     pub total_mv: u32,
@@ -836,33 +845,49 @@ pub fn decode_r620_pwr_monitor_status(buf: &[u8], ch: &R620PwrChannels) -> Optio
     };
     let mut out = R620PowerRails::default();
     if let Some((mw, ma, mv)) = read_ch(ch.total) {
-        out.total_mw = mw;
-        out.total_ma = ma;
-        out.total_mv = mv;
-    } else if let Some(tot) = rd32(buf, 36) {
+        if mw > 0 || ma > 0 || mv > 0 {
+            out.total_mw = mw;
+            out.total_ma = ma;
+            out.total_mv = mv;
+            out.rail_mask |= R620_RAIL_TOTAL;
+        }
+    } else if let Some(tot) = rd32(buf, 36).filter(|&v| v > 0) {
         out.total_mw = tot;
+        out.rail_mask |= R620_RAIL_TOTAL;
     }
     if let Some((mw, ma, mv)) = read_ch(ch.pex12v) {
-        out.pex12v_mw = mw;
-        out.pex12v_ma = ma;
-        out.pex12v_mv = mv;
+        if mw > 0 || ma > 0 || mv > 0 {
+            out.pex12v_mw = mw;
+            out.pex12v_ma = ma;
+            out.pex12v_mv = mv;
+            out.rail_mask |= R620_RAIL_PEX12V;
+        }
     }
     if let Some((mw, ma, mv)) = read_ch(ch.ext12v) {
-        out.ext12v_mw = mw;
-        out.ext12v_ma = ma;
-        out.ext12v_mv = mv;
+        if mw > 0 || ma > 0 || mv > 0 {
+            out.ext12v_mw = mw;
+            out.ext12v_ma = ma;
+            out.ext12v_mv = mv;
+            out.rail_mask |= R620_RAIL_EXT12V;
+        }
     }
     if let Some((mw, ma, mv)) = read_ch(ch.nvvdd) {
-        out.nvvdd_mw = mw;
-        out.nvvdd_ma = ma;
-        out.nvvdd_mv = mv;
+        if mw > 0 || ma > 0 || mv > 0 {
+            out.nvvdd_mw = mw;
+            out.nvvdd_ma = ma;
+            out.nvvdd_mv = mv;
+            out.rail_mask |= R620_RAIL_NVVDD;
+        }
     }
     if let Some((mw, ma, mv)) = read_ch(ch.msvdd) {
-        out.msvdd_mw = mw;
-        out.msvdd_ma = ma;
-        out.msvdd_mv = mv;
+        if mw > 0 || ma > 0 || mv > 0 {
+            out.msvdd_mw = mw;
+            out.msvdd_ma = ma;
+            out.msvdd_mv = mv;
+            out.rail_mask |= R620_RAIL_MSVDD;
+        }
     }
-    (out.total_mw > 0 || out.ext12v_mv > 0 || out.nvvdd_mv > 0).then_some(out)
+    (out.rail_mask != 0).then_some(out)
 }
 
 /// Encodes an R620 `0x2080_852b` (`THERMAL_POLICY_GET_STATUS`) or `0x2080_852c` (`GET_CONTROL`) request.
@@ -1389,6 +1414,14 @@ mod tests {
         set_ch(&mut pms, 12, 58_110, 59_600, 975_000);
         set_ch(&mut pms, 13, 101_260, 98_790, 1_025_000);
         let rails = decode_r620_pwr_monitor_status(&pms, &ch).expect("pmgr status");
+        assert_eq!(
+            rails.rail_mask,
+            R620_RAIL_TOTAL
+                | R620_RAIL_PEX12V
+                | R620_RAIL_EXT12V
+                | R620_RAIL_NVVDD
+                | R620_RAIL_MSVDD
+        );
         assert_eq!(rails.total_mw, 230_380);
         assert_eq!(
             (rails.pex12v_mv, rails.ext12v_mv, rails.ext12v_ma),
@@ -1398,6 +1431,21 @@ mod tests {
             (rails.nvvdd_mv, rails.nvvdd_ma, rails.msvdd_mv),
             (1025, 98_790, 975)
         );
+
+        // PCIe-slot-only snapshot is valid, records only R620_RAIL_PEX12V, and an empty reply is None.
+        let pex_only_ch = R620PwrChannels {
+            mask: 1 << 1,
+            pex12v: 1,
+            ..R620PwrChannels::default()
+        };
+        let empty_pms = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS_R620];
+        assert_eq!(decode_r620_pwr_monitor_status(&empty_pms, &pex_only_ch), None);
+        let mut pex_pms = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS_R620];
+        set_ch(&mut pex_pms, 1, 14_200, 1_190, 11_930_000);
+        let pex_rails = decode_r620_pwr_monitor_status(&pex_pms, &pex_only_ch)
+            .expect("PCIe-only rail snapshot must succeed");
+        assert_eq!(pex_rails.rail_mask, R620_RAIL_PEX12V);
+        assert_eq!(pex_rails.pex12v_mv, 11_930);
 
         // 3. THERMAL_POLICY_GET_CONTROL (88 / 90 / 93 C) + GET_STATUS (Core / Hotspot / GDDR7)
         let mut tpc = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];

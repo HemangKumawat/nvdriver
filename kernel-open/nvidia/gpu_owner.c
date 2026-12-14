@@ -673,18 +673,40 @@ static bool unlock_nvenc_sessions = true;
 module_param(unlock_nvenc_sessions, bool, 0444);
 MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
 bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
-static bool disable_cuda_p2;
-module_param(disable_cuda_p2, bool, 0644);
-MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (runtime-writable via sysfs; default: 0)");
-bool nv_rs_disable_cuda_p2(void) { return READ_ONCE(disable_cuda_p2); }
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
-extern int nv_rs_ga10x_apply_clk_offsets(void);
+extern int nv_rs_ga10x_apply_clk_offsets(u32 domain_mask);
+extern int nv_rs_gsp_cuda_p2_toggle_ok(void);
+static bool disable_cuda_p2;
+static int nv_rs_disable_cuda_p2_set(const char *val, const struct kernel_param *kp)
+{
+    bool parsed = false;
+    int ret = kstrtobool(val, &parsed);
+    (void)kp;
+    if (ret != 0)
+        return ret;
+    nv_rs_rmapi_node_lock();
+    if (parsed != READ_ONCE(disable_cuda_p2)) {
+        ret = nv_rs_gsp_cuda_p2_toggle_ok();
+        if (ret == 0)
+            WRITE_ONCE(disable_cuda_p2, parsed);
+    }
+    nv_rs_rmapi_node_unlock();
+    return ret;
+}
+static const struct kernel_param_ops nv_rs_disable_cuda_p2_ops = {
+    .set = nv_rs_disable_cuda_p2_set,
+    .get = param_get_bool,
+};
+module_param_cb(disable_cuda_p2, &nv_rs_disable_cuda_p2_ops, &disable_cuda_p2, 0644);
+MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (runtime-writable via sysfs when idle; default: 0)");
+bool nv_rs_disable_cuda_p2(void) { return READ_ONCE(disable_cuda_p2); }
 static int gpc_clk_offset_mhz;
 static int mem_clk_offset_mhz;
 static int nv_rs_clk_offset_set(const char *val, const struct kernel_param *kp)
 {
     int *target = (int *)kp->arg;
+    u32 domain_mask = (target == &gpc_clk_offset_mhz) ? 1u : 2u;
     int prev;
     int parsed = 0;
     int ret = kstrtoint(val, 0, &parsed);
@@ -693,7 +715,7 @@ static int nv_rs_clk_offset_set(const char *val, const struct kernel_param *kp)
     nv_rs_rmapi_node_lock();
     prev = READ_ONCE(*target);
     WRITE_ONCE(*target, parsed);
-    ret = nv_rs_ga10x_apply_clk_offsets();
+    ret = nv_rs_ga10x_apply_clk_offsets(domain_mask);
     if (ret != 0)
         WRITE_ONCE(*target, prev);
     nv_rs_rmapi_node_unlock();

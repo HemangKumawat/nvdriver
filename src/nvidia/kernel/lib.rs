@@ -476,13 +476,34 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     }
 }
 
-/// Applies runtime-updated `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` to all active GA10x+ GPUs.
+/// Applies runtime-updated `gpc_clk_offset_mhz` (bit 0) or `mem_clk_offset_mhz` (bit 1)
+/// across all active GA10x+ GPUs, rolling back previously updated GPUs if any GPU fails.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_apply_clk_offsets() -> i32 {
+pub extern "C" fn nv_rs_ga10x_apply_clk_offsets(domain_mask: u32) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        ga10x::apply_runtime_clk_offsets()
+        ga10x::apply_runtime_clk_offsets(domain_mask)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = domain_mask;
+        0
+    }
+}
+
+/// Returns `0` when toggling `disable_cuda_p2` is safe (no outstanding `0x0080_1909`
+/// references on any mirrored device), or `-EBUSY` (`-16`) otherwise.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if gsp_route::cuda_p2_toggle_allowed() {
+            0
+        } else {
+            -16 // -EBUSY
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {

@@ -37,6 +37,8 @@ static u32 mock_last_power_limit_mw;
 static int mock_power_limit_rc;
 static struct nv_rs_llm_health mock_llm_health;
 static int mock_llm_health_rc = -ENODEV;
+static struct nv_rs_deep_telemetry mock_deep_telemetry;
+static int mock_deep_telemetry_rc = -ENODEV;
 
 int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw)
 {
@@ -57,8 +59,9 @@ int nv_rs_ga10x_deep_telemetry(u32 gpu_id, u32 query_mask, struct nv_rs_deep_tel
 {
     (void)gpu_id;
     (void)query_mask;
-    (void)out;
-    return -ENODEV;
+    if (mock_deep_telemetry_rc == 0 && out)
+        *out = mock_deep_telemetry;
+    return mock_deep_telemetry_rc;
 }
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
@@ -841,6 +844,7 @@ static void test_disabled_hwmon_stubs(void)
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */
 
+#if IS_ENABLED(CONFIG_HWMON)
 static void test_power_cap_write_and_llm_health(void)
 {
     char buf[512];
@@ -889,6 +893,8 @@ static void test_power_cap_write_and_llm_health(void)
     mock_llm_health.clk_gpc_max_mhz = 1000;
     mock_llm_health.clk_mem_min_mhz = -2000;
     mock_llm_health.clk_mem_max_mhz = 6000;
+    mock_llm_health.vram_total_bytes = 16ULL << 30;
+    mock_llm_health.vram_free_bytes = 12ULL << 30;
     mock_llm_health_rc = 0;
     CHECK(fan_rpm_show(&mock_dev, &dev_attr_fan_rpm, buf) > 0 &&
               strcmp(buf, "1300 1280\n") == 0,
@@ -907,10 +913,47 @@ static void test_power_cap_write_and_llm_health(void)
           "pcie_errors prints gen and counters");
     CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
               strstr(buf, "running=1 gmc=1 rusd=1") != NULL &&
+              strstr(buf, "vram_free=") == NULL &&
               strstr(buf, "gpc_max_mhz=1000 mem_min_mhz=-2000 mem_max_mhz=6000") != NULL,
-          "gsp_health formats full LLM diagnostic line");
+          "gsp_health omits vram_free when NV_RS_LLM_VALID_VRAM_FREE is unset");
+    mock_llm_health.valid_mask |= NV_RS_LLM_VALID_VRAM_FREE;
+    CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
+              strstr(buf, "vram_free=") != NULL,
+          "gsp_health prints vram_free when NV_RS_LLM_VALID_VRAM_FREE is set");
+
+    /* Deep power_rails: omit dv_mv when pex12v is absent; print dv_mv when both measured. */
+    memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_RAILS | NV_RS_DEEP_VALID_EXT12V;
+    mock_deep_telemetry.ext12v_mv = 11742;
+    mock_deep_telemetry_rc = 0;
+    CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+              strstr(buf, "dv_mv=") == NULL,
+          "power_rails omits dv_mv when pex12v is absent");
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_PEX12V;
+    mock_deep_telemetry.pex12v_mv = 11896;
+    CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+              strstr(buf, "dv_mv=154 ") != NULL,
+          "power_rails prints dv_mv when both pex12v and ext12v are measured");
+
+    /* Deep die_info: omit tpcs/sms/cuda_cores unless all GPCs replied (NV_RS_DEEP_VALID_TPC). */
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_DIE_INFO;
+    mock_deep_telemetry.phys_gpc_mask = 0x3f;
+    mock_deep_telemetry.gpc_count = 6;
+    mock_deep_telemetry.rop_count = 96;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
+              strstr(buf, "gpcs=6 rops=96") != NULL &&
+              strstr(buf, "tpcs=") == NULL,
+          "die_info omits partial tpcs/sms/cuda_cores when NV_RS_DEEP_VALID_TPC is unset");
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_TPC;
+    mock_deep_telemetry.tpc_count = 35;
+    mock_deep_telemetry.sm_count = 70;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
+              strstr(buf, "tpcs=35 sms=70 cuda_cores=8960") != NULL,
+          "die_info prints tpcs/sms/cuda_cores when NV_RS_DEEP_VALID_TPC is set");
+    mock_deep_telemetry_rc = -ENODEV;
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
+#endif /* IS_ENABLED(CONFIG_HWMON) */
 
 int main(void)
 {

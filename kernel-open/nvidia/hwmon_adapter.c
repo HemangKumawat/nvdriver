@@ -800,16 +800,30 @@ static ssize_t gsp_health_show(struct device *dev,
     rc = nv_rs_hwmon_read_llm_health(slot, &h);
     if (rc)
         return -ENODATA;
+    if (h.valid_mask & NV_RS_LLM_VALID_VRAM_FREE)
+        return sysfs_emit(
+            buf,
+            "running=%u gmc=%u rusd=%u lockdown=%u init_ms=%u rpc_ok=%llu rpc_err=%llu "
+            "xids=%u last_xid=%u vram_total=%llu vram_free=%llu bar1=%llu "
+            "gpc_min_mhz=%d gpc_max_mhz=%d mem_min_mhz=%d mem_max_mhz=%d\n",
+            h.gsp_running, h.gmc_mode, h.rusd_linked, h.in_lockdown,
+            h.gsp_init_ms,
+            (unsigned long long)h.rpc_ok_count, (unsigned long long)h.rpc_err_count,
+            h.xid_count, h.last_xid,
+            (unsigned long long)h.vram_total_bytes, (unsigned long long)h.vram_free_bytes,
+            (unsigned long long)h.bar1_size_bytes,
+            h.clk_gpc_min_mhz, h.clk_gpc_max_mhz,
+            h.clk_mem_min_mhz, h.clk_mem_max_mhz);
     return sysfs_emit(
         buf,
         "running=%u gmc=%u rusd=%u lockdown=%u init_ms=%u rpc_ok=%llu rpc_err=%llu "
-        "xids=%u last_xid=%u vram_total=%llu vram_free=%llu bar1=%llu "
+        "xids=%u last_xid=%u vram_total=%llu bar1=%llu "
         "gpc_min_mhz=%d gpc_max_mhz=%d mem_min_mhz=%d mem_max_mhz=%d\n",
         h.gsp_running, h.gmc_mode, h.rusd_linked, h.in_lockdown,
         h.gsp_init_ms,
         (unsigned long long)h.rpc_ok_count, (unsigned long long)h.rpc_err_count,
         h.xid_count, h.last_xid,
-        (unsigned long long)h.vram_total_bytes, (unsigned long long)h.vram_free_bytes,
+        (unsigned long long)h.vram_total_bytes,
         (unsigned long long)h.bar1_size_bytes,
         h.clk_gpc_min_mhz, h.clk_gpc_max_mhz,
         h.clk_mem_min_mhz, h.clk_mem_max_mhz);
@@ -844,23 +858,38 @@ static ssize_t power_rails_show(struct device *dev,
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     struct nv_rs_deep_telemetry d;
     int rc;
-    int dv_mv;
     (void)attr;
 
     rc = nv_rs_hwmon_read_deep(slot, NV_RS_DEEP_VALID_RAILS, &d);
     if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_RAILS))
         return -ENODATA;
-    dv_mv = (int)d.pex12v_mv - (int)d.ext12v_mv;
+    if ((d.valid_mask & (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) ==
+        (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) {
+        int dv_mv = (int)d.pex12v_mv - (int)d.ext12v_mv;
+
+        return sysfs_emit(
+            buf,
+            "total_mw=%u total_ma=%u total_mv=%u "
+            "pex12v_mw=%u pex12v_ma=%u pex12v_mv=%u "
+            "ext12v_mw=%u ext12v_ma=%u ext12v_mv=%u dv_mv=%d "
+            "nvvdd_mw=%u nvvdd_ma=%u nvvdd_mv=%u "
+            "msvdd_mw=%u msvdd_ma=%u msvdd_mv=%u inst_mw=%u\n",
+            d.total_mw, d.total_ma, d.total_mv,
+            d.pex12v_mw, d.pex12v_ma, d.pex12v_mv,
+            d.ext12v_mw, d.ext12v_ma, d.ext12v_mv, dv_mv,
+            d.nvvdd_mw, d.nvvdd_ma, d.nvvdd_mv,
+            d.msvdd_mw, d.msvdd_ma, d.msvdd_mv, d.inst_power_mw);
+    }
     return sysfs_emit(
         buf,
         "total_mw=%u total_ma=%u total_mv=%u "
         "pex12v_mw=%u pex12v_ma=%u pex12v_mv=%u "
-        "ext12v_mw=%u ext12v_ma=%u ext12v_mv=%u dv_mv=%d "
+        "ext12v_mw=%u ext12v_ma=%u ext12v_mv=%u "
         "nvvdd_mw=%u nvvdd_ma=%u nvvdd_mv=%u "
         "msvdd_mw=%u msvdd_ma=%u msvdd_mv=%u inst_mw=%u\n",
         d.total_mw, d.total_ma, d.total_mv,
         d.pex12v_mw, d.pex12v_ma, d.pex12v_mv,
-        d.ext12v_mw, d.ext12v_ma, d.ext12v_mv, dv_mv,
+        d.ext12v_mw, d.ext12v_ma, d.ext12v_mv,
         d.nvvdd_mw, d.nvvdd_ma, d.nvvdd_mv,
         d.msvdd_mw, d.msvdd_ma, d.msvdd_mv, d.inst_power_mw);
 }
@@ -915,12 +944,21 @@ static ssize_t die_info_show(struct device *dev,
     rc = nv_rs_hwmon_read_deep(slot, 0, &d);
     if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_DIE_INFO))
         return -ENODATA;
+    if (d.valid_mask & NV_RS_DEEP_VALID_TPC)
+        return sysfs_emit(
+            buf,
+            "phys_gpc_mask=0x%x gpcs=%u tpcs=%u sms=%u cuda_cores=%u "
+            "rops=%u l2_kib=%u bus_bits=%u ram_type=%u ram_vendor=%u video_mhz=%u\n",
+            d.phys_gpc_mask, d.gpc_count, d.tpc_count, d.sm_count,
+            d.sm_count * 128u, d.rop_count, d.l2_kib, d.bus_bits,
+            d.ram_type_vendor & 0xffffu, (d.ram_type_vendor >> 16) & 0xffffu,
+            d.video_clock_mhz);
     return sysfs_emit(
         buf,
-        "phys_gpc_mask=0x%x gpcs=%u tpcs=%u sms=%u cuda_cores=%u "
+        "phys_gpc_mask=0x%x gpcs=%u "
         "rops=%u l2_kib=%u bus_bits=%u ram_type=%u ram_vendor=%u video_mhz=%u\n",
-        d.phys_gpc_mask, d.gpc_count, d.tpc_count, d.sm_count,
-        d.sm_count * 128u, d.rop_count, d.l2_kib, d.bus_bits,
+        d.phys_gpc_mask, d.gpc_count,
+        d.rop_count, d.l2_kib, d.bus_bits,
         d.ram_type_vendor & 0xffffu, (d.ram_type_vendor >> 16) & 0xffffu,
         d.video_clock_mhz);
 }

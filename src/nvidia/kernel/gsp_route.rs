@@ -259,6 +259,8 @@ struct Mirror {
     descendant_alloc_key: u64,
     /// Per-Device `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) refcount.
     cuda_limit_refcnt: u32,
+    /// Active `0x0080_1909` enables accepted locally while `disable_cuda_p2` was set.
+    cuda_limit_bypassed: u32,
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
@@ -288,6 +290,7 @@ const EMPTY: Mirror = Mirror {
     engine_id: 0,
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
+    cuda_limit_bypassed: 0,
     cuda_limit_desynced: false,
     next: 0,
 };
@@ -1284,6 +1287,22 @@ fn reconcile_cuda_limit(
     }
 }
 
+/// Returns `true` iff no mirrored Device currently holds an active or bypassed
+/// `0x0080_1909` CUDA limit reference, so toggling `disable_cuda_p2` cannot unbalance
+/// refcount accounting. Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn cuda_p2_toggle_allowed() -> bool {
+    for m in table().iter() {
+        if m.client != 0
+            && m.is_device()
+            && (m.cuda_limit_refcnt != 0 || m.cuda_limit_bypassed != 0 || m.cuda_limit_desynced)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
 /// fell back to native CPU-RM (`GpuProps::cuda_limit_refs`) and succeeded.
 #[inline]
@@ -1526,6 +1545,17 @@ pub(crate) fn pre(
     let mut cuda_limit_rollback: Option<(usize, u32)> = None;
     if cmd == 0x0080_1909 && m.is_device() && params.len() == 1 {
         if disable_cuda_p2() {
+            if let Some(slot) = find_slot(client, object) {
+                let prev = table()[slot].cuda_limit_bypassed;
+                if params[0] != 0 {
+                    table()[slot].cuda_limit_bypassed = prev.saturating_add(1);
+                } else if prev > 0 {
+                    table()[slot].cuda_limit_bypassed = prev - 1;
+                } else {
+                    wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
+                    return Some(0);
+                }
+            }
             wr(top, 28, 0);
             return Some(0);
         }

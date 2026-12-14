@@ -1000,9 +1000,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        iface_mut()
-            .query_copy_engines_caps_into(device, &mut *out_caps)
-            .0
+        // Stock builds this reply from the RM's CE controls; a GV100 answers from the CE map
+        // the RM read, so UVM is offered only the engines that map backs (#500).
+        let iface = iface_mut();
+        let gpu_id = iface.device_hw_ids(device).map(|(gpu_id, _)| gpu_id);
+        crate::rmapi_node::with_gpu_facts(gpu_id, |facts| {
+            iface.query_copy_engines_caps_with_rm_into(device, facts, &mut *out_caps)
+        })
+        .0
     }
 }
 

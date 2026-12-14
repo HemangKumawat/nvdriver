@@ -4544,7 +4544,9 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
+    // 0x00800106 has flags 0x40 in control_table.rs (kernel-only under _nv054096rm, enforced in #1512).
+    let mut who = caller(0, false, 1);
+    who.owner = crate::rmapi::server::KERNEL_MODESET_OWNER;
     let client = root(&mut node, &who);
     let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
     assert_eq!(rc, 0);

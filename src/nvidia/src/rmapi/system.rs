@@ -401,6 +401,23 @@ impl GpuTable {
             facts.ce = super::gpu::CeState::Invalidated;
         }
     }
+    /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
+    /// belongs to the runtime that read it, and this start's bring-up may have installed a
+    /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
+    /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
+    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
+    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
+    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// Returns whether the GPU's CE map now needs that refresh.
+    pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
+        let Some(facts) = self.facts_mut(gpu_id) else {
+            return false;
+        };
+        if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+        facts.ce == super::gpu::CeState::Invalidated
+    }
     /// Returns `true` if any registered GPU (active or parked) currently has
     /// `CeState::Invalidated`.
     pub fn any_ce_invalidated(&self) -> bool {
@@ -864,5 +881,52 @@ mod tests {
             table.facts(0x0600).unwrap().ce,
             CeState::Loaded(_)
         ));
+    }
+
+    /// A GV100 restarted without NVLink training does not keep the CE map an earlier runtime
+    /// published: it is re-read from the live registers, or stays `Invalidated` if that read
+    /// fails (#500). Other chips and a map not loaded yet are left alone.
+    #[test]
+    fn gv100_ce_map_from_an_earlier_runtime_is_reread_on_start() {
+        use super::super::gpu::CeState;
+        use super::super::providers::kernel_ce::CeMapping;
+        let mut table = GpuTable::new();
+        let record0 =
+            CeMapping::from_registers(&[0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf, 0, 0]).unwrap();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Loaded(record0);
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // The earlier runtime published record 0; this start's bring-up wrote the 1:1 map.
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.refresh_invalidated_ce(|_| Some(one_to_one)));
+        let CeState::Loaded(now) = table.facts(0x0400).unwrap().ce else {
+            panic!("GV100 map not re-read");
+        };
+        assert_eq!(now.pce_mask_for_lce(2), 0x4);
+        assert_eq!(record0.pce_mask_for_lce(2), 0x2);
+
+        // A failed read keeps it `Invalidated`, never the earlier map.
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Invalidated);
+
+        // Another chip keeps its map; a map not loaded yet is left to the attach read.
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Loaded(record0));
+        table.facts_mut(0x0400).unwrap().ce = CeState::NotLoaded;
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
     }
 }

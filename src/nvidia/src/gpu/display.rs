@@ -1,11 +1,11 @@
 //! Multi-architecture Display (`OBJDISP` / `NVDISP`) class hierarchy and fuse
-//! detection for NVIDIA 580.178.04 (Maxwell GM10x through Blackwell GB20x).
+//! detection for NVIDIA 580.178.04 (Kepler GK10x through Blackwell GB20x).
 //!
 //! Headless datacenter GPUs (e.g. Tesla V100-SXM2 `0000:b3:00.0`, A100, H100,
 //! B200) report `display_present() == false` via `NV_FUSE_STATUS_OPT_DISPLAY`
 //! (`0x21c04`) and `0x1373a0`, while display-enabled SKUs instantiate the
 //! per-architecture `NV*70` display class and channel classes below.
-use crate::gpu::chip_arch::ArchFamily;
+use crate::gpu::chip_arch::{kepler_class_set, ArchFamily, KeplerClassSet};
 
 #[path = "display_channels.rs"]
 pub mod display_channels;
@@ -31,7 +31,7 @@ pub struct DisplayProfile {
     pub capabilities_class: u32,
     /// Core display channel class (`0xc37d` = `NVC37D_CORE_CHANNEL_DMA` on Volta).
     pub core_channel_class: u32,
-    /// Window / base channel class (`0x927c` EVO Base, `0xc37e`..`0xcb7e` NvDisplay Window).
+    /// Window / base channel class (`0x917c`/`0x927c` EVO Base, `0xc37e`..`0xcb7e` NvDisplay Window).
     pub window_channel_class: u32,
     /// WindowImm / OverlayImm channel class (`0x917b` EVO, `0xc37b`..`0xcb7b` NvDisplay).
     pub window_imm_channel_class: u32,
@@ -54,6 +54,19 @@ pub struct DisplayProfile {
 /// display-engine compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayLayout {
+    /// Earlier Kepler layout (EVO display class `0x9170`, base `0x917c`).
+    ///
+    /// The NVIDIA 470.256.02 oracle selects the display class with
+    /// `_nv028841rm`, which indexes a table at `0x1ed8664` whose class column
+    /// lists `0x9170` first and then the EVO families in generation order.
+    /// NVIDIA's published display-class table assigns DISP021X (`0x9170`) to
+    /// GK104, GK106, and GK107.
+    Evo9170,
+    /// Later Kepler layout (EVO display class `0x9270`, base `0x927c`).
+    ///
+    /// NVIDIA's published display-class table assigns DISP022X (`0x9270`) to
+    /// GK110, GK208B, and GK208.
+    Evo9270,
     Evo9470,
     Evo9570,
     Evo9870,
@@ -70,6 +83,7 @@ pub enum DisplayLayout {
 impl DisplayLayout {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
+            ArchFamily::Kepler => Self::Evo9170,
             ArchFamily::Maxwell1 => Self::Evo9470,
             ArchFamily::Maxwell2 => Self::Evo9570,
             ArchFamily::Pascal => Self::Evo9870,
@@ -82,8 +96,15 @@ impl DisplayLayout {
         }
     }
 
-    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
+    pub const fn for_chip(family: ArchFamily, boot42_arch: u32, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, implementation) => {
+                match kepler_class_set(boot42_arch, implementation) {
+                    KeplerClassSet::GenerationA => Self::Evo9170,
+                    KeplerClassSet::GenerationB
+                    | KeplerClassSet::GenerationBWithGenerationAChannel => Self::Evo9270,
+                }
+            }
             (ArchFamily::Pascal, 0) => Self::Evo9770,
             (ArchFamily::Blackwell2, 0xb) => Self::NvCb70,
             _ => Self::for_family(family),
@@ -97,15 +118,48 @@ impl DisplayProfile {
         Self::for_layout(family, DisplayLayout::for_family(family))
     }
 
-    /// Preserve the exact per-chip GP100 and GB20B exceptions.
-    pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
-        Self::for_layout(family, DisplayLayout::for_chip(family, boot42_impl))
+    /// Preserve the exact per-chip Kepler, GP100, and GB20B exceptions.
+    pub const fn for_chip(family: ArchFamily, boot42_arch: u32, boot42_impl: u32) -> Self {
+        Self::for_layout(
+            family,
+            DisplayLayout::for_chip(family, boot42_arch, boot42_impl),
+        )
     }
 
     /// Reuse an independently reviewed layout without relabeling the GPU
     /// family or enabling a previously absent display engine.
     pub const fn for_layout(family: ArchFamily, layout: DisplayLayout) -> Self {
         match layout {
+            DisplayLayout::Evo9170 => Self {
+                family,
+                disp_class: 0x9170,
+                sf_user_class: 0x9171,
+                capabilities_class: 0,
+                core_channel_class: 0x917d,
+                window_channel_class: 0x917c,
+                window_imm_channel_class: 0x917b,
+                cursor_channel_class: 0x917a,
+                overlay_channel_class: 0x917e,
+                max_heads: 4,
+                max_sors: 4,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
+            DisplayLayout::Evo9270 => Self {
+                family,
+                disp_class: 0x9270,
+                sf_user_class: 0x9271,
+                capabilities_class: 0,
+                core_channel_class: 0x927d,
+                window_channel_class: 0x927c,
+                window_imm_channel_class: 0x917b,
+                cursor_channel_class: 0x917a,
+                overlay_channel_class: 0x917e,
+                max_heads: 4,
+                max_sors: 4,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             DisplayLayout::Evo9470 => Self {
                 family,
                 disp_class: 0x9470,
@@ -278,7 +332,8 @@ impl DisplayProfile {
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Maxwell1
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta
@@ -338,6 +393,10 @@ impl DisplayProfile {
             rm_class,
             0x0073
                 | 0xc372
+                | 0x9170
+                | 0x9171
+                | 0x9270
+                | 0x9271
                 | 0x9470
                 | 0x9471
                 | 0x9570
@@ -426,6 +485,12 @@ pub struct MediaEngineProfile {
 /// Independent media class metadata, not a report of physically present engines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaLayout {
+    /// Kepler GK10x/GK11x (NVDEC `0xa0b0`, NVENC `0xa0b7`).
+    ///
+    /// Read out of the NVIDIA 470.256.02 oracle: `_nv011384rm` names
+    /// `0xa0b0` (NVDEC) and `_nv031254rm` names `0xa0b7` (NVENC) for the
+    /// `0xa0` chip instance.
+    Gk10x,
     Gm10x,
     Gm20x,
     Gp100,
@@ -444,6 +509,7 @@ pub enum MediaLayout {
 impl MediaLayout {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, _) => Self::Gk10x,
             (ArchFamily::Maxwell1, _) => Self::Gm10x,
             (ArchFamily::Maxwell2, _) => Self::Gm20x,
             (ArchFamily::Pascal, 0) => Self::Gp100,
@@ -470,6 +536,13 @@ impl MediaEngineProfile {
     /// remain with the existing engine-admission path.
     pub const fn for_layout(family: ArchFamily, layout: MediaLayout) -> Self {
         match layout {
+            MediaLayout::Gk10x => Self {
+                family,
+                nvdec_class: 0xa0b0,
+                nvenc_class: Some(0xa0b7),
+                nvjpg_class: None,
+                ofa_class: None,
+            },
             MediaLayout::Gm10x => Self {
                 family,
                 nvdec_class: 0xb0b0,
@@ -815,16 +888,44 @@ mod tests {
         assert_eq!(media.family, family);
         assert_eq!(media.nvdec_class, 0xc4b0);
         assert_eq!(media.nvenc_class, Some(0xc4b7));
-        assert_eq!(DisplayProfile::for_chip(family, 0).disp_class, 0xca70);
+        assert_eq!(DisplayProfile::for_chip(family, 0, 0).disp_class, 0xca70);
         assert_eq!(MediaEngineProfile::for_chip(family, 0).nvdec_class, 0xd1b0);
         assert_eq!(
-            DisplayLayout::for_chip(ArchFamily::Pascal, 0),
+            DisplayLayout::for_chip(ArchFamily::Pascal, 0x13, 0),
             DisplayLayout::Evo9770
         );
         assert_eq!(
-            DisplayLayout::for_chip(ArchFamily::Blackwell2, 0xb),
+            DisplayLayout::for_chip(ArchFamily::Blackwell2, 0x1b, 0xb),
             DisplayLayout::NvCb70
         );
+    }
+
+    #[test]
+    fn kepler_display_layouts_follow_the_per_chip_class_tables() {
+        let gk104 = DisplayProfile::for_chip(ArchFamily::Kepler, 0x0e, 4);
+        assert_eq!(gk104.disp_class, 0x9170);
+        assert_eq!(gk104.core_channel_class, 0x917d);
+        assert_eq!(gk104.window_channel_class, 0x917c);
+
+        let gk110 = DisplayProfile::for_chip(ArchFamily::Kepler, 0x0f, 0);
+        assert_eq!(gk110.disp_class, 0x9270);
+        assert_eq!(gk110.core_channel_class, 0x927d);
+        assert_eq!(gk110.window_channel_class, 0x927c);
+
+        let gk208b = DisplayProfile::for_chip(ArchFamily::Kepler, 0x10, 6);
+        assert_eq!(gk208b.disp_class, 0x9270);
+        assert_eq!(gk208b.core_channel_class, 0x927d);
+        assert_eq!(gk208b.window_channel_class, 0x927c);
+
+        let gk208 = DisplayProfile::for_chip(ArchFamily::Kepler, 0x10, 8);
+        assert_eq!(gk208.disp_class, 0x9270);
+        assert_eq!(gk208.core_channel_class, 0x927d);
+        assert_eq!(gk208.window_channel_class, 0x927c);
+
+        assert!(DisplayProfile::is_display_rm_class(0x9170));
+        assert!(DisplayProfile::is_display_rm_class(0x9171));
+        assert!(DisplayProfile::is_display_rm_class(0x9270));
+        assert!(DisplayProfile::is_display_rm_class(0x9271));
     }
 
     #[test]
@@ -841,11 +942,11 @@ mod tests {
         assert!(!m2.is_nvdisplay);
 
         assert_eq!(
-            DisplayProfile::for_chip(ArchFamily::Pascal, 0).disp_class,
+            DisplayProfile::for_chip(ArchFamily::Pascal, 0x13, 0).disp_class,
             0x9770
         );
         assert_eq!(
-            DisplayProfile::for_chip(ArchFamily::Pascal, 2).disp_class,
+            DisplayProfile::for_chip(ArchFamily::Pascal, 0x13, 2).disp_class,
             0x9870
         );
 
@@ -868,7 +969,7 @@ mod tests {
         assert_eq!(b2.window_channel_class, 0xca7e);
         assert!(b2.is_nvdisplay);
         assert_eq!(
-            DisplayProfile::for_chip(ArchFamily::Blackwell2, 0xb).disp_class,
+            DisplayProfile::for_chip(ArchFamily::Blackwell2, 0x1b, 0xb).disp_class,
             0xcb70
         );
 

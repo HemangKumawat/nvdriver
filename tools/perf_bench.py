@@ -9,7 +9,9 @@ Measures:
   5. Memory-bound LayerNorm+GELU block & FP16 Transformer fwd+bwd (ms/iter)
   6. llama.cpp (sm_70) LLM prompt eval (pp512) & token generation (tg128) (tok/s)
 
-Emits one JSON object on stdout with `"passed": true`.
+Emits one JSON object on stdout with `"passed": true` on success.
+Transfer bandwidth is reported only after final destination validation outside
+the timed loops; use the same script revision for comparisons.
 """
 from __future__ import annotations
 

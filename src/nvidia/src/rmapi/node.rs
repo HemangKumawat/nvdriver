@@ -2835,8 +2835,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
-                let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-                let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
                         return Ok(st);
@@ -2893,24 +2891,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         );
                         return Err(st);
                     }
-                    let pending_rec = crate::rmapi::gpu::DmaMapRecord {
-                        client: pending_client,
-                        dma: pending_dma,
-                        memory: 0,
-                        resolved_mem: 0,
-                        gpu: plan.gpu,
-                        space_pdb: plan.space_pdb,
-                        space_id: plan.space_id,
-                        va: plan.va_aligned,
-                        size: full_span,
-                        phys_gpu: plan.phys_gpu,
-                        phys_size: plan.size,
-                        phys_backing: Some(plan.mem.backing),
-                        pending_cleanup: true,
-                        hw_mapped: engine.has_engine(),
-                        mem_mapper_cleanup: false,
-                        dma_sparse: plan.dma_sparse,
-                    };
+                    let pending_rec =
+                        Self::pending_dma_record(plan, engine, plan.va_aligned, full_span);
                     match self.classes.record_dma_map(pending_rec) {
                         Ok(Some(superseded)) => {
                             self.rollback_dma_va_table_after_pending(
@@ -2964,26 +2946,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         });
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: plan.va_aligned,
-                                size: pending_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            plan.va_aligned,
+                            pending_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3000,26 +2968,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if unconfirmed_len != 0 {
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: unconfirmed_va,
-                                size: unconfirmed_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            unconfirmed_va,
+                            unconfirmed_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3031,6 +2985,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The pending-cleanup record left when a DMA map must stay visible to a
+    /// deferred scrub after the engine mapping was rolled back. `va`/`size`
+    /// describe the range that still needs cleaning; sparse maps retain their
+    /// client/dma so the scrub can find the object.
+    fn pending_dma_record(
+        plan: &DmaMapExecPlan,
+        engine: &dyn Engine,
+        va: u64,
+        size: u64,
+    ) -> crate::rmapi::gpu::DmaMapRecord {
+        crate::rmapi::gpu::DmaMapRecord {
+            client: if plan.dma_sparse { plan.client } else { 0 },
+            dma: if plan.dma_sparse { plan.dma } else { 0 },
+            memory: 0,
+            resolved_mem: 0,
+            gpu: plan.gpu,
+            space_pdb: plan.space_pdb,
+            space_id: plan.space_id,
+            va,
+            size,
+            phys_gpu: plan.phys_gpu,
+            phys_size: plan.size,
+            phys_backing: Some(plan.mem.backing),
+            pending_cleanup: true,
+            hw_mapped: engine.has_engine(),
+            mem_mapper_cleanup: false,
+            dma_sparse: plan.dma_sparse,
+        }
+    }
+
     #[inline(never)]
     fn record_pending_dma_cleanup(
         &mut self,
@@ -3038,33 +3022,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         plan: &DmaMapExecPlan,
     ) {
-        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
         self.classes
             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-        match self
-            .classes
-            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                client: pending_client,
-                dma: pending_dma,
-                memory: 0,
-                resolved_mem: 0,
-                gpu: plan.gpu,
-                space_pdb: plan.space_pdb,
-                space_id: plan.space_id,
-                va: plan.va_aligned,
-                size: plan.map_len_aligned,
-                phys_gpu: plan.phys_gpu,
-                phys_size: plan.size,
-                phys_backing: Some(plan.mem.backing),
-                pending_cleanup: true,
-                hw_mapped: engine.has_engine(),
-                mem_mapper_cleanup: false,
-                dma_sparse: plan.dma_sparse,
-            }) {
+        match self.classes.record_dma_map(Self::pending_dma_record(
+            plan,
+            engine,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        )) {
             Ok(Some(old)) => {
                 self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                 if let Some(old_backing) = old.phys_backing {

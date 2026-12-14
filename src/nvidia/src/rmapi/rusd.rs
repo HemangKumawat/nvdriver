@@ -345,9 +345,15 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
         out.power_uw = Some(u64::from(pwr_mw).saturating_mul(1000));
     }
 
-    // pciBusData @ 2536: data[0..9] @ +8 (0=gen, 1..5=linecode/crc/nak/l0s/corr, 6..8=nonfatal/fatal/unsup).
+    // pciBusData @ 2536: data[0..9] @ +8 (0=PCIE_GEN_INFO bitfield per ctrl2080bus.h:425-431,
+    // bits 19:16 = CURR_LEVEL 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr, 6..8=nonfatal/fatal/unsup).
     if let Some([w0, w1, w2, w3, w4]) = read_seqlock_words::<5>(io, 2536) {
-        let link_gen = w0 as u32;
+        let raw_gen = w0 as u32;
+        let link_gen = if raw_gen == 0 {
+            0
+        } else {
+            ((raw_gen >> 16) & 0xf) + 1
+        };
         let corr = ((w0 >> 32) as u32)
             .saturating_add(w1 as u32)
             .saturating_add((w1 >> 32) as u32)

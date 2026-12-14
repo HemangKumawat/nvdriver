@@ -689,9 +689,9 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     // avgPowerUsage @ 2472: 185_400 mW
     p.0[2472 / 8] = ts;
     p.0[2480 / 8] = 185_400;
-    // pciBusData @ 2536: gen=5, crc=2, nonfatal=1
+    // pciBusData @ 2536: packed PCIE_GEN_INFO 0x0044_4000 (CURR_LEVEL bits 19:16 = 4 -> Gen5), crc=2, nonfatal=1
     p.0[2536 / 8] = ts;
-    p.0[2544 / 8] = 5u64;
+    p.0[2544 / 8] = 0x0044_4000u64;
     p.0[2552 / 8] = 2u64;
     p.0[2568 / 8] = 1u64;
     // fanCoolerStatus @ 2584: fan0=1450, fan1=1420

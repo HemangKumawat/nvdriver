@@ -246,6 +246,27 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+/// Live client-VRAM free bytes for `gpu_id` over `[base, last]` without any GSP-RM RPC.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_vram_free_bytes(gpu_id: u32, base: u64, last: u64) -> u64 {
+    if base > last {
+        return 0;
+    }
+    let total = last.saturating_sub(base).saturating_add(1);
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return total;
+        }
+        let region = nv_rs_core::rmapi::memory::Extent { base, last };
+        match (*node_ptr).classes.memory.video_heap_stats(gpu_id, region) {
+            Ok((used, _)) => total.saturating_sub(used),
+            Err(_) => total,
+        }
+    }
+}
+
 // hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(

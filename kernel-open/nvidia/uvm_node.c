@@ -780,10 +780,18 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+static struct miscdevice nv_rs_uvm_compat_device = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name = "nvidia-uvm",
+    .fops = &nv_rs_uvm_fops,
+    .mode = 0666,
+};
+
 static bool uvm_sysfs_compat;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+                 "Expose /dev/nvidia-uvm and /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+static bool nv_rs_uvm_compat_registered;
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 int nv_rs_uvm_node_init(void)
@@ -794,10 +802,15 @@ int nv_rs_uvm_node_init(void)
     if (status)
         return status;
 
-    /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
-    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
-        nv_rs_sysfs_nvidia_uvm_linked =
-            sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
+    /* CUDA probes /dev/nvidia-uvm and /sys/module/nvidia_uvm/initstate before asking
+     * nvidia-modprobe to load stock UVM. Register both when built-in UVM compat is on. */
+    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes()) {
+        if (misc_register(&nv_rs_uvm_compat_device) == 0)
+            nv_rs_uvm_compat_registered = true;
+        if (module->parent)
+            nv_rs_sysfs_nvidia_uvm_linked =
+                sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
+    }
     return 0;
 }
 
@@ -830,6 +843,10 @@ void nv_rs_uvm_node_exit(void)
     if (nv_rs_sysfs_nvidia_uvm_linked) {
         sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_uvm");
         nv_rs_sysfs_nvidia_uvm_linked = false;
+    }
+    if (nv_rs_uvm_compat_registered) {
+        misc_deregister(&nv_rs_uvm_compat_device);
+        nv_rs_uvm_compat_registered = false;
     }
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);

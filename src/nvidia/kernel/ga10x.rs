@@ -325,6 +325,14 @@ pub(crate) struct Ga10xGpu {
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
+    /// Kernel virtual address of the native R620 RUSD shared buffer (`0` when unlinked or 580 shadow mode).
+    pub rusd_kaddr: usize,
+    /// Cached VBIOS programmable clock offset bounds (`0x2080_9029`, effective MHz for memory).
+    pub clk_bounds_probed: bool,
+    pub clk_gpc_min_mhz: i32,
+    pub clk_gpc_max_mhz: i32,
+    pub clk_mem_min_mhz: i32,
+    pub clk_mem_max_mhz: i32,
     /// Client subdevices holding overflow NVENC resource locks (`0x2080_8163`) beyond GSP-RM's consumer cap.
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
@@ -451,18 +459,25 @@ impl Ga10xGpu {
             return 0;
         }
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if !force_runtime && gpc_mhz == 0 && mem_mhz == 0 {
+        let is_gmc = self.gmc();
+        let is_r620 = is_gmc && nv_rs_core::profile::current().major() >= 620;
+        if !is_r620 && !force_runtime && gpc_mhz == 0 && mem_mhz == 0 {
             self.boot_clk_offsets_applied = true;
             return 0;
         }
-        // The 615 export table lists none of the three (its NVML calls reach GSP-RM through the gmc
-        // pass-through): there an absent entry is the observed size, a listed one must still match.
-        let gmc = self.gmc();
+        // The 615/620 export tables omit these three (NVML reaches GSP-RM through the gmc
+        // pass-through): an absent entry uses the profile's observed size (904 B on 580/615,
+        // 908 B with a 12-byte header on R620+); a listed entry must still match.
+        let info_bytes = if is_r620 {
+            co::GET_INFO_BYTES_R620
+        } else {
+            co::GET_INFO_BYTES
+        };
         let size_is = |cmd: u32, bytes: usize| match nv_rs_core::rmapi::server::control_info(cmd) {
             Some(m) => m.param_size as usize == bytes,
-            None => gmc,
+            None => is_gmc,
         };
-        let sizes_ok = size_is(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+        let sizes_ok = size_is(co::CMD_CLK_DOMAINS_GET_INFO, info_bytes)
             && size_is(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
             && size_is(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
@@ -483,9 +498,15 @@ impl Ga10xGpu {
             client,
             subdev,
             co::CMD_CLK_DOMAINS_GET_INFO,
-            &mut buf[..co::GET_INFO_BYTES],
+            &mut buf[..info_bytes],
         ) {
-            Ok((0, true)) => co::parse_prog_domains(&buf[..co::GET_INFO_BYTES]),
+            Ok((0, true)) => {
+                if is_r620 {
+                    co::parse_prog_domains_r620(&buf[..info_bytes])
+                } else {
+                    co::parse_prog_domains(&buf[..info_bytes])
+                }
+            }
             Ok((st, _)) => {
                 rc = -status_to_errno(st).abs();
                 None
@@ -496,6 +517,16 @@ impl Ga10xGpu {
             }
         };
         if let Some(domains) = domains {
+            if let Some(d) = domains.gpc {
+                self.clk_gpc_min_mhz = d.min_khz / 1000;
+                self.clk_gpc_max_mhz = d.max_khz / 1000;
+                self.clk_bounds_probed = true;
+            }
+            if let Some(d) = domains.mclk {
+                self.clk_mem_min_mhz = d.min_khz / 500;
+                self.clk_mem_max_mhz = d.max_khz / 500;
+                self.clk_bounds_probed = true;
+            }
             if !self.boot_clk_offsets_applied {
                 for (tag, d) in [
                     (
@@ -518,6 +549,11 @@ impl Ga10xGpu {
                         );
                     }
                 }
+            }
+            if !force_runtime && gpc_mhz == 0 && mem_mhz == 0 {
+                self.boot_clk_offsets_applied = true;
+                ga10x_gsp::free(raw);
+                return 0;
             }
             co::prepare_get_control(&domains, buf);
             match self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf)
@@ -1408,10 +1444,46 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        // as at bring-up: the PMGR/CLK/PERF/thermal controls are not sent to a GMCAPI-release GSP-RM (their layouts
-        // there are not verified); the sample stays empty, so no hwmon value is valid
         if self.gmc() {
-            return ht::HwmonSample::default();
+            let mut s = ht::HwmonSample::default();
+            if self.rusd_linked && self.rusd_kaddr != 0 {
+                let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(
+                    self.rusd_kaddr,
+                ));
+                if let Some(mc) = t.temp_mc {
+                    s.temp_mc = mc;
+                    s.valid_mask |= ht::VALID_TEMP;
+                }
+                if let Some(uw) = t.power_uw {
+                    s.power_uw = uw;
+                    s.valid_mask |= ht::VALID_POWER;
+                }
+                if let Some(cap) = t.power_cap_uw {
+                    s.power_cap_uw = cap;
+                    s.valid_mask |= ht::VALID_POWER_CAP;
+                }
+                if let Some(mhz) = t.gpc_mhz {
+                    s.gpc_mhz = mhz;
+                    s.valid_mask |= ht::VALID_GPC_CLK;
+                }
+                if let Some(mhz) = t.mem_mhz {
+                    s.mem_mhz = mhz;
+                    s.valid_mask |= ht::VALID_MEM_CLK;
+                }
+                if let Some(pct) = t.gpu_util_pct {
+                    s.gpu_util_pct = pct;
+                    s.valid_mask |= ht::VALID_GPU_UTIL;
+                }
+                if let Some(pct) = t.mem_util_pct {
+                    s.mem_util_pct = pct;
+                    s.valid_mask |= ht::VALID_MEM_UTIL;
+                }
+                if let Some(ps) = t.pstate {
+                    s.pstate = ps;
+                    s.valid_mask |= ht::VALID_PSTATE;
+                }
+            }
+            return s;
         }
         let transport_ok = if self.hwmon_disc.should_probe() {
             self.probe_hwmon_static()
@@ -2326,6 +2398,7 @@ impl Ga10xGpu {
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
         }
+        self.rusd_kaddr = 0;
         crate::ga10x_events::stop(self, true);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -2448,9 +2521,234 @@ pub(crate) fn hwmon_poll(
     let Some(g) = get(gpu_id) else {
         return -19; // -ENODEV
     };
-    // a GMCAPI-release GPU gets an empty sample (`poll_hwmon`)
+    // a GMCAPI-release GPU decodes native R620 RUSD telemetry directly with zero extra RPCs
     let sample = g.poll_hwmon();
     unsafe { core::ptr::write(out, sample) };
+    0
+}
+
+/// Read-only view of a native R620 RUSD shared buffer in kernel virtual memory.
+struct RusdKernelPages(usize);
+
+impl nv_rs_core::rmapi::rusd::ShadowIo for RusdKernelPages {
+    fn load(&self, offset: usize) -> u64 {
+        if self.0 == 0
+            || offset > nv_rs_core::rmapi::rusd::SHARED_DATA_BYTES_620 - 8
+            || offset % 8 != 0
+        {
+            return 0;
+        }
+        unsafe { core::ptr::read_volatile((self.0 + offset) as *const u64) }
+    }
+    fn store(&mut self, _offset: usize, _value: u64) {}
+}
+
+/// Bitmask bits for [`LlmHealth::valid_mask`] (must match `NV_RS_LLM_VALID_*` in `hwmon_adapter.h`).
+const LLM_VALID_FAN: u32 = 1 << 0;
+const LLM_VALID_VID_UTIL: u32 = 1 << 1;
+const LLM_VALID_THROTTLE: u32 = 1 << 2;
+const LLM_VALID_ECC: u32 = 1 << 3;
+const LLM_VALID_PCIE: u32 = 1 << 4;
+const LLM_VALID_CLK_BOUNDS: u32 = 1 << 5;
+
+/// Layout-identical to `struct nv_rs_llm_health` in `hwmon_adapter.h` (120 bytes, zero padding).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct LlmHealth {
+    pub valid_mask: u32,
+    pub gsp_running: u8,
+    pub rusd_linked: u8,
+    pub in_lockdown: u8,
+    pub gmc_mode: u8,
+    pub gsp_init_ms: u32,
+    pub xid_count: u32,
+    pub last_xid: u32,
+    pub fan_rpm_0: u32,
+    pub fan_rpm_1: u32,
+    pub nvenc_util_pct: u32,
+    pub nvdec_util_pct: u32,
+    pub throttle_reasons: u32,
+    pub pcie_gen: u32,
+    pub pcie_corr_errors: u32,
+    pub pcie_fatal_errors: u32,
+    pub clk_gpc_min_mhz: i32,
+    pub clk_gpc_max_mhz: i32,
+    pub clk_mem_min_mhz: i32,
+    pub clk_mem_max_mhz: i32,
+    pub reserved_pad: u32,
+    pub rpc_ok_count: u64,
+    pub rpc_err_count: u64,
+    pub ecc_corrected: u64,
+    pub ecc_uncorrected: u64,
+    pub vram_total_bytes: u64,
+    pub vram_free_bytes: u64,
+    pub bar1_size_bytes: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<LlmHealth>() == 128);
+
+/// Sets live GPU TGP power limit in milliwatts via `0x2080_e61e`
+/// (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`, 12 B), VBIOS-enforced by GSP-RM.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
+    if !(100_000..=600_000).contains(&limit_mw) {
+        return EINVAL;
+    }
+    let Some(g) = get(gpu_id) else {
+        return ENODEV;
+    };
+    let (client, subdev) = (g.mem.info.client, g.mem.info.subdevice);
+    if client == 0 || subdev == 0 {
+        return ENODEV;
+    }
+    let primary_idx = if g.hwmon_pwr_policy_idx != 0 {
+        g.hwmon_pwr_policy_idx
+    } else {
+        1
+    };
+    let mut try_idx = |policy_idx: u8| -> Result<u32, i32> {
+        let mut p = [0u8; 12];
+        p[0] = policy_idx;
+        p[1] = 0xfe; // NV2080_CTRL_PMGR_PWR_POLICY_LIMIT_INPUT_CLIENT_IDX_RM
+        let mw_le = limit_mw.to_le_bytes();
+        p[4] = mw_le[0];
+        p[5] = mw_le[1];
+        p[6] = mw_le[2];
+        p[7] = mw_le[3];
+        g.rm_control(client, subdev, 0x2080_e61e, &mut p)
+    };
+    let mut used_idx = primary_idx;
+    let mut res = try_idx(primary_idx);
+    if matches!(res, Ok(st) if st != 0) && primary_idx == 1 {
+        let fallback = try_idx(0);
+        if matches!(fallback, Ok(0)) {
+            used_idx = 0;
+            res = fallback;
+        }
+    }
+    let (rc, st_log) = match res {
+        Ok(0) => (0, 0u64),
+        Ok(0x1f) => (EINVAL, 0x1fu64), // NV_ERR_INVALID_ARGUMENT (outside VBIOS [min, max])
+        Ok(st) => (status_to_errno(st), u64::from(st)),
+        Err(e) => (e, e as u64),
+    };
+    ga10x_gsp::note(
+        g.pci,
+        b"GSP power limit set (limit_mw, policy_idx, status, rc)\0",
+        u64::from(limit_mw),
+        u64::from(used_idx),
+        st_log,
+        rc as u64,
+    );
+    rc
+}
+
+/// Fills zero-RPC kernel LLM introspection & fault health counters for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
+    if out.is_null() {
+        return EINVAL;
+    }
+    let Some(g) = get(gpu_id) else {
+        return ENODEV;
+    };
+    let h = unsafe { &mut *out };
+    let mut valid_mask = 0u32;
+    let (gsp_running, in_lockdown, gmc_mode, gsp_init_ms, xid_count, last_xid, rpc_ok, rpc_err) =
+        if !g.gsp.is_null() {
+            let gsp = unsafe { &*g.gsp };
+            (
+                u8::from(gsp.running),
+                u8::from(gsp.in_lockdown),
+                u8::from(gsp.gmc),
+                gsp.gsp_init_ms,
+                gsp.xid_count,
+                gsp.last_os_error,
+                gsp.rpc_ok_count,
+                gsp.rpc_err_count,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0, 0)
+        };
+    h.gsp_running = gsp_running;
+    h.rusd_linked = u8::from(g.rusd_linked);
+    h.in_lockdown = in_lockdown;
+    h.gmc_mode = gmc_mode;
+    h.gsp_init_ms = gsp_init_ms;
+    h.xid_count = xid_count;
+    h.last_xid = last_xid;
+    h.rpc_ok_count = rpc_ok;
+    h.rpc_err_count = rpc_err;
+    h.fan_rpm_0 = 0;
+    h.fan_rpm_1 = 0;
+    h.nvenc_util_pct = 0;
+    h.nvdec_util_pct = 0;
+    h.throttle_reasons = 0;
+    h.pcie_gen = 0;
+    h.pcie_corr_errors = 0;
+    h.pcie_fatal_errors = 0;
+    h.ecc_corrected = 0;
+    h.ecc_uncorrected = 0;
+    if g.clk_bounds_probed {
+        h.clk_gpc_min_mhz = g.clk_gpc_min_mhz;
+        h.clk_gpc_max_mhz = g.clk_gpc_max_mhz;
+        h.clk_mem_min_mhz = g.clk_mem_min_mhz;
+        h.clk_mem_max_mhz = g.clk_mem_max_mhz;
+        valid_mask |= LLM_VALID_CLK_BOUNDS;
+    } else {
+        h.clk_gpc_min_mhz = 0;
+        h.clk_gpc_max_mhz = 0;
+        h.clk_mem_min_mhz = 0;
+        h.clk_mem_max_mhz = 0;
+    }
+    h.reserved_pad = 0;
+    let client_total = if g.mem.client_base <= g.mem.client_last {
+        g.mem
+            .client_last
+            .saturating_sub(g.mem.client_base)
+            .saturating_add(1)
+    } else {
+        0
+    };
+    h.vram_total_bytes = client_total.max(g.mem.pma_total());
+    h.vram_free_bytes = unsafe {
+        crate::rmapi_node::ga10x_vram_free_bytes(gpu_id, g.mem.client_base, g.mem.client_last)
+    };
+    h.bar1_size_bytes = g.mem.bar1_size;
+
+    if g.gmc() && g.rusd_linked && g.rusd_kaddr != 0 {
+        let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(g.rusd_kaddr));
+        if let (Some(f0), Some(f1)) = (t.fan_rpm_0, t.fan_rpm_1) {
+            h.fan_rpm_0 = f0;
+            h.fan_rpm_1 = f1;
+            valid_mask |= LLM_VALID_FAN;
+        }
+        if let (Some(enc), Some(dec)) = (t.nvenc_util_pct, t.nvdec_util_pct) {
+            h.nvenc_util_pct = enc;
+            h.nvdec_util_pct = dec;
+            valid_mask |= LLM_VALID_VID_UTIL;
+        }
+        if let Some(tr) = t.throttle_reasons {
+            h.throttle_reasons = tr;
+            valid_mask |= LLM_VALID_THROTTLE;
+        }
+        if let (Some(corr), Some(uncorr)) = (t.ecc_corrected, t.ecc_uncorrected) {
+            h.ecc_corrected = corr;
+            h.ecc_uncorrected = uncorr;
+            valid_mask |= LLM_VALID_ECC;
+        }
+        if let (Some(link_gen), Some(corr), Some(fatal)) =
+            (t.pcie_gen, t.pcie_corr_errors, t.pcie_fatal_errors)
+        {
+            h.pcie_gen = link_gen;
+            h.pcie_corr_errors = corr;
+            h.pcie_fatal_errors = fatal;
+            valid_mask |= LLM_VALID_PCIE;
+        }
+    }
+    h.valid_mask = valid_mask;
     0
 }
 

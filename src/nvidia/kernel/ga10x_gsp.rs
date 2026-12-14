@@ -691,6 +691,10 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    pub xid_count: u32,
+    pub gsp_init_ms: u32,
+    pub rpc_ok_count: u64,
+    pub rpc_err_count: u64,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
@@ -2382,6 +2386,7 @@ impl Ga10xGsp {
             }
             function::EVENT_OS_ERROR_LOG => {
                 // rpc_os_error_log_v17_00: exceptType, prevXid, runlistId, chid, errString
+                self.xid_count = self.xid_count.saturating_add(1);
                 if n >= 16 {
                     self.last_os_error = fw::rd32(p, 0).unwrap_or(0);
                     let text = &p[16..];
@@ -2405,6 +2410,7 @@ impl Ga10xGsp {
             }
             function::EVENT_RC_TRIGGERED => {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
+                self.xid_count = self.xid_count.saturating_add(1);
                 if n >= 0x2c {
                     let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
                     self.error(
@@ -2669,18 +2675,26 @@ impl Ga10xGsp {
             return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
-        if self.gmc {
-            return self.rpc_gmc(function, buf, tx_len);
+        let res = if self.gmc {
+            self.rpc_gmc(function, buf, tx_len)
+        } else if tx_len > fw::max_rpc_payload(RPC_ABI) {
+            self.rpc_large(function, buf, tx_len)
+        } else {
+            let seq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            match self.push(function, &buf[..tx_len], seq) {
+                Ok(()) => self
+                    .wait(function, seq, buf, RPC_TIMEOUT_MS)
+                    .map_err(|e| (e, true)),
+                Err(e) => Err((e, false)),
+            }
+        };
+        if res.is_ok() {
+            self.rpc_ok_count = self.rpc_ok_count.saturating_add(1);
+        } else {
+            self.rpc_err_count = self.rpc_err_count.saturating_add(1);
         }
-        if tx_len > fw::max_rpc_payload(RPC_ABI) {
-            return self.rpc_large(function, buf, tx_len);
-        }
-        let seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)
-            .map_err(|e| (e, false))?;
-        self.wait(function, seq, buf, RPC_TIMEOUT_MS)
-            .map_err(|e| (e, true))
+        res
     }
 
     /// A request longer than one element, sent as stock rpc.c `_issueRpcLarge` sends it: the first record
@@ -5028,6 +5042,14 @@ impl Ga10xGsp {
         let bdf = (u64::from(info.domain) << 32)
             | u64::from(info.dev_id & 0xff00)
             | u64::from((info.dev_id >> 3) & 0x1f);
+        let (ecc_off, dyn_bar1, unpriv) = unsafe {
+            (
+                nv_rs_disable_ecc(),
+                nv_rs_dyn_bar1_p2p(),
+                nv_rs_unpriv_profiling(),
+            )
+        };
+        let registry = gsp_gmc::native_boot_registry_r620(dyn_bar1, unpriv);
         let s = gsp_gmc::SystemInfo {
             pci_device_id: u32::from(info.device) << 16 | u32::from(info.vendor),
             pci_sub_device_id: u32::from(info.subsystem_device) << 16
@@ -5067,24 +5089,15 @@ impl Ga10xGsp {
             ),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
-            registry: &REGISTRY_GMC,
+            registry,
             ..gsp_gmc::SystemInfo::default()
         };
-        // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
-        // release still reads them is not verified, so they are not sent; say so when one was asked for
-        let (ecc_off, dyn_bar1, unpriv) = unsafe {
-            (
-                nv_rs_disable_ecc(),
-                nv_rs_dyn_bar1_p2p(),
-                nv_rs_unpriv_profiling(),
-            )
-        };
-        if ecc_off || dyn_bar1 || unpriv {
+        if ecc_off {
             self.error(
-                b"gmc: registry options not sent to this GSP-RM release (disable_ecc, dyn_bar1_p2p, unpriv_profiling)\0",
+                b"gmc: disable_ecc is not sent to this GSP-RM release (use VBIOS/NVML ECC control)\0",
                 u64::from(ecc_off),
-                u64::from(dyn_bar1),
-                u64::from(unpriv),
+                0,
+                0,
                 0,
             );
         }
@@ -5246,9 +5259,10 @@ impl Ga10xGsp {
             );
             EIO
         })?;
+        let init_ms = (now_ns().saturating_sub(t0)) / 1_000_000;
         self.note(
             b"gmc: GSP_INIT answered (ms after booter-load, NV_STATUS, static info bytes)\0",
-            (now_ns() - t0) / 1_000_000,
+            init_ms,
             u64::from(status),
             u64::from(len),
             0,
@@ -5259,6 +5273,7 @@ impl Ga10xGsp {
             self.dump_gmc();
             return Err(EIO);
         }
+        self.gsp_init_ms = init_ms.min(u64::from(u32::MAX)) as u32;
         let mut si = unsafe { Heap::<gsp_gmc::StaticInfo>::zeroed() }.ok_or(ENOMEM)?;
         let kv = &elem[ELEM_GMC_DATA..ELEM_GMC_DATA + len as usize];
         if let Err(e) = gsp_gmc::decode_static_info(kv, u64::from(len) / 8, si.get()) {

@@ -8984,6 +8984,23 @@ pub(crate) fn rusd_link(
         let with_interval = core::mem::take(&mut first) || !shadow;
         rusd_send_on(g, req, with_interval)
     });
+    if !shadow {
+        g.rusd_kaddr = unsafe { nv_rs_rmapi_os_kernel_address(b.pages) } as usize;
+        let kst = node
+            .classes
+            .rusd
+            .set_kernel_poll_mask(gpu, rusd::KERNEL_TELEMETRY_MASK, |_, req| {
+                rusd_send_on(g, req, true)
+            });
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"RUSD native R620 kernel telemetry active (mask, kaddr_ok, status)\0",
+            rusd::KERNEL_TELEMETRY_MASK,
+            u64::from(g.rusd_kaddr != 0),
+            u64::from(kst.0),
+            0,
+        );
+    }
     rusd_refresh_gpu(node, gpu);
 }
 

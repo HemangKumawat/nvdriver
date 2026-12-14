@@ -601,3 +601,124 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
 }
+
+#[test]
+fn kernel_poll_mask_persists_across_user_objects_and_relinks() {
+    let mut t: Table = Table::new();
+    let mut sent = Vec::new();
+    t.add_buffer(1, 0x100, false, false).unwrap();
+    assert_eq!(
+        t.link(1, |gpu, req| {
+            sent.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        t.set_kernel_poll_mask(1, KERNEL_TELEMETRY_MASK, |gpu, req| {
+            sent.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(sent.last().unwrap().1.mask, KERNEL_TELEMETRY_MASK);
+
+    // User object adds PROC_UTIL, then leaves -> mask returns to KERNEL_TELEMETRY_MASK, not 0.
+    assert_eq!(t.add_object(1, 10, 20), status::OK);
+    assert_eq!(
+        t.alloc_poll(10, 20, POLL_PROC_UTIL, |gpu, req| {
+            sent.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        sent.last().unwrap().1.mask,
+        KERNEL_TELEMETRY_MASK | POLL_PROC_UTIL
+    );
+    t.remove_object(10, 20);
+    t.reconcile(|gpu, req| {
+        sent.push((gpu, req));
+        status::OK
+    });
+    assert_eq!(sent.last().unwrap().1.mask, KERNEL_TELEMETRY_MASK);
+
+    // Re-link after suspend automatically restores kernel_mask.
+    assert_eq!(
+        t.link(1, |gpu, req| {
+            sent.push((gpu, req));
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(sent.last().unwrap().1.mask, KERNEL_TELEMETRY_MASK);
+}
+
+#[test]
+fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
+    let mut p = Pages::new();
+    // Unwritten buffer yields all None.
+    assert_eq!(read_r620_telemetry(&p), RusdTelemetry::default());
+
+    let ts = SEQ_START + 4;
+    // clkPublicDomainInfos @ 72: GPC actual=2610_000 kHz, MCLK target=14001 MHz
+    p.0[72 / 8] = ts;
+    p.0[80 / 8] = (2_610_000u64 << 32) | 2500u64;
+    p.0[88 / 8] = 14_001u64;
+    // clkThrottleInfo @ 112: reasonMask = 0x05
+    p.0[112 / 8] = ts;
+    p.0[120 / 8] = 0x05;
+    // perfDevUtil @ 1992: gpu=87, mem=63, nvenc=42, nvdec=19
+    p.0[1992 / 8] = ts;
+    p.0[2000 / 8] = (63u64 << 32) | 87u64;
+    p.0[2008 / 8] = 42u64;
+    p.0[2016 / 8] = 19u64;
+    // memEcc @ 2040: corrVol=3, uncorrVol=0
+    p.0[2040 / 8] = ts;
+    p.0[2048 / 8] = 3;
+    p.0[2064 / 8] = 0;
+    // perfCurrentPstate @ 2280: P0 = 0x1
+    p.0[2280 / 8] = ts;
+    p.0[2288 / 8] = 0x1;
+    // powerLimitGpu @ 2296: requested=300000 mW, enforced=295000 mW
+    p.0[2296 / 8] = ts;
+    p.0[2304 / 8] = (295_000u64 << 32) | 300_000u64;
+    // temperatures[GPU] @ 2312: 52.5 C = 52*256 + 128 = 13440
+    p.0[2312 / 8] = ts;
+    p.0[2320 / 8] = (52 * 256 + 128) as u64;
+    // avgPowerUsage @ 2472: 185_400 mW
+    p.0[2472 / 8] = ts;
+    p.0[2480 / 8] = 185_400;
+    // pciBusData @ 2536: gen=5, crc=2, nonfatal=1
+    p.0[2536 / 8] = ts;
+    p.0[2544 / 8] = 5u64;
+    p.0[2552 / 8] = 2u64;
+    p.0[2568 / 8] = 1u64;
+    // fanCoolerStatus @ 2584: fan0=1450, fan1=1420
+    p.0[2584 / 8] = ts;
+    p.0[2592 / 8] = (1420u64 << 32) | 1450u64;
+
+    let got = read_r620_telemetry(&p);
+    assert_eq!(got.gpc_mhz, Some(2610));
+    assert_eq!(got.mem_mhz, Some(14001));
+    assert_eq!(got.throttle_reasons, Some(0x05));
+    assert_eq!(got.gpu_util_pct, Some(87));
+    assert_eq!(got.mem_util_pct, Some(63));
+    assert_eq!(got.nvenc_util_pct, Some(42));
+    assert_eq!(got.nvdec_util_pct, Some(19));
+    assert_eq!(got.ecc_corrected, Some(3));
+    assert_eq!(got.ecc_uncorrected, Some(0));
+    assert_eq!(got.pstate, Some(0));
+    assert_eq!(got.power_cap_uw, Some(295_000_000));
+    assert_eq!(got.temp_mc, Some(52_500));
+    assert_eq!(got.power_uw, Some(185_400_000));
+    assert_eq!(got.pcie_gen, Some(5));
+    assert_eq!(got.pcie_corr_errors, Some(2));
+    assert_eq!(got.pcie_fatal_errors, Some(1));
+    assert_eq!(got.fan_rpm_0, Some(1450));
+    assert_eq!(got.fan_rpm_1, Some(1420));
+
+    // Write-in-progress timestamp (odd sequence) rejects that block cleanly.
+    p.0[2312 / 8] = SEQ_START + 5;
+    assert_eq!(read_r620_telemetry(&p).temp_mc, None);
+}

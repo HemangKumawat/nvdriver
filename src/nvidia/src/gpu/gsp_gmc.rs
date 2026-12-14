@@ -476,6 +476,25 @@ mod tests {
     }
 
     #[test]
+    fn native_boot_registry_r620_appends_open_header_unlocks() {
+        let base_only = native_boot_registry_r620(false, false);
+        assert_eq!(base_only.len(), 3);
+        assert_eq!(base_only[2].name, b"RMDevidCheckIgnore\0");
+        assert_eq!(base_only[2].value, RegValue::Dword(1));
+
+        let both = native_boot_registry_r620(true, true);
+        assert_eq!(both.len(), 5);
+        assert_eq!(both[3].name, b"RmProfilingAdminOnly\0");
+        assert_eq!(both[3].value, RegValue::Dword(0));
+        assert_eq!(both[4].name, b"RMForceP2PType\0");
+        assert_eq!(both[4].value, RegValue::Dword(2));
+
+        let mut buf = [0u8; 4096];
+        let words = encode_system_info(&mut buf, &full_system_info(&[], &[], both)).unwrap();
+        assert_eq!(crate::gpu::nvkv::decode(&buf, words, |_| true), Ok(()));
+    }
+
+    #[test]
     fn system_info_registry_and_bounds_rules() {
         let long = [b'a'; 300];
         let empty: [RegEntry<'_>; 0] = [];
@@ -741,6 +760,38 @@ pub struct RegEntry<'a> {
     /// NUL-terminated name.
     pub name: &'a [u8],
     pub value: RegValue<'a>,
+}
+
+/// Native R620 boot registry plus verified open-header (`nvrm_registry.h`) unlock keys:
+/// `RmProfilingAdminOnly=0` (line 903) and `RMForceP2PType=2` (PCIE, line 1169).
+/// Returned as a `'static` slice from `.rodata` (zero stack bytes, zero `memcpy`).
+pub fn native_boot_registry_r620(
+    dyn_bar1_p2p: bool,
+    unpriv_profiling: bool,
+) -> &'static [RegEntry<'static>] {
+    const fn entry(name: &'static [u8], val: u32) -> RegEntry<'static> {
+        RegEntry {
+            name,
+            value: RegValue::Dword(val),
+        }
+    }
+    const E_SBR: RegEntry<'static> = entry(b"RMSecBusResetEnable\0", 1);
+    const E_PCIE: RegEntry<'static> = entry(b"RMForcePcieConfigSave\0", 1);
+    const E_DEVID: RegEntry<'static> = entry(b"RMDevidCheckIgnore\0", 1);
+    const E_PROF: RegEntry<'static> = entry(b"RmProfilingAdminOnly\0", 0);
+    const E_P2P: RegEntry<'static> = entry(b"RMForceP2PType\0", 2);
+
+    const R_NONE: [RegEntry<'static>; 3] = [E_SBR, E_PCIE, E_DEVID];
+    const R_PROF: [RegEntry<'static>; 4] = [E_SBR, E_PCIE, E_DEVID, E_PROF];
+    const R_P2P: [RegEntry<'static>; 4] = [E_SBR, E_PCIE, E_DEVID, E_P2P];
+    const R_BOTH: [RegEntry<'static>; 5] = [E_SBR, E_PCIE, E_DEVID, E_PROF, E_P2P];
+
+    match (dyn_bar1_p2p, unpriv_profiling) {
+        (false, false) => &R_NONE,
+        (false, true) => &R_PROF,
+        (true, false) => &R_P2P,
+        (true, true) => &R_BOTH,
+    }
 }
 
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.

@@ -1439,7 +1439,10 @@ mod tests {
             ..R620PwrChannels::default()
         };
         let empty_pms = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS_R620];
-        assert_eq!(decode_r620_pwr_monitor_status(&empty_pms, &pex_only_ch), None);
+        assert_eq!(
+            decode_r620_pwr_monitor_status(&empty_pms, &pex_only_ch),
+            None
+        );
         let mut pex_pms = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS_R620];
         set_ch(&mut pex_pms, 1, 14_200, 1_190, 11_930_000);
         let pex_rails = decode_r620_pwr_monitor_status(&pex_pms, &pex_only_ch)

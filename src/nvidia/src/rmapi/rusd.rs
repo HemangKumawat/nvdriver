@@ -199,9 +199,11 @@ pub fn refresh_shadow(io: &mut impl ShadowIo) -> u32 {
 pub struct RusdTelemetry {
     pub temp_mc: Option<i32>,
     pub power_uw: Option<u64>,
+    pub inst_power_uw: Option<u64>,
     pub power_cap_uw: Option<u64>,
     pub gpc_mhz: Option<u32>,
     pub mem_mhz: Option<u32>,
+    pub video_mhz: Option<u32>,
     pub gpu_util_pct: Option<u32>,
     pub mem_util_pct: Option<u32>,
     pub nvenc_util_pct: Option<u32>,
@@ -249,9 +251,9 @@ fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option
 pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     let mut out = RusdTelemetry::default();
 
-    // clkPublicDomainInfos @ 72: info[0]=GRAPHICS (+8), info[1]=MEMORY (+16).
+    // clkPublicDomainInfos @ 72: info[0]=GRAPHICS (+8), info[1]=MEMORY (+16), info[2]=VIDEO (+24).
     // Each entry: { u32 targetClkMHz, u32 actualClkKHz }.
-    if let Some([gfx, mem]) = read_seqlock_words::<2>(io, 72) {
+    if let Some([gfx, mem, vid]) = read_seqlock_words::<3>(io, 72) {
         let gpc_target = gfx as u32;
         let gpc_actual = (gfx >> 32) as u32;
         let gpc = if gpc_actual != 0 {
@@ -271,6 +273,16 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
         };
         if mclk != 0 {
             out.mem_mhz = Some(mclk);
+        }
+        let vid_target = vid as u32;
+        let vid_actual = (vid >> 32) as u32;
+        let vclk = if vid_actual != 0 {
+            vid_actual / 1000
+        } else {
+            vid_target
+        };
+        if vclk != 0 {
+            out.video_mhz = Some(vclk);
         }
     }
 
@@ -331,13 +343,19 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
         let avg_mod = (w0 >> 32) as u32;
         pwr_mw = if avg_gpu != 0 { avg_gpu } else { avg_mod };
     }
-    if pwr_mw == 0 {
-        if let Some([w0]) = read_seqlock_words::<1>(io, 2520) {
-            pwr_mw = w0 as u32;
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2496) {
+        let inst_gpu = w0 as u32;
+        let inst_mod = (w0 >> 32) as u32;
+        let inst = if inst_gpu != 0 { inst_gpu } else { inst_mod };
+        if inst != 0 {
+            out.inst_power_uw = Some(u64::from(inst).saturating_mul(1000));
+        }
+        if pwr_mw == 0 {
+            pwr_mw = inst;
         }
     }
     if pwr_mw == 0 {
-        if let Some([w0]) = read_seqlock_words::<1>(io, 2496) {
+        if let Some([w0]) = read_seqlock_words::<1>(io, 2520) {
             pwr_mw = w0 as u32;
         }
     }

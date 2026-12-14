@@ -519,3 +519,23 @@ pub extern "C" fn nv_rs_ga10x_llm_health(gpu_id: u32, out: *mut core::ffi::c_voi
         -19
     }
 }
+
+/// Populates deep R620 power rails (12V-2x6 / PCIe / NVVDD / MSVDD), thermal junctions
+/// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_deep_telemetry(
+    gpu_id: u32,
+    query_mask: u32,
+    out: *mut core::ffi::c_void,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::deep_telemetry(gpu_id, query_mask, out.cast::<ga10x::R620DeepTelemetry>())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, query_mask, out);
+        -19
+    }
+}

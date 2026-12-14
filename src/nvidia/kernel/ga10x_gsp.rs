@@ -4376,22 +4376,6 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 
 // ---- GSP-RM 615.71.09: transport, GSP_INIT, events, GSP_SUSPEND ----
 
-/// The registry of the 580 path (`fw::REGISTRY`) as 615 NVKV registry entries.
-const REGISTRY_GMC: [gsp_gmc::RegEntry<'static>; 3] = [
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[0].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[0].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[1].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[1].1),
-    },
-    gsp_gmc::RegEntry {
-        name: fw::REGISTRY[2].0,
-        value: gsp_gmc::RegValue::Dword(fw::REGISTRY[2].1),
-    },
-];
-
 /// Offsets in the element scratch: the element header, then the NVDM payload (RM RPC header or `GMCAPI_HEADER`),
 /// then the GMCAPI data.
 const ELEM_PAYLOAD: usize = 0x18;

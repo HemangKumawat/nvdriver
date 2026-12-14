@@ -53,6 +53,14 @@ int nv_rs_ga10x_llm_health(u32 gpu_id, struct nv_rs_llm_health *out)
     return mock_llm_health_rc;
 }
 
+int nv_rs_ga10x_deep_telemetry(u32 gpu_id, u32 query_mask, struct nv_rs_deep_telemetry *out)
+{
+    (void)gpu_id;
+    (void)query_mask;
+    (void)out;
+    return -ENODEV;
+}
+
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
     mock_poll_calls++;

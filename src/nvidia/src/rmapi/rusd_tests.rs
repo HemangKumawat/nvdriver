@@ -750,13 +750,11 @@ fn failed_initial_kernel_poll_mask_is_retained_and_retried_by_reconcile() {
         status::TIMEOUT
     );
     let mut retried = Vec::new();
-    assert_eq!(
-        t.reconcile(1, |gpu, req| {
-            retried.push((gpu, req));
-            status::OK
-        }),
+    t.reconcile(|gpu, req| {
+        retried.push((gpu, req));
         status::OK
-    );
+    });
     assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].0, 1);
     assert_eq!(retried[0].1.mask, KERNEL_TELEMETRY_MASK);
 }

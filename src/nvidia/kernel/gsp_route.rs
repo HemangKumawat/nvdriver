@@ -1016,6 +1016,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         next: 0,
     };
@@ -3595,6 +3596,7 @@ fn post_dup_object(
         engine_id: src_m.engine_id,
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         next: 0,
     };
@@ -5235,6 +5237,7 @@ fn post_alloc(
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         next: 0,
     };
@@ -7440,6 +7443,7 @@ pub(crate) fn test_seed_client_root_and_action(
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         next: 0,
     }));
@@ -8797,6 +8801,7 @@ pub(crate) fn modeset_gsp_register_mem(
             engine_id: 0,
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
+            cuda_limit_bypassed: 0,
             cuda_limit_desynced: false,
             next: 0,
         },

@@ -1583,9 +1583,10 @@ impl Ga10xGpu {
                             .filter(|&m| m != 0)
                             .or_else(|| fw::rd32(rsp, 0x08).ok())
                             .unwrap_or(0);
+                        let gpu_idx = rsp.get(0x13).copied();
                         if mask != 0 {
                             self.r620_therm_pol_mask = mask;
-                            if let Some(&idx) = rsp.get(0x13) {
+                            if let Some(idx) = gpu_idx {
                                 if idx < 16 && (mask & (1u32 << idx)) != 0 {
                                     self.r620_therm_gpu_max_idx = idx;
                                 }

@@ -9198,8 +9198,6 @@ struct nv_rs_kms_alloc_device_reply_head_620 {
 	u32 disp_handles[8];
 };
 
-static atomic_t nv_rs_nvkms_r620_mode = ATOMIC_INIT(0);
-
 static bool nv_rs_version_is_r620(const char *ver, size_t len)
 {
 	u32 major = 0;
@@ -9583,8 +9581,6 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 	}
 	if (kms_dev) {
-		if (kms_dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)
-			atomic_set(&nv_rs_nvkms_r620_mode, 1);
 		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
 					 &num_conns) == 0)
 			conns_valid = true;
@@ -9596,18 +9592,26 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 	}
 	client_r620 = nv_rs_version_is_r620(req.version_string, sizeof(req.version_string));
-	if (client_r620)
-		atomic_set(&nv_rs_nvkms_r620_mode, 1);
-	else if (atomic_read(&nv_rs_nvkms_r620_mode) && req.version_string[0] == '\0')
+	if (!client_r620 && req.version_string[0] == '\0' &&
+	    kms_dev && (kms_dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC))
 		client_r620 = true;
 
 	mutex_lock(&f->lock);
-	if (client_r620)
-		f->is_r620 = true;
-	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-		if (!f->devices[i].in_use) {
-			slot = &f->devices[i];
-			break;
+	{
+		bool has_active = false;
+
+		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
+			if (f->devices[i].in_use)
+				has_active = true;
+			else if (!slot)
+				slot = &f->devices[i];
+		}
+		if (has_active && f->is_r620 != client_r620) {
+			mutex_unlock(&f->lock);
+			kfree(conns);
+			if (kms_dev)
+				kms_close_device(kms_dev);
+			return -EINVAL;
 		}
 	}
 	if (!slot) {
@@ -9632,6 +9636,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			return -ENODEV;
 		}
 	}
+	WRITE_ONCE(f->is_r620, client_r620);
 
 	handle = f->next_handle++;
 	if (handle == 0)
@@ -12286,7 +12291,7 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	bool authorized = false;
 	int rc;
 
-	bool r620 = f->is_r620 || atomic_read(&nv_rs_nvkms_r620_mode);
+	bool r620 = READ_ONCE(f->is_r620);
 	u32 valid_size = p->size;
 
 	if (!p->address || (p->size != 3112u && !(r620 && p->size == 3104u)))
@@ -13219,7 +13224,7 @@ static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
 static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f,
 						    const struct nv_rs_kms_ioctl_params *p)
 {
-	bool r620 = f->is_r620 || atomic_read(&nv_rs_nvkms_r620_mode);
+	bool r620 = READ_ONCE(f->is_r620);
 	u32 req[3] = { 0, 0, 0 };
 	int rc;
 
@@ -13231,38 +13236,24 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 		 * +0 deviceHandle, +4 dispHandle, +8 surfaceHandle, +16 surfaceOffset,
 		 * reply @ +24: vblankSemControlHandle (32 bytes total).
 		 */
-		struct nv_rs_kms_device_slot *dev;
-		u32 rm_device_id = 0;
-		u32 sem_handle = 0;
+		bool surf_ok = false;
 
 		if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 			return -EFAULT;
 		if (req[0] == 0u || req[1] == 0u || req[2] == 0u)
 			return -EINVAL;
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		dev = nv_rs_modeset_find_device_locked(f, req[0]);
-		if (!dev || req[1] < 1u || req[1] > dev->num_disps) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
 			return -EINVAL;
-		}
-		rm_device_id = dev->rm_device_id;
-		rc = nv_rs_nvkms_vblank_sem_en((u64)(uintptr_t)f, req[0], rm_device_id,
-					       0u, &sem_handle);
-		mutex_unlock(&f->lock);
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		surf_ok = nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], req[2]) != 0;
 		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (rc)
-			return rc;
-		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u,
-				 &sem_handle, sizeof(sem_handle))) {
-			mutex_lock(&nv_rs_modeset_owner_lock);
-			(void)nv_rs_nvkms_vblank_sem_dis((u64)(uintptr_t)f, req[0], 0u,
-							 sem_handle);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
-			return -EFAULT;
-		}
-		return 0;
+		if (!surf_ok)
+			return -EINVAL;
+		/*
+		 * Hardware vblank semaphore signaling into surfaceHandle + surfaceOffset is
+		 * not wired yet; match the R580 path instead of returning a no-op handle.
+		 */
+		return -ENODEV;
 	}
 	if (p->size != 328u)
 		return -EINVAL;
@@ -13280,9 +13271,8 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *f,
 						     const struct nv_rs_kms_ioctl_params *p)
 {
-	bool r620 = f->is_r620 || atomic_read(&nv_rs_nvkms_r620_mode);
+	bool r620 = READ_ONCE(f->is_r620);
 	u32 req[4] = { 0, 0, 0, 0 };
-	u32 zero = 0;
 	int rc;
 
 	if (!p->address)
@@ -13294,16 +13284,11 @@ static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *
 		 */
 		if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, 12u))
 			return -EFAULT;
+		if (req[0] == 0u || req[1] == 0u || req[2] == 0u)
+			return -EINVAL;
 		if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
 			return -EINVAL;
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		rc = nv_rs_nvkms_vblank_sem_dis((u64)(uintptr_t)f, req[0], 0u, req[2]);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (rc)
-			return rc;
-		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, &zero, sizeof(zero)))
-			return -EFAULT;
-		return 0;
+		return -ENODEV;
 	}
 	if (p->size != 32u)
 		return -EINVAL;
@@ -13321,9 +13306,7 @@ static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *
 static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f,
 						    const struct nv_rs_kms_ioctl_params *p)
 {
-	bool r620 = f->is_r620 || atomic_read(&nv_rs_nvkms_r620_mode);
 	u32 req[3] = { 0, 0, 0 };
-	u32 zero = 0;
 	int rc;
 
 	if (!p->address || p->size != 16u)
@@ -13333,28 +13316,6 @@ static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f
 	rc = nv_rs_nvkms_validate_accel_vblank_sem_controls(p->address, p->size, req[0], req[1]);
 	if (rc)
 		return rc;
-	if (r620) {
-		struct nv_rs_kms_device_slot *dev;
-		u32 rm_device_id = 0;
-
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		dev = nv_rs_modeset_find_device_locked(f, req[0]);
-		if (!dev || req[1] < 1u || req[1] > dev->num_disps) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
-			return -EINVAL;
-		}
-		rm_device_id = dev->rm_device_id;
-		rc = nv_rs_nvkms_vblank_sem_accel(rm_device_id, req[2]);
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (rc)
-			return rc;
-		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, &zero, sizeof(zero)))
-			return -EFAULT;
-		return 0;
-	}
 	if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
 		return -EINVAL;
 	return -ENODEV;
@@ -13447,7 +13408,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
 		return -EFAULT;
 
-	if (f->is_r620 || atomic_read(&nv_rs_nvkms_r620_mode)) {
+	if (READ_ONCE(f->is_r620)) {
 		/*
 		 * R620 removed NVKMS_IOCTL_CHECK_LUT_NOTIFIER (13) and R580 63/64
 		 * (ogkm-620.85.02 nvkms-api.h:207-272), shifting 13..61 by -1 and

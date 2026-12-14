@@ -481,7 +481,7 @@ impl SurfaceRegistry {
         }
         if (width == 0) != (height == 0)
             || height > MAX_SURFACE_DIM_PX
-            || (height > 1 && width > MAX_SURFACE_DIM_PX)
+            || ((height > 1 || layout != 1) && width > MAX_SURFACE_DIM_PX)
         {
             return Err(EINVAL);
         }
@@ -1971,6 +1971,11 @@ mod tests {
         // 2D surface exceeding MAX_SURFACE_DIM_PX must still fail.
         assert_eq!(
             reg.register(1, 10, 0, true, 6, 0, 524_288, 1_048_576, 524_288, 2, 1, 0),
+            Err(EINVAL)
+        );
+        // Block-linear 1D surface exceeding MAX_SURFACE_DIM_PX must still fail.
+        assert_eq!(
+            reg.register(1, 10, 0, true, 6, 0, 8192, 524_288, 524_288, 1, 0, 0),
             Err(EINVAL)
         );
         assert_eq!(

@@ -33,6 +33,26 @@ static int mock_rmapi_lock_depth;
 void nv_rs_rmapi_node_lock(void) { mock_rmapi_lock_calls++; mock_rmapi_lock_depth++; }
 void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
 
+static u32 mock_last_power_limit_mw;
+static int mock_power_limit_rc;
+static struct nv_rs_llm_health mock_llm_health;
+static int mock_llm_health_rc = -ENODEV;
+
+int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw)
+{
+    (void)gpu_id;
+    mock_last_power_limit_mw = limit_mw;
+    return mock_power_limit_rc;
+}
+
+int nv_rs_ga10x_llm_health(u32 gpu_id, struct nv_rs_llm_health *out)
+{
+    (void)gpu_id;
+    if (mock_llm_health_rc == 0 && out)
+        *out = mock_llm_health;
+    return mock_llm_health_rc;
+}
+
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
     mock_poll_calls++;
@@ -813,6 +833,77 @@ static void test_disabled_hwmon_stubs(void)
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */
 
+static void test_power_cap_write_and_llm_health(void)
+{
+    char buf[512];
+    long val = 0;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 99) == 0, "register power/llm slot");
+    mock_last_power_limit_mw = 0;
+    mock_power_limit_rc = 0;
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_power, hwmon_power_cap, 0) == 0644,
+          "power1_cap is root-writable 0644");
+    /* Reject out-of-safety-bounds values before calling Rust. */
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 50000000L) == -EINVAL,
+          "power1_cap rejects < 100 W");
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 900000000L) == -EINVAL,
+          "power1_cap rejects > 600 W");
+    /* Valid write (295 W = 295_000_000 uW) calls Rust with 295_000 mW and updates cache. */
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 295000000L) == 0,
+          "power1_cap accepts valid 295 W");
+    CHECK(mock_last_power_limit_mw == 295000, "power1_cap forwards mW to Rust");
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
+              val == 295000000L,
+          "power1_cap read reflects newly written limit");
+
+    /* LLM health introspection attributes return -ENODATA when unavailable, live data when ready. */
+    mock_llm_health_rc = -ENODEV;
+    CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) == -ENODATA,
+          "gsp_health returns -ENODATA when unavailable");
+    memset(&mock_llm_health, 0, sizeof(mock_llm_health));
+    mock_llm_health.valid_mask = NV_RS_LLM_VALID_FAN | NV_RS_LLM_VALID_VID_UTIL |
+                                 NV_RS_LLM_VALID_THROTTLE | NV_RS_LLM_VALID_ECC |
+                                 NV_RS_LLM_VALID_PCIE | NV_RS_LLM_VALID_CLK_BOUNDS;
+    mock_llm_health.gsp_running = 1;
+    mock_llm_health.gmc_mode = 1;
+    mock_llm_health.rusd_linked = 1;
+    mock_llm_health.gsp_init_ms = 412;
+    mock_llm_health.rpc_ok_count = 99;
+    mock_llm_health.fan_rpm_0 = 1300;
+    mock_llm_health.fan_rpm_1 = 1280;
+    mock_llm_health.nvenc_util_pct = 35;
+    mock_llm_health.nvdec_util_pct = 12;
+    mock_llm_health.throttle_reasons = 0x4;
+    mock_llm_health.pcie_gen = 5;
+    mock_llm_health.clk_gpc_min_mhz = -1000;
+    mock_llm_health.clk_gpc_max_mhz = 1000;
+    mock_llm_health.clk_mem_min_mhz = -2000;
+    mock_llm_health.clk_mem_max_mhz = 6000;
+    mock_llm_health_rc = 0;
+    CHECK(fan_rpm_show(&mock_dev, &dev_attr_fan_rpm, buf) > 0 &&
+              strcmp(buf, "1300 1280\n") == 0,
+          "fan_rpm prints both fans");
+    CHECK(nvenc_util_pct_show(&mock_dev, &dev_attr_nvenc_util_pct, buf) > 0 &&
+              strcmp(buf, "35\n") == 0,
+          "nvenc_util_pct prints value");
+    CHECK(throttle_reasons_show(&mock_dev, &dev_attr_throttle_reasons, buf) > 0 &&
+              strcmp(buf, "0x4\n") == 0,
+          "throttle_reasons prints hex");
+    CHECK(ecc_errors_show(&mock_dev, &dev_attr_ecc_errors, buf) > 0 &&
+              strcmp(buf, "corrected=0 uncorrected=0\n") == 0,
+          "ecc_errors prints counters");
+    CHECK(pcie_errors_show(&mock_dev, &dev_attr_pcie_errors, buf) > 0 &&
+              strcmp(buf, "gen=5 corr=0 fatal=0\n") == 0,
+          "pcie_errors prints gen and counters");
+    CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
+              strstr(buf, "running=1 gmc=1 rusd=1") != NULL &&
+              strstr(buf, "gpc_max_mhz=1000 mem_min_mhz=-2000 mem_max_mhz=6000") != NULL,
+          "gsp_health formats full LLM diagnostic line");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 int main(void)
 {
     failures = 0;
@@ -843,6 +934,7 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_power_cap_write_and_llm_health();
 #else
     test_disabled_hwmon_stubs();
 #endif

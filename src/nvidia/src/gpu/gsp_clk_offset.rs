@@ -22,9 +22,11 @@ pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
 pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = 0x2080_d031;
 
 pub const GET_INFO_BYTES: usize = 904;
+pub const GET_INFO_BYTES_R620: usize = 908;
 pub const CONTROL_BYTES: usize = 1544;
 
 const HEADER_BYTES: usize = 8;
+const HEADER_BYTES_R620: usize = 12;
 const MAX_DOMAINS: usize = 32;
 const INFO_STRIDE: usize = 28;
 const CTRL_STRIDE: usize = 48;
@@ -70,10 +72,26 @@ pub struct AppliedOffsets {
     pub patched_mask: u32,
 }
 
-/// Parses `0x2080_9029` (`GET_INFO`, 904 B) and returns programmable GPCCLK/MCLK ranges.
+/// Parses `0x2080_9029` (`GET_INFO`, 904 B on R580) and returns programmable GPCCLK/MCLK ranges.
 #[inline(never)]
 pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
-    if info.len() < GET_INFO_BYTES {
+    parse_prog_domains_with_header(info, GET_INFO_BYTES, HEADER_BYTES)
+}
+
+/// Parses R620 `0x2080_9029` (`GET_INFO`, 908 B: 12-byte header before `domains[32]`) and returns
+/// programmable GPCCLK/MCLK ranges.
+#[inline(never)]
+pub fn parse_prog_domains_r620(info: &[u8]) -> Option<ProgDomains> {
+    parse_prog_domains_with_header(info, GET_INFO_BYTES_R620, HEADER_BYTES_R620)
+}
+
+#[inline(never)]
+fn parse_prog_domains_with_header(
+    info: &[u8],
+    min_bytes: usize,
+    header_bytes: usize,
+) -> Option<ProgDomains> {
+    if info.len() < min_bytes {
         return None;
     }
     let obj_mask = get::u32(info, 0)?;
@@ -86,7 +104,7 @@ pub fn parse_prog_domains(info: &[u8]) -> Option<ProgDomains> {
     let mut i = 0usize;
     while i < MAX_DOMAINS {
         if (prog_mask & (1u32 << i)) != 0 {
-            let base = HEADER_BYTES + i * INFO_STRIDE;
+            let base = header_bytes + i * INFO_STRIDE;
             let domain = get::u32(info, base + 0x04)?;
             let max_khz = get::u32(info, base + 0x10)? as i32;
             let min_khz = get::u32(info, base + 0x14)? as i32;
@@ -307,5 +325,48 @@ mod tests {
         assert_eq!(applied, AppliedOffsets::default());
         assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
         assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
+    }
+
+    #[test]
+    fn parses_rtx5070ti_r620_domains_and_patches_offsets() {
+        // Observed RTX 5070 Ti (GB203) 620.85.02 0x2080_9029 reply (908 B, 12-byte header).
+        let mut info = [0u8; GET_INFO_BYTES_R620];
+        set::u32(&mut info, 0x00, 0x0000_00ff);
+        set::u32(&mut info, 0x04, 0x0000_0003);
+        set::u32(&mut info, 0x08, 0x0000_0001);
+        // Domain 0 @ +0x0c: GPCCLK [-1000 MHz, +1000 MHz]
+        set::u32(&mut info, 0x0c, 0x0000_0101);
+        set::u32(&mut info, 0x10, CLK_DOMAIN_GPCCLK);
+        set::u32(&mut info, 0x1c, 1_000_000u32);
+        set::u32(&mut info, 0x20, (-1_000_000i32) as u32);
+        // Domain 1 @ +0x28: MCLK [-1000 MHz real, +3000 MHz real]
+        set::u32(&mut info, 0x28, 0x0000_0101);
+        set::u32(&mut info, 0x2c, CLK_DOMAIN_MCLK);
+        set::u32(&mut info, 0x38, 3_000_000u32);
+        set::u32(&mut info, 0x3c, (-1_000_000i32) as u32);
+
+        assert!(parse_prog_domains_r620(&info[..GET_INFO_BYTES]).is_none());
+        let domains = parse_prog_domains_r620(&info).expect("valid 908-byte R620 info");
+        assert_eq!(
+            domains.gpc,
+            Some(DomainRange {
+                index: 0,
+                min_khz: -1_000_000,
+                max_khz: 1_000_000,
+            })
+        );
+        assert_eq!(
+            domains.mclk,
+            Some(DomainRange {
+                index: 1,
+                min_khz: -1_000_000,
+                max_khz: 3_000_000,
+            })
+        );
+        let mut ctrl = rtx4060_ctrl_fixture();
+        let applied = patch_control_offsets_with_zero(&domains, &mut ctrl, 120, 1000, true);
+        assert_eq!(applied.gpc_khz, 120_000);
+        assert_eq!(applied.mclk_khz, 500_000);
+        assert_eq!(applied.patched_mask, 3);
     }
 }

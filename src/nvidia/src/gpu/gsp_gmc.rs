@@ -523,6 +523,25 @@ mod tests {
     }
 
     #[test]
+    fn native_boot_registry_r620_appends_open_header_unlocks() {
+        let base_only = native_boot_registry_r620(true, false, false);
+        assert_eq!(base_only.len(), 4);
+        assert_eq!(base_only[3].name, b"EnableResizableBar\0");
+        assert_eq!(base_only[3].value, RegValue::Dword(1));
+
+        let both = native_boot_registry_r620(true, true, true);
+        assert_eq!(both.len(), 6);
+        assert_eq!(both[4].name, b"RmProfilingAdminOnly\0");
+        assert_eq!(both[4].value, RegValue::Dword(0));
+        assert_eq!(both[5].name, b"RMForceP2PType\0");
+        assert_eq!(both[5].value, RegValue::Dword(2));
+
+        let mut buf = [0u8; 4096];
+        let words = encode_system_info(&mut buf, &full_system_info(&[], &[], both)).unwrap();
+        assert_eq!(crate::gpu::nvkv::decode(&buf, words, |_| true), Ok(()));
+    }
+
+    #[test]
     fn system_info_registry_and_bounds_rules() {
         let long = [b'a'; 300];
         let empty: [RegEntry<'_>; 0] = [];
@@ -799,6 +818,49 @@ pub fn native_boot_registry(enable_resizable_bar: bool) -> [RegEntry<'static>; 4
             value: RegValue::Dword(value),
         },
     )
+}
+
+/// Native R620 boot registry plus verified open-header (`nvrm_registry.h`) unlock keys:
+/// `RmProfilingAdminOnly=0` (line 903) and `RMForceP2PType=2` (PCIE, line 1169).
+/// Returned as a `'static` slice from `.rodata` (zero stack bytes, zero `memcpy`).
+pub fn native_boot_registry_r620(
+    enable_resizable_bar: bool,
+    dyn_bar1_p2p: bool,
+    unpriv_profiling: bool,
+) -> &'static [RegEntry<'static>] {
+    const fn entry(name: &'static [u8], val: u32) -> RegEntry<'static> {
+        RegEntry {
+            name,
+            value: RegValue::Dword(val),
+        }
+    }
+    const E_SBR: RegEntry<'static> = entry(b"RMSecBusResetEnable\0", 1);
+    const E_PCIE: RegEntry<'static> = entry(b"RMForcePcieConfigSave\0", 1);
+    const E_DEVID: RegEntry<'static> = entry(b"RMDevidCheckIgnore\0", 1);
+    const E_REBAR_0: RegEntry<'static> = entry(b"EnableResizableBar\0", 0);
+    const E_REBAR_1: RegEntry<'static> = entry(b"EnableResizableBar\0", 1);
+    const E_PROF: RegEntry<'static> = entry(b"RmProfilingAdminOnly\0", 0);
+    const E_P2P: RegEntry<'static> = entry(b"RMForceP2PType\0", 2);
+
+    const R0_NONE: [RegEntry<'static>; 4] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_0];
+    const R0_PROF: [RegEntry<'static>; 5] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_0, E_PROF];
+    const R0_P2P: [RegEntry<'static>; 5] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_0, E_P2P];
+    const R0_BOTH: [RegEntry<'static>; 6] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_0, E_PROF, E_P2P];
+    const R1_NONE: [RegEntry<'static>; 4] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_1];
+    const R1_PROF: [RegEntry<'static>; 5] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_1, E_PROF];
+    const R1_P2P: [RegEntry<'static>; 5] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_1, E_P2P];
+    const R1_BOTH: [RegEntry<'static>; 6] = [E_SBR, E_PCIE, E_DEVID, E_REBAR_1, E_PROF, E_P2P];
+
+    match (enable_resizable_bar, dyn_bar1_p2p, unpriv_profiling) {
+        (false, false, false) => &R0_NONE,
+        (false, false, true) => &R0_PROF,
+        (false, true, false) => &R0_P2P,
+        (false, true, true) => &R0_BOTH,
+        (true, false, false) => &R1_NONE,
+        (true, false, true) => &R1_PROF,
+        (true, true, false) => &R1_P2P,
+        (true, true, true) => &R1_BOTH,
+    }
 }
 
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.

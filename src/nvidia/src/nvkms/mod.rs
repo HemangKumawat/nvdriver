@@ -480,8 +480,8 @@ impl SurfaceRegistry {
             return Err(EINVAL);
         }
         if (width == 0) != (height == 0)
-            || width > MAX_SURFACE_DIM_PX
             || height > MAX_SURFACE_DIM_PX
+            || (height > 1 && width > MAX_SURFACE_DIM_PX)
         {
             return Err(EINVAL);
         }
@@ -1955,6 +1955,21 @@ mod tests {
         let h3 = reg
             .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
             .expect("valid 0x0 notifier surface");
+        // Valid 1D linear NISO/noDisplayHardwareAccess surface > 32768 px wide
+        // (libnvidia-glcore registers 512 KiB I8 pitch buffers as 524288x1).
+        let h4 = reg
+            .register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0)
+            .expect("valid 512 KiB 1D linear GL surface");
+        // Undersized backing for 524288x1 must still fail.
+        assert_eq!(
+            reg.register(1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0),
+            Err(EINVAL)
+        );
+        // 2D surface exceeding MAX_SURFACE_DIM_PX must still fail.
+        assert_eq!(
+            reg.register(1, 10, 0, true, 6, 0, 524_288, 1_048_576, 524_288, 2, 1, 0),
+            Err(EINVAL)
+        );
         assert_eq!(
             reg.register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 64, 1, 0),
             Err(EINVAL)
@@ -1962,6 +1977,7 @@ mod tests {
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
         assert_ne!(h3, h2);
+        assert_ne!(h4, h3);
     }
 
     #[test]

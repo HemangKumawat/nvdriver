@@ -402,8 +402,12 @@ pub struct GspFamilyWprParams {
     pub has_tu102_debug_fuse: bool,
 }
 
-/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`, R580): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
 pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`ogkm-620.85.02` `kpmuReservedMemoryBackingStoreSizeGet_bdab1d`): 9 MiB, 128 KiB-aligned.
+pub const GB20X_PMU_RESERVED_R620: u64 = 0x90_0000;
+/// `kgspGetNonWprHeapSize` on GB202..GB207 (`ogkm-620.85.02`): `NV_ALIGN_UP(3 MiB + 16.25 MiB + 4 KiB, 64 KiB)`.
+pub const GB20X_NON_WPR_HEAP_R620: u64 = 0x135_0000;
 
 /// Returns the exact stock 580.178.04 `_nv005920rm` WPR2 & boot parameters for `profile`.
 pub const fn wpr_params_for_profile(
@@ -522,6 +526,40 @@ pub const fn wpr_params_for_profile(
                 has_tu102_debug_fuse: false,
             }
         }
+    }
+}
+
+/// R620 (`620.85.02`) WPR2 & carveout parameters for `profile`.
+///
+/// On discrete Blackwell (`GB202..GB207`), R620 moved the 16.25 MiB PMU surfaces + 4 KiB misc out of
+/// `pmuReservedSize` (`0x90_0000`) into `nonWprHeapSize` (`0x135_0000`) and added `fwHeapParamUcodeReclaim`
+/// (`55 MiB`) to the WPR2 heap (`7 MiB OS + 18 MiB base + 55 MiB reclaim = 80 MiB = 0x500_0000` extra over
+/// the 96 MiB client-alloc base, giving 178 MiB on 16 GiB GB203).
+pub const fn wpr_params_for_profile_r620(
+    profile: &super::chip_arch::ChipProfile,
+    vgpu_host: bool,
+) -> GspFamilyWprParams {
+    use super::chip_arch::ArchFamily;
+    let is_gb_tegra = matches!(
+        profile.family,
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
+    ) && profile.boot42_impl == 0xb;
+
+    if matches!(profile.family, ArchFamily::Blackwell2) && !is_gb_tegra {
+        GspFamilyWprParams {
+            heap_min_mb: if vgpu_host { 348 } else { 37 },
+            heap_max_mb: if vgpu_host { 1088 } else { 265 },
+            heap_extra_bytes: 0x500_0000,
+            frts_size: 0x10_0000,
+            non_wpr_heap_size: GB20X_NON_WPR_HEAP_R620,
+            pmu_reserved_size: GB20X_PMU_RESERVED_R620,
+            wpr2_size_cap: None,
+            needs_ad102_scrubber: false,
+            uses_legacy_hs_falcon: false,
+            has_tu102_debug_fuse: false,
+        }
+    } else {
+        wpr_params_for_profile(profile, vgpu_host)
     }
 }
 
@@ -1564,6 +1602,22 @@ mod tests {
                 0
             ),
             134 << 20
+        );
+        // R620 GB203 (16 GiB RTX 5070 Ti): 7 + 18 + 55 + align(16 * 96 KiB, 1 MiB) + 96 = 178 MiB
+        let p_gb203_r620 = wpr_params_for_profile_r620(&gb202, false);
+        assert_eq!(p_gb203_r620.non_wpr_heap_size, 0x135_0000);
+        assert_eq!(p_gb203_r620.pmu_reserved_size, 0x90_0000);
+        assert_eq!(
+            calculate_wpr_heap_size(
+                16 << 30,
+                0,
+                p_gb203_r620.heap_min_mb,
+                p_gb203_r620.heap_max_mb,
+                p_gb203_r620.heap_max_mb,
+                p_gb203_r620.heap_extra_bytes,
+                0
+            ),
+            178 << 20
         );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);

@@ -71,13 +71,42 @@ class TestArchGate(unittest.TestCase):
 
 
 class TestLlamaAndPerfBench(unittest.TestCase):
-    def test_perf_bench_rejects_unusable_cuda_event_times(self):
+    def perf_tool(self):
         torch = mock.MagicMock()
         torch.__version__ = "fixture"
         torch.cuda.device_count.return_value = 1
         torch.cuda.get_device_name.return_value = "fixture"
         with mock.patch.dict(sys.modules, {"torch": torch}):
-            mod = _load_tool("perf_bench")
+            return _load_tool("perf_bench"), torch
+
+    def test_perf_bench_reports_failures_as_json(self):
+        mod, torch = self.perf_tool()
+        with (
+            mock.patch.object(mod, "bench_pcie_and_d2d", return_value={"copy": 12}) as copy,
+            mock.patch.object(mod, "bench_pytorch", return_value={}) as pytorch,
+            mock.patch.object(mod, "bench_llama_cpp", return_value={}) as llama,
+        ):
+            for stage, error in (
+                (torch.cuda.synchronize, RuntimeError("context failed")),
+                (copy, RuntimeError("transfer failed")),
+                (pytorch, RuntimeError("allocation failed")),
+                (llama, FileNotFoundError("missing model")),
+                (llama, subprocess.TimeoutExpired("llama-bench", 120)),
+            ):
+                with self.subTest(error=error), redirect_stdout(io.StringIO()) as output:
+                    stage.side_effect = error
+                    try:
+                        self.assertEqual(mod.main([]), 1)
+                    finally:
+                        stage.side_effect = None
+                    report = json.loads(output.getvalue())
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(report["error"], str(error))
+                    self.assertEqual("copy" in report, stage is pytorch or stage is llama)
+
+    def test_perf_bench_rejects_unusable_cuda_event_times(self):
+        mod, torch = self.perf_tool()
+        with mock.patch.dict(sys.modules, {"torch": torch}):
             with (
                 mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}),
                 mock.patch.object(mod, "bench_llama_cpp", return_value={}),
@@ -167,22 +196,34 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             model.touch()
             cuda = "load_tensors:        CUDA2 model buffer size =   68.25 MiB"
             offload = "load_tensors: offloaded 25/25 layers to GPU"
+            verbose = "\n".join(f"load_tensors: layer {i} assigned to device CUDA2" for i in range(25))
+            empty = "load_tensors: CUDA0 model buffer size = 0.00 MiB"
             for log, expected in (
                 ("ggml_cuda_init: found 0 CUDA devices", False),
                 ("load_tensors: offloaded 0/25 layers to GPU\n" + cuda, False),
                 (offload + "\nload_tensors: CUDA_Host model buffer size = 68.25 MiB", False),
                 (offload + "\nload_tensors: CUDA2 model buffer size = 0.00 MiB", False),
+                ("\n".join((verbose, empty, offload, cuda)), True),
                 (offload + "\n" + cuda, True),
             ):
                 with self.subTest(log=log):
-                    result = subprocess.CompletedProcess([], 0, "A complete deterministic answer.", log)
+                    def complete(cmd, *, loader_log=log, **kwargs):
+                        # Recent builds suppress loader diagnostics by default.
+                        stderr = loader_log if "--verbose" in cmd else "common_perf_print: graphs reused = 62"
+                        return subprocess.CompletedProcess(cmd, 0, "A complete deterministic answer.", stderr)
+
                     with (mock.patch.dict(os.environ, {}, clear=True),
                           mock.patch.object(mod, "resolve_llama_paths", return_value=(binary, model, "")),
-                          mock.patch.object(mod.subprocess, "run", return_value=result),
+                          mock.patch.object(mod.subprocess, "run", side_effect=complete),
                           mock.patch("builtins.print") as output):
                         rc = mod.main()
                     self.assertEqual(rc, 0 if expected else 1)
-                    self.assertIs(json.loads(output.call_args.args[0])["passed"], expected)
+                    payload = json.loads(output.call_args.args[0])
+                    self.assertIs(payload["passed"], expected)
+                    self.assertLessEqual(len(payload["cuda_devices"]), 10)
+                    if expected:
+                        self.assertIn(offload, payload["cuda_devices"])
+                        self.assertIn(cuda, payload["cuda_devices"])
 
     def test_llama_parity_requires_selected_vulkan_device_offload(self):
         mod = _load_tool("llama_cpp_parity")
@@ -209,6 +250,7 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                           mock.patch("builtins.print") as output):
                         rc = mod.main()
                     self.assertEqual(run.call_args.args[0][-2:], ["--device", "Vulkan1"])
+                    self.assertEqual(run.call_args.args[0].count("--verbose"), 1)
                     self.assertEqual(rc, 0 if expected else 1)
                     payload = json.loads(output.call_args.args[0])
                     self.assertIs(payload["passed"], expected)

@@ -22,6 +22,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -73,6 +74,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool preserve_tu106_bar1;
+module_param(preserve_tu106_bar1, bool, 0444);
+MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
+bool nv_rs_preserve_tu106_bar1(void) { return preserve_tu106_bar1; }
 /* Diagnostic capture only: do not change firmware admission or startup on
  * missing crypto support, allocation failure, or digest failure. */
 static bool firmware_provenance;
@@ -119,6 +124,23 @@ static int provenance_hash(const u8 *data, size_t size, u8 *digest)
     }
 #endif
     return error;
+}
+
+/* The caller owns immutable CPU bytes through return; this does not read a
+ * device or acquire firmware. Never publish a partial digest on failure. */
+int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32])
+{
+    u8 digest[32];
+    int error;
+    if (!buffer || !out || !bytes || bytes > 64 * 1024 * 1024)
+        return -EINVAL;
+    if (!nv_rs_clock_store_process_context())
+        return -EWOULDBLOCK;
+    error = provenance_hash(buffer, bytes, digest);
+    if (error)
+        return error;
+    memcpy(out, digest, sizeof(digest));
+    return 0;
 }
 
 /* The caller holds the original loader handle and invokes this only after
@@ -192,6 +214,17 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static bool uvm_pma_window = false;
+module_param(uvm_pma_window, bool, 0444);
+MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
+bool nv_rs_uvm_pma_window_enabled(void)
+{
+    if (!uvm_pma_window) {
+        pr_info_once("nvidia_rs: UVM bridge PMA window is disabled by default (fail-closed); "
+                     "pass nvidia_rs.uvm_pma_window=1 to carve PMA frames for nvidia_rs_uvm_bridge\n");
+    }
+    return uvm_pma_window;
+}
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -347,6 +380,13 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
+                           u32 active_ndiv)
+{
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+           (unsigned long long)total_sbe, active_ndiv);
+}
 /*
  * Every GV100 HBM2 session outcome other than a verified unlock, which the two functions above
  * report. outcome is HbmOutcome and fault_kind is HbmSurveyFaultKind from hbm_clock.rs; the
@@ -440,7 +480,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 190=1425MHz on SXM2 / 184=1380MHz on PCIe w/ PMU VOLT V/F scaling, or 172=1290MHz if VOLT HS scaling unavailable; explicit override e.g. 204=1530MHz; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
@@ -1357,6 +1397,7 @@ void nv_rs_firmware_release(void *handle)
     release_firmware(handle);
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
+bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }

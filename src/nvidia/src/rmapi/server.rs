@@ -32,6 +32,21 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
+/// Reserved range of internal client handles used by the driver outside the user handle
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// clients). Non-kernel callers may never allocate or collide with any handle in this range.
+pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
+/// Client handles the driver uses outside this server: the GSP-RM golden-context client
+/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
+pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+
+/// Returns `true` if `handle` falls in the driver's reserved internal client range (including
+/// the legacy `0xc1d0_f000` modeset handle).
+pub const fn is_reserved_internal_client(handle: u32) -> bool {
+    (handle >= INTERNAL_CLIENT_FIRST && handle <= INTERNAL_CLIENT_LAST) || handle == 0xc1d0_f000
+}
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
@@ -336,6 +351,28 @@ pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 
+/// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
+/// NON_PRIVILEGED (0x8) with the same parameter block. `0x2080_2a0c` is `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`
+/// (`subdeviceCtrlCmdCeGetLceShimInfo`, 12 bytes): `g_subdevice_nvoc.c` gives it flags 0x145 through 610.57.04
+/// and 0x149 from 615.71.09 on. `libcuda.so` sends it from `cuInit` as any user from those releases on (620.85.02
+/// does, 580.178.04's never does) and reports `CUDA_ERROR_NO_DEVICE` when it is refused.
+pub const fn r615_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
+/// Whether `cmd` may be sent without being an administrator although the active table lists it PRIVILEGED:
+/// under the 580.178.04 interface, the commands of [`r615_unprivileged_control`], for every caller, the way
+/// the R620 parameter sizes are accepted next to the table's ([`extra_control_size_matches`]).
+///
+/// The caller's own release is not asked. It cannot be established: `libcuda.so` never sends
+/// `NV_ESC_CHECK_VERSION_STR`, and what a client does send is its own claim, so a rule keyed on it would not
+/// restrict anyone. This is a deliberate difference from 580.178.04, whose RM refuses these commands to a
+/// caller without administrator rights and whose own userspace never sends them. A GMCAPI-generation interface
+/// has its own exact table, so nothing is added there.
+pub fn unprivileged_since_r615(cmd: u32) -> bool {
+    abi::current() == abi::Abi::R580 && r615_unprivileged_control(cmd)
+}
+
 /// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
 /// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
 /// accepted there.
@@ -582,6 +619,30 @@ pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
     },
 ];
 
+/// `rmControlValidateClientPrivilegeAccess` for a user caller: an INTERNAL control is refused, a PRIVILEGED one
+/// needs admin, and one marked neither NON_PRIVILEGED nor PRIVILEGED is kernel-only. A control with an access right
+/// (RS_ACCESS_NICE) needs admin as in the GSP route `validate`, except SET_INTERLEAVE_LEVEL: the kernel adapter
+/// gates it before this (`on_interleave_request`, the CAP_SYS_NICE and desktop boost rules). Stock RM also grants
+/// RS_ACCESS_NICE to a CAP_SYS_NICE caller (`cliresAccessCallback`); `Caller` carries no such bit yet, so both
+/// routes are stricter there.
+#[inline(never)]
+fn user_control_access(method: &ControlMethod, admin: bool) -> Result<(), NvStatus> {
+    const PRIVILEGED: u32 = 0x4;
+    const NON_PRIVILEGED: u32 = 0x8;
+    const INTERNAL: u32 = 0x80;
+    let flags = method.flags;
+    if flags & INTERNAL != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if flags & (PRIVILEGED | NON_PRIVILEGED) == 0 || (flags & PRIVILEGED != 0 && !admin) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if method.access_right != 0 && !admin && !matches!(method.id, 0xa06c_0107 | 0xa06f_0109) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    Ok(())
+}
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -632,11 +693,35 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
 /// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
 /// `providers::kernel_bus` answers it, as the v1 form.
+/// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
+/// OBJDMA flags, set per chip by the HAL init `_nv005860rm` (ChipHal idx masks, same numbering as `GB10x` 0x3d/0x3e):
+/// every Turing, Ampere, Ada, Hopper and Blackwell chip of 580.178.04 (idx 37..47, 52..56, 60..63, 65..66, 69..75)
+/// gets +0x12d (0x01), +0x12b (0x08) and +0x12f (0x10), never +0x12a (0x04): 0x19 [A]. GSP-RM's copy answers 0x18
+/// (no 0x01) where stock answers 0x19 [O, AD106M capture]. Volta also yields 0x19 [O mock_gv100_diff.py, A].
+/// 615.71.09 builds the same 0x0080180d answer: the same `deviceCtrlCmdDmaGetCaps_IMPL` body, flags 0x10109, and the
+/// same Turing+ ChipHal set for `bDmaEnforce32BitPointer` / `bDmaIsSupportedSparseVirtual` [S, open RM 615.71.09
+/// `dma.c`, `g_device_nvoc.c`, `g_virt_mem_allocator_nvoc.c`].
 pub fn gsp_host_side_control(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195 | 0x2080_01a3
-    )
+    GSP_HOST_SIDE_CONTROLS.contains(&cmd)
+}
+
+/// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 7] = [
+    0x0080_1401,
+    0x0080_1402,
+    0x0080_180d,
+    0x2080_8165,
+    0x2080_183c,
+    0x2080_0195,
+    0x2080_01a3,
+];
+
+/// Whether a legacy GSP-RM session's escape forwarder keeps `cmd` on nvdriver's own server: a
+/// [`gsp_host_side_control`], except a GSS-legacy command under 615 (`abi::gss_legacy`, e.g. 0x20808165), which
+/// GSP-RM owns there. Shared by both forwarder checks (`ControlNode::gsp_forward_allowed` and
+/// `gsp_pointer_controls::escape_forwards_flat`) so the ioctl and kernel-modeset sites agree.
+pub fn gsp_forwarder_keeps_host_side(cmd: u32) -> bool {
+    gsp_host_side_control(cmd) && !abi::gss_legacy(abi::current(), cmd)
 }
 
 fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
@@ -781,6 +866,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
+    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
+    /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
+    #[inline(never)]
+    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+        // a short buffer reads as zero: the API checks the application's PID, never the layout
+        let field = |at: usize| crate::le::u32(params, at);
+        let app = match field(4) {
+            0 => root,
+            handle => handle,
+        };
+        let object = field(8);
+        if !self.client_exists(app) {
+            return status::INVALID_CLIENT;
+        }
+        if object == app || self.object(app, object).is_none() {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if !self.may_dup_from(caller, app, object) {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
+        status::OK
+    }
+
     /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
     /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
     pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
@@ -1252,7 +1361,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if self.client_exists(request.root) || is_reserved_internal_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -1384,6 +1493,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
+            }
+        }
+        if request.class == 0x83de && !caller.is_kernel() {
+            let st = self.debugger_target(caller, request.root, params);
+            if st != status::OK {
+                return st;
             }
         }
         // clientAssignResourceHandle (_nv019503rm).
@@ -2164,11 +2279,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL and the
-        // privilege flags of the exported method. The deprecated v1 converters above have no
-        // exported method of their own; they keep their synthetic descriptor's answer.
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
+        // privilege flags, and access_right of the exported method. The deprecated v1
+        // converters above have no exported method of their own; they keep their synthetic
+        // descriptor's answer.
         if !converted {
             if let Err(status) = method.caller_check(caller.priv_level()) {
+                return status;
+            }
+            if !caller.is_kernel()
+                && let Err(status) = user_control_access(method, caller.admin)
+            {
                 return status;
             }
         }

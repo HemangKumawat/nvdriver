@@ -70,9 +70,17 @@ check:
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
+	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench

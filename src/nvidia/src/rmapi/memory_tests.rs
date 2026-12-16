@@ -14,10 +14,13 @@
 //!
 //! The provider answers a video memory mapping with NO_MEMORY: that is what the original
 //! answers in the oracle's fixture, which has no BAR1 address space.
+use super::channel::{Engine, NoEngine};
 use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
-use super::memory::{Backing, MappingContext, OsMemory, OsToken, VideoRegion};
+use super::memory::{
+    os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
+};
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
 use super::status;
@@ -27,6 +30,52 @@ extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 
 type Node = ControlNode<8, 256>;
+
+impl<const C: usize, const R: usize> ControlNode<C, R> {
+    /// Models the ioctl's ownership of a descriptor pin around core execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_test_ioctl(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        let mut slot = os_desc_prepin(call.escape, top).map(|request| {
+            let (token, status) =
+                match os.lock_user_pages(request.address, request.pages, request.writable) {
+                    Ok(token) => (token, 0),
+                    Err(status) => (0, status.0),
+                };
+            OsDescPin {
+                address: request.address,
+                pages: request.pages,
+                token,
+                status,
+                writable: request.writable,
+                taken: false,
+            }
+        });
+        let result = self.execute_full_with_file_owner(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+            slot.as_mut(),
+        );
+        if let Some(pin) = slot.filter(|pin| pin.token != 0 && !pin.taken) {
+            os.unlock_user_pages(pin.token, pin.pages, pin.writable);
+        }
+        result
+    }
+}
 
 fn hex(text: &str) -> Vec<u8> {
     if text == "-" {
@@ -268,7 +317,15 @@ fn run(
         Step::Finish(result) => result,
         Step::Copy { len, .. } => {
             params.resize(params.len().max(len), 0);
-            node.execute_with(os, call, &mut top, &mut params[..len], &mut writes)
+            node.execute_test_ioctl(
+                os,
+                &mut NoEngine,
+                call,
+                &mut top,
+                &mut params[..len],
+                &mut [],
+                &mut writes,
+            )
         }
     };
     (result, top)
@@ -518,8 +575,6 @@ fn original_memory_record() {
 /// must produce a kernel mapping (and its address), never a user mapping plus mmap context.
 #[test]
 fn kernel_client_allocates_and_kernel_maps_system_memory() {
-    use super::channel::NoEngine;
-
     fn run_kernel(
         node: &mut Node,
         os: &mut Recorder,

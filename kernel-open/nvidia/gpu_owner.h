@@ -40,8 +40,14 @@ unsigned int nv_rs_gpu_owner_retries(void);
 unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
+/* Policy only; callers still require the exact target/profile/hash admission. */
+bool nv_rs_preserve_tu106_bar1(void);
+/* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
+ * unchanged on every error; success computes SHA-256, not physical acceptance. */
+int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32]);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
+bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_unlock_nvenc_sessions(void);
@@ -56,6 +62,8 @@ size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask);
+void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
+                           u32 active_ndiv);
 void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
                                  u32 fault_kind, u32 fault_fbpa, u32 fault_value);
 u32 nv_rs_v100_hbm_ndiv_gen(void);

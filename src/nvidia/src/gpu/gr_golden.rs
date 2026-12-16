@@ -125,6 +125,16 @@ pub const fn inst_block_word(phys_addr: u64, aperture: Aperture) -> u32 {
     0x8000_0000 | (aperture_target(aperture) << 28) | (((phys_addr >> 12) as u32) & 0x0fff_ffff)
 }
 
+/// Whether RC may reset GR, given `fecs_cur_ctx` (0x409b00, laid out as
+/// [`inst_block_word`]: valid bit 31, pointer 27:0). `is_faulting_context` says whether an
+/// instance address belongs to the faulting TSG (any member channel can be the one FECS
+/// loaded). When another group's valid context is resident, the faulting one was already
+/// switched out; a reset would drop the resident context of another client without a save.
+pub fn rc_may_reset_gr(fecs_cur_ctx: u32, is_faulting_context: impl Fn(u64) -> bool) -> bool {
+    fecs_cur_ctx & 0x8000_0000 == 0
+        || is_faulting_context(u64::from(fecs_cur_ctx & 0x0fff_ffff) << 12)
+}
+
 /// `inst_block_word` for `ADDR_FBMEM` (VID_MEM, target = 0).
 #[inline]
 pub const fn inst_block_word_vidmem(phys_addr: u64) -> u32 {
@@ -738,6 +748,34 @@ pub fn create_golden<I: Io>(
 
 #[cfg(test)]
 mod tests {
+    // RC for one client's fault must not reset GR while another client's context is
+    // the one resident on FECS.
+    #[test]
+    fn rc_resets_gr_only_for_the_faulting_or_no_resident_context() {
+        let faulting = |inst: u64| inst == 0x7_fdb9_0000 || inst == 0x7_fdb9_1000;
+        // A context of the faulting TSG is resident (valid): reset as before.
+        assert!(super::rc_may_reset_gr(
+            super::inst_block_word_vidmem(0x7_fdb9_0000),
+            faulting
+        ));
+        assert!(super::rc_may_reset_gr(
+            super::inst_block_word_vidmem(0x7_fdb9_1000),
+            faulting
+        ));
+        // No valid resident context (stuck mid-switch): reset as before.
+        assert!(super::rc_may_reset_gr(0x007f_db80, faulting));
+        // Another client's context is resident: no reset.
+        assert!(!super::rc_may_reset_gr(
+            super::inst_block_word_vidmem(0x7_fdb8_0000),
+            faulting
+        ));
+        // The target bits 29:28 are not part of the pointer.
+        assert!(super::rc_may_reset_gr(
+            super::inst_block_word(0x7_fdb9_0000, Aperture::SystemCoherent),
+            faulting
+        ));
+    }
+
     use super::*;
     extern crate std;
     use std::vec::Vec;

@@ -85,10 +85,12 @@ static NVENCSTATUS lock_output(void *encoder, NV_ENC_LOCK_BITSTREAM_L *params) {
     (void)encoder;
     if (!strcmp(scenario, "deferred") && (!flushed || submitted != NUM_FRAMES ||
         unlocked >= NUM_FRAMES || params->outputBitstream != &output[unlocked])) return 9;
+    /* Real libnvidia-encode.so sets hwEncodeStatus = 2 on completed frames (#1628). */
+    params->hwEncodeStatus = 2;
     params->bitstreamBufferPtr = params->outputBitstream;
     params->bitstreamSizeInBytes = 1;
     if (unlocked == 2) {
-        if (!strcmp(scenario, "picture")) params->hwEncodeStatus = 20;
+        if (!strcmp(scenario, "picture")) return 20;
         if (!strcmp(scenario, "empty")) params->bitstreamSizeInBytes = 0;
         if (!strcmp(scenario, "missing")) params->bitstreamBufferPtr = NULL;
     }

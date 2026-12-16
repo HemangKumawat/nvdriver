@@ -838,7 +838,7 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not know
     want.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(&s.fb_regions[..s.num_fb_regions as usize])
         .unwrap();
-    assert_ne!(want.pma.total(0), 0);
+    assert_ne!(want.pma.total(0, 0), 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)
@@ -855,6 +855,26 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
     s.branding[6] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
+    // GC6 / GC-OFF: the 580 bytes 0x675 / 0x677 / 0x678 and POWER_FEATURES bits 0 / 2 / 3 (bit 1 and 0x676 are GC8)
+    let gcx = |b: &[u8]| parse_static_info(b).unwrap().gcx;
+    assert_eq!(gcx(&b), Default::default());
+    wr8(&mut b, 0x676, 1).unwrap();
+    assert!(!gcx(&b).gc6() && !gcx(&b).gcoff());
+    wr8(&mut b, GC6_RTD3, 1).unwrap();
+    assert!(gcx(&b).gc6() && !gcx(&b).gcoff());
+    wr8(&mut b, GCOFF_LEGACY, 1).unwrap();
+    assert!(gcx(&b).gcoff() && !gcx(&b).gcoff_rtd3);
+    wr8(&mut b, GCOFF_LEGACY, 0).unwrap();
+    wr8(&mut b, GCOFF_RTD3, 1).unwrap();
+    assert!(gcx(&b).gcoff() && !gcx(&b).gcoff_legacy);
+    s.power = [false, true, false, false];
+    assert_eq!(static_info_for_ga10x(&s).unwrap().gcx, Default::default());
+    s.power = [true, false, false, true];
+    let g = static_info_for_ga10x(&s).unwrap().gcx;
+    assert!(g.gc6() && g.gcoff() && g.gcoff_legacy && !g.gcoff_rtd3);
+    s.power = [false, false, true, false];
+    let g = static_info_for_ga10x(&s).unwrap().gcx;
+    assert!(!g.gc6() && g.gcoff() && g.gcoff_rtd3);
     // all-zero GID: no UUID; no usable region: refused, as the 580 parser does
     s.gid.fill(0);
     assert_eq!(static_info_for_ga10x(&s).unwrap().uuid, None);
@@ -971,4 +991,24 @@ fn reserved_console_size_is_the_stock_console_reservation() {
     // Rounded up to 64 KiB.
     assert_eq!(reserved_console_size(1, false), 0x1_0000);
     assert_eq!(reserved_console_size(0x1_0001, true), 0x2_0000);
+}
+
+#[test]
+fn zero_fb_address_region_is_the_hal_default() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // g_mem_mgr_nvoc.c (615.71.09): TU102..TU117, GA102..GA107, AD102..AD107
+    for f in [F::Tu10x, F::Tu11x, F::Ga10x, F::Ad10x] {
+        assert!(reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
+    for f in [
+        F::Null,
+        F::Ga100,
+        F::Gh100,
+        F::Gb10x,
+        F::Gb20x,
+        F::Gb10y,
+        F::Gb20y,
+    ] {
+        assert!(!reserve_zero_fb_addr_as_region(f), "{f:?}");
+    }
 }

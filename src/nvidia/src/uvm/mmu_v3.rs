@@ -313,6 +313,25 @@ pub const fn make_sparse_pte() -> u64 {
     PTE_PCF_SPARSE << 3
 }
 
+/// Sparse single-PDE entry (`IS_PTE=0 | APERTURE=INVALID(0) | PCF=SPARSE_ATS_*`).
+#[inline]
+pub const fn make_sparse_single_pde(ats_allowed: bool) -> u64 {
+    let pcf = if ats_allowed {
+        PDE_PCF_SPARSE_ATS_ALLOWED
+    } else {
+        PDE_PCF_SPARSE_ATS_NOT_ALLOWED
+    };
+    pcf << 3
+}
+
+/// Returns `true` when `entry` is a sparse MMU v3 PDE (`IS_PTE=0, APERTURE=INVALID, PCF=SPARSE_*`).
+#[inline]
+pub const fn is_sparse_single_pde(entry: u64) -> bool {
+    let pcf = (entry >> 3) & 0x7;
+    (entry & 0x7) == 0
+        && (pcf == PDE_PCF_SPARSE_ATS_ALLOWED || pcf == PDE_PCF_SPARSE_ATS_NOT_ALLOWED)
+}
+
 /// Exact `unmapped_pte_hopper` (`uvm_hopper_mmu.c:239-251`):
 /// `0` for non-64K, `VALID=0 | PCF=NO_VALID_4KB_PAGE(3)` for 64K.
 #[inline]

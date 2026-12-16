@@ -40,6 +40,7 @@ void nv_rs_gsp_queue_sync_page(void *handle, size_t byte_off);
 void nv_rs_gsp_queue_sync_read(void *handle);
 void nv_rs_gsp_queue_sync_read_range(void *handle, size_t byte_off, size_t len);
 void nv_rs_gsp_queue_free(void *handle);
+void nv_rs_gsp_queue_abandon_pci(void *handle);
 
 int nv_rs_gsp_pci_info(struct nv_rs_pci *pci, struct nv_rs_gsp_pci_info *out);
 int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,

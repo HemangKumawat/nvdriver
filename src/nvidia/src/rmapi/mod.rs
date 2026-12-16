@@ -85,4 +85,6 @@ mod oracle_tests;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod scrub_glue_tests;
+#[cfg(test)]
 mod server_tests;

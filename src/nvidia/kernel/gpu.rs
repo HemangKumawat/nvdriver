@@ -426,9 +426,10 @@ pub struct Bar0Mapping {
     pub physical: u64,
     pub bytes: u64,
 }
+const MANAGED: u32 = 1 << 29;
 const REMOVED: u32 = 1 << 30;
 const CLOSED: u32 = 1 << 31;
-const REFERENCES: u32 = REMOVED - 1;
+const REFERENCES: u32 = MANAGED - 1;
 #[derive(Clone, Copy)]
 struct Cleanup {
     owner: *mut c_void,
@@ -624,6 +625,7 @@ impl GpuLease {
                 if state & (REMOVED | CLOSED) != 0
                     || state & REFERENCES == 0
                     || state & REFERENCES == REFERENCES
+                    || state & MANAGED == 0
                 {
                     None
                 } else {
@@ -637,17 +639,12 @@ impl GpuLease {
                 return Err(
                     if state & (REMOVED | CLOSED) != 0 || state & REFERENCES == 0 {
                         -19
-                    } else {
+                    } else if state & REFERENCES == REFERENCES {
                         -75
+                    } else {
+                        -95
                     },
                 );
-            }
-            if (*storage).cleanup.is_none() {
-                release(storage);
-                if pin_module {
-                    nv_rs_gpu_module_put();
-                }
-                return Err(-95);
             }
             Ok(Self {
                 raw: NonNull::new_unchecked(storage),
@@ -1107,17 +1104,20 @@ unsafe fn release(storage: *mut KernelGpu) {
 }
 unsafe fn finish_removed(storage: *mut KernelGpu) {
     unsafe {
-        if (&*ptr::addr_of!((*storage).lifetime))
-            .compare_exchange(
-                REMOVED,
-                REMOVED | CLOSED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
+        let Ok(prev_state) = (&*ptr::addr_of!((*storage).lifetime)).try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |state| {
+                if state & CLOSED == 0 && state & REMOVED != 0 && state & REFERENCES == 0 {
+                    Some(state | CLOSED)
+                } else {
+                    None
+                }
+            },
+        ) else {
             return;
-        }
+        };
+        let managed = prev_state & MANAGED;
         // No live lease or driver reference exists now. Only here may &mut form.
         let result = (&mut *storage).close_resources();
         let cleanup = (*storage).cleanup;
@@ -1128,7 +1128,8 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
             }
         } else {
             // Transfer a reference to the cleanup worker before scheduling it.
-            (&*ptr::addr_of!((*storage).lifetime)).store(REMOVED | 1, Ordering::Release);
+            (&*ptr::addr_of!((*storage).lifetime))
+                .store(managed | REMOVED | 1, Ordering::Release);
             if let Some(c) = cleanup {
                 (c.retry)(c.owner);
             }
@@ -1373,7 +1374,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
             return -22;
         }
-        if (*storage).lifetime.load(Ordering::Acquire) != 1 {
+        if (*storage).lifetime.load(Ordering::Acquire) & !MANAGED != 1 {
             return -16;
         }
         if (*storage).pci_identity.is_some() {
@@ -1508,6 +1509,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
         };
         match KernelGpu::prepare(pci, ptr::read(info)) {
             Ok(mut gpu) => {
+                gpu.lifetime = AtomicU32::new(MANAGED | 1);
                 gpu.cleanup = Some(Cleanup {
                     owner,
                     destroy,
@@ -1581,6 +1583,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_cleanup(
                 operation: None,
             }),
         );
+        (&*ptr::addr_of!((*storage).lifetime)).store(MANAGED | 1, Ordering::Release);
         0
     }
 }
@@ -2389,8 +2392,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
+        let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
         if !out_gpu_id.is_null() {
-            let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
             ptr::write(out_gpu_id, gpu_id);
         }
         match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {

@@ -197,15 +197,24 @@ const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64
 /// claim that an unknown device implements these registers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VramSizing {
-    MaxwellFbpa { gm20x: bool },
+    MaxwellFbpa {
+        gm20x: bool,
+    },
     LocalMemoryRange,
     FbSizeMbWithGa100Fallback,
+    /// Kepler GK10x/GK11x.
+    ///
+    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
+    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
+    /// `0x10ce0` path is the one the original uses.  No size is claimed.
+    Kepler,
 }
 
 impl VramSizing {
     pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
         use crate::gpu::chip_arch::ArchFamily as A;
         match family {
+            A::Kepler => Self::Kepler,
             A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
             A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
             A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,
@@ -241,6 +250,13 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
+        VramSizing::Kepler => {
+            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
+            // `0x10ce0` paths are not the ones the original uses.  The 470
+            // driver's Kepler VRAM sizing is not modelled yet, so no size is
+            // claimed here.
+            return None;
+        }
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
@@ -614,6 +630,41 @@ fn legacy_userd_eligibility_keeps_base_semantics() {
     assert!(!legacy_userd_eligible(false, 0));
 }
 
+/// Splits the VRAM below `vram_floor` (from `gv100_vram_window` or `legacy_vram_window`) between
+/// the RM user video heap and the PMA frames the UVM bridge gives to stock nvidia-uvm. Returns
+/// `(rm_video_last, pma_base, pma_limit)`: RM gets `[0, rm_video_last]`, PMA gets
+/// `[pma_base, pma_limit)`. Neither allocator knows the other's frames, so the two ranges must
+/// be disjoint, and PMA must stay below `vram_floor` (the internal instance-block / page-table
+/// pool and the top reserve are above it).
+#[inline]
+pub const fn uvm_pma_split(vram_floor: u64, video_last: u64) -> (u64, u64, u64) {
+    let pma_base = (vram_floor / 2) & !0x1f_ffff;
+    let pma_limit = vram_floor & !0x1f_ffff;
+    let below_pma = pma_base.saturating_sub(1);
+    let rm_video_last = if video_last < below_pma {
+        video_last
+    } else {
+        below_pma
+    };
+    (rm_video_last, pma_base, pma_limit)
+}
+
+/// RM heap and PMA window for one GPU at activate time. The UVM bridge window is opt-in
+/// (`nvidia_rs.uvm_pma_window=1`): when it is off, the RM heap keeps all of `[0, video_last]`
+/// and the PMA window is `(0, 0)`, so `pma_alloc_pages` refuses every frame (fail closed).
+#[inline]
+pub const fn uvm_pma_layout(
+    window_enabled: bool,
+    vram_floor: u64,
+    video_last: u64,
+) -> (u64, u64, u64) {
+    if window_enabled {
+        uvm_pma_split(vram_floor, video_last)
+    } else {
+        (video_last, 0, 0)
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -853,6 +904,72 @@ impl<'a, const N: usize> Heap<'a, N> {
 mod tests {
     extern crate std;
     use super::*;
+    #[test]
+    fn uvm_pma_window_is_disjoint_from_rm_heap_and_internal_pool() {
+        const M: u64 = 1 << 20;
+        for vram in [
+            0u64,
+            256 * M,
+            1 << 30,
+            16 << 30,
+            32 << 30,
+            (32 << 30) - 300 * M,
+        ] {
+            for (name, (_, floor, video_last)) in [
+                ("gv100", gv100_vram_window(vram)),
+                ("legacy", legacy_vram_window(vram)),
+            ] {
+                let (rm_last, base, limit) = uvm_pma_split(floor, video_last);
+                assert!(rm_last <= video_last, "{name} {vram:#x}: RM heap grew");
+                assert!(
+                    rm_last < base,
+                    "{name} {vram:#x}: RM heap [0, {rm_last:#x}] overlaps PMA at {base:#x}"
+                );
+                assert!(
+                    base <= limit,
+                    "{name} {vram:#x}: PMA base {base:#x} above limit {limit:#x}"
+                );
+                assert!(limit != 0 && limit <= floor, "{name} {vram:#x}: PMA limit {limit:#x} past the internal pool floor {floor:#x}");
+                assert_eq!(
+                    base & 0x1f_ffff,
+                    0,
+                    "{name} {vram:#x}: base not 2 MiB aligned"
+                );
+                assert_eq!(
+                    limit & 0x1f_ffff,
+                    0,
+                    "{name} {vram:#x}: limit not 2 MiB aligned"
+                );
+            }
+        }
+        // 32 GiB V100: RM [0, 15.75 GiB), PMA [15.75 GiB, 31.5 GiB), pool [31.5 GiB, 32 GiB)
+        let (_, floor, last) = gv100_vram_window(32 << 30);
+        assert_eq!(
+            uvm_pma_split(floor, last),
+            (0x3_efff_ffff, 0x3_f000_0000, 0x7_e000_0000)
+        );
+    }
+    #[test]
+    fn uvm_pma_window_off_keeps_the_full_rm_heap_and_no_pma_frames() {
+        const M: u64 = 1 << 20;
+        for vram in [0u64, 256 * M, 1 << 30, 16 << 30, 32 << 30] {
+            for (name, (_, floor, last)) in [
+                ("gv100", gv100_vram_window(vram)),
+                ("legacy", legacy_vram_window(vram)),
+            ] {
+                assert_eq!(
+                    uvm_pma_layout(false, floor, last),
+                    (last, 0, 0),
+                    "{name} {vram:#x}: window off must not shrink the RM heap"
+                );
+                assert_eq!(
+                    uvm_pma_layout(true, floor, last),
+                    uvm_pma_split(floor, last),
+                    "{name} {vram:#x}: window on must use the disjoint split"
+                );
+            }
+        }
+    }
     struct Io {
         wpr: u32,
         vpr: u32,

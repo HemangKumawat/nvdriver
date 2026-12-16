@@ -543,7 +543,7 @@ pub fn i2c_bitbang_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
 }
 
 /// Probes and reads a TI INA3221 on `(port, addr_7bit)` with per-channel shunt
-/// resistances in milliohms (`shunt_mohm`, `0` disables a channel).
+/// resistances in integer milliohms (`shunt_mohm`, `0` disables a channel).
 ///
 /// On Tesla V100-SXM2 (`DCB+0x12` entry 0 `4e 80 00 00`, `P[10][0]`):
 /// `port = 0`, `addr_7bit = 0x40`, `shunt_mohm = [1, 0, 1]`.
@@ -552,6 +552,29 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
     port: u32,
     addr_7bit: u8,
     shunt_mohm: [u32; 3],
+    delay_us: D,
+) -> Result<Ina3221Reading, I2cError> {
+    ina3221_read_board_power_fxp8_8(
+        regs,
+        port,
+        addr_7bit,
+        [
+            shunt_mohm[0].saturating_mul(256),
+            shunt_mohm[1].saturating_mul(256),
+            shunt_mohm[2].saturating_mul(256),
+        ],
+        delay_us,
+    )
+}
+
+/// Probes and reads a TI INA3221 on `(port, addr_7bit)` with per-channel shunt
+/// resistances encoded as UFXP8.8 milliohms (`1/256 mOhm`, e.g., `0x0500` = `5.0 mOhm`,
+/// `0x0280` = `2.5 mOhm`, `0` disables a channel).
+pub fn ina3221_read_board_power_fxp8_8<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    port: u32,
+    addr_7bit: u8,
+    shunt_fxp8_8: [u32; 3],
     mut delay_us: D,
 ) -> Result<Ina3221Reading, I2cError> {
     let mfg_id =
@@ -566,13 +589,13 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
         (INA3221_REG_CH3_SHUNT, INA3221_REG_CH3_BUS),
     ];
     for i in 0..3 {
-        if shunt_mohm[i] == 0 {
+        if shunt_fxp8_8[i] == 0 {
             continue;
         }
         let shunt =
             i2c_bitbang_read_reg16_be(regs, port, addr_7bit, regs_pair[i].0, &mut delay_us)?;
         let bus = i2c_bitbang_read_reg16_be(regs, port, addr_7bit, regs_pair[i].1, &mut delay_us)?;
-        let mw = ina3221_channel_mw(shunt, bus, shunt_mohm[i]);
+        let mw = ina3221_channel_mw_fxp8_8(shunt, bus, shunt_fxp8_8[i]);
         ch_mw[i] = mw;
         total_mw = total_mw.saturating_add(mw);
     }
@@ -588,9 +611,15 @@ pub fn ina3221_read_board_power<R: RegisterIo, D: FnMut(u32)>(
 ///
 /// - Shunt register: signed 13-bit in bits `[15:3]`, LSB = `40 uV`.
 /// - Bus register: unsigned 13-bit in bits `[15:3]`, LSB = `8 mV`.
-/// - `shunt_mohm`: shunt resistance in milliohms (e.g., `5` for 5 mOhm).
+/// - `shunt_mohm`: shunt resistance in integer milliohms (e.g., `5` for 5 mOhm).
 pub const fn ina3221_channel_mw(shunt_raw: u16, bus_raw: u16, shunt_mohm: u32) -> u32 {
-    if shunt_mohm == 0 {
+    ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, shunt_mohm.saturating_mul(256))
+}
+
+/// Converts INA3221 raw shunt/bus registers to channel power in milliwatts for a shunt
+/// resistance encoded in UFXP8.8 milliohms (`1/256 mOhm`).
+pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
+    if shunt_fxp8_8 == 0 {
         return 0;
     }
     let shunt_signed = (shunt_raw as i16) >> 3;
@@ -599,8 +628,8 @@ pub const fn ina3221_channel_mw(shunt_raw: u16, bus_raw: u16, shunt_mohm: u32) -
     }
     let shunt_uv = (shunt_signed as u64) * 40;
     let bus_mv = ((bus_raw >> 3) as u64) * 8;
-    // I (mA) = V_shunt (uV) / R_shunt (mOhm); P (mW) = V_bus (mV) * I (mA) / 1000.
-    let current_ma = shunt_uv / (shunt_mohm as u64);
+    // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
+    let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
     ((bus_mv * current_ma) / 1_000) as u32
 }
 
@@ -637,6 +666,15 @@ mod tests {
         let shunt_raw = (1000u16) << 3;
         let bus_raw = (1500u16) << 3;
         assert_eq!(ina3221_channel_mw(shunt_raw, bus_raw, 5), 96_000);
+        // UFXP8.8 encoding: 0x0500 = 5.0 mOhm -> 96 W; 0x0280 = 2.5 mOhm -> 192 W.
+        assert_eq!(
+            ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, 0x0500),
+            96_000
+        );
+        assert_eq!(
+            ina3221_channel_mw_fxp8_8(shunt_raw, bus_raw, 0x0280),
+            192_000
+        );
     }
 
     #[test]

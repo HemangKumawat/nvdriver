@@ -1,5 +1,6 @@
 """tools/compare_stride_sweeps.py on the GTX 750 Ti files in reports/ and on small synthetic files."""
 import csv
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -87,6 +88,53 @@ class CompareTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, other)
                 self.assertIn("error:", done.stderr)
                 self.assertNotIn("Traceback", done.stderr)
+
+    def test_csv_output_never_replaces_an_input(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(sweep("a", 400, 400, [100, 200, 400]))
+            (tmp / "b.csv").write_text(sweep("b", 400, 400, [200, 400, 800]))
+            (tmp / "a-link.csv").symlink_to(tmp / "a.csv")
+            os.link(tmp / "b.csv", tmp / "b-hard.csv")
+            before = {name: (tmp / name).read_bytes() for name in ("a.csv", "b.csv")}
+            for out in ("a.csv", "b.csv", "a-link.csv", "b-hard.csv"):
+                done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / out)
+                self.assertEqual(done.returncode, 2, out)
+                self.assertIn("same file as input", done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+                for name, data in before.items():
+                    self.assertEqual((tmp / name).read_bytes(), data, (out, name))
+            # A distinct output still works, and a previous report is replaced.
+            (tmp / "pairs.csv").write_text("old\n")
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / "pairs.csv")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue((tmp / "pairs.csv").read_text().startswith("span_bytes,"))
+
+    def test_csv_failure_leaves_no_temp_file_and_a_symlinked_output_is_updated(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "a.csv").write_text(sweep("a", 400, 400, [100, 200, 400]))
+            (tmp / "b.csv").write_text(sweep("b", 400, 400, [200, 400, 800]))
+            (tmp / "outdir").mkdir()
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / "outdir")
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertEqual([p.name for p in tmp.glob(".compare_stride_sweeps-*")], [])
+            (tmp / "real.csv").write_text("old\n")
+            (tmp / "link.csv").symlink_to(tmp / "real.csv")
+            done = self.run_tool(tmp / "a.csv", tmp / "b.csv", "--csv", tmp / "link.csv")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue((tmp / "link.csv").is_symlink())
+            self.assertTrue((tmp / "real.csv").read_text().startswith("span_bytes,"))
+    def test_a_missing_input_with_an_existing_csv_output_is_an_input_error(self):
+        with TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "out.csv").write_text("keep\n")
+            done = self.run_tool(tmp / "nope1.csv", tmp / "nope2.csv", "--csv", tmp / "out.csv")
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("error:", done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertEqual((tmp / "out.csv").read_text(), "keep\n")
 
     def test_a_ratio_on_the_tolerance_limit_is_inside_it(self):
         # 101 / 100 - 1 is 0.010000000000000009 as a binary float.

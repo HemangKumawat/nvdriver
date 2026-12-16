@@ -627,7 +627,7 @@ fn map(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
             .map4k(root, geo.notifier_va + (i << 12), notifier + (i << 12), true)
             .map_err(err)?;
     }
-    g.mem.fb_flush().map_err(err)?;
+    g.fb_flush().map_err(err)?;
     g.mem.tlb_invalidate(root).map_err(err)?;
     ga10x_gsp::note(
         g.pci,
@@ -726,7 +726,7 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         }
     }
     if need_tlb {
-        if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(0).is_err() {
+        if g.fb_flush().is_err() || g.mem.tlb_invalidate(0).is_err() {
             let pci = g.pci;
             let s = ch(g, cfg);
             s.held = true;

@@ -108,6 +108,9 @@ NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.
 ifeq ($(shell grep -A1 'mode_valid.*struct drm_connector \*connector' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'const struct drm_display_mode' && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
 endif
+ifeq ($(shell grep -A2 'atomic_async_check.*struct drm_plane \*plane' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'bool flip' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP
+endif
 
 NV_RS_DRM_GEM_H := $(srctree)/include/drm/drm_gem.h
 ifeq ($(shell grep -q 'struct iosys_map' $(NV_RS_DRM_GEM_H) 2>/dev/null && echo y),y)
@@ -170,4 +173,14 @@ ccflags-y += -DNV_RS_HAVE_SYSTEM_PERCPU_WQ
 endif
 ifeq ($(shell grep -qsw 'system_dfl_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_SYSTEM_DFL_WQ
+endif
+
+# struct drm_connector::eld_mutex was introduced in Linux 6.6
+ifeq ($(shell grep -Eq 'struct mutex[[:space:]]+eld_mutex;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CONN_ELD_MUTEX
+endif
+
+# struct drm_display_info::has_audio was introduced in Linux 6.5
+ifeq ($(shell grep -Eq 'bool[[:space:]]+has_audio;' $(srctree)/include/drm/drm_connector.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 endif

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import test_qualify_composable_hardware as fixtures
+from git_isolation import isolate_git_env
 from capture_build_receipt import CHECKS, capture, pin, validate, module_metadata as ORIGINAL_METADATA
 from qualify_composable_hardware import qualify
 from assemble_qualification_evidence import assemble_row, combine
@@ -14,6 +15,7 @@ from assemble_qualification_evidence import assemble_row, combine
 
 class BuildReceiptTests(unittest.TestCase):
     def setUp(self):
+        isolate_git_env(self)  # a hook-exported GIT_DIR must not redirect the fixture repo
         # Binary bytes here are synthetic. Real module metadata is exercised
         # separately with modinfo on retained kernel artifacts.
         self.metadata = {"name":"nvidia_rs","vermagic":"fixture SMP","alias":""}
@@ -101,6 +103,17 @@ class BuildReceiptTests(unittest.TestCase):
              patch("capture_build_receipt.subprocess.check_output",side_effect=subprocess.CalledProcessError(1,"modinfo")):
             with self.assertRaisesRegex(ValueError,"unable to read module metadata"):
                 ORIGINAL_METADATA(self.root/"module")
+
+    def test_distinct_artifact_names_cannot_share_a_file(self):
+        config = self.root / "kernel_config"
+        log = self.root / "build_log"
+        config.unlink()
+        config.hardlink_to(log)
+        with self.assertRaisesRegex(ValueError, "build artifact paths reused"):
+            self.capture()
+        config.unlink()
+        config.write_bytes(log.read_bytes())
+        self.capture()
 
     def test_wrong_module_or_kernel_and_paths(self):
         r = self.capture()

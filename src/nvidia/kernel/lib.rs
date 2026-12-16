@@ -57,6 +57,8 @@ mod ga10x_kchan;
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_scrub;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

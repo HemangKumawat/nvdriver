@@ -3,7 +3,7 @@
 
   replay_diff.py golden RAW.jsonl [RAW2.jsonl ...] -o captures/golden/stock-620.73.04.json [--keep-payload]
       Reduce raw captures of the stock driver to a handle-free, committed golden transcript.
-  replay_diff.py diff GOLDEN.json WORKLOAD CANDIDATE.jsonl [--baseline ...] [--diff-payload] [--json-report OUT.json]
+  replay_diff.py diff GOLDEN.json WORKLOAD CANDIDATE.jsonl [--baseline ...] [--require-verdict] [--diff-payload] [--json-report OUT.json]
       Compare a candidate capture (nvidia_rs) with the golden transcript (or raw stock JSONL
       via --gold-raw), per workload step, with optional masked pout byte-level diffing and
       quantitative status/payload/latency parity metrics.
@@ -372,6 +372,26 @@ def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
+    if a.require_verdict:
+        candidate_path = Path(a.candidate)
+        verdict_path = candidate_path.with_suffix(".verdict")
+        try:
+            verdict_line = next(
+                (line.strip() for line in verdict_path.read_text().splitlines() if line.strip()),
+                "",
+            )
+        except OSError as exc:
+            print(f"error: cannot read companion verdict {verdict_path}: {exc}", file=sys.stderr)
+            return 2
+        if not re.match(r"^exit=0(?:\s|$)", verdict_line):
+            print(
+                f"error: companion verdict {verdict_path} does not report exit=0",
+                file=sys.stderr,
+            )
+            return 2
+        if not candidate_path.is_file() or candidate_path.stat().st_size == 0:
+            print(f"error: candidate capture is missing or empty: {candidate_path}", file=sys.stderr)
+            return 2
     masks = load_field_masks(a.masks)
     if a.gold_raw:
         gold = load_raw(a.golden, keep_payload=True)
@@ -475,6 +495,11 @@ def main(argv=None):
     d.add_argument("candidate")
     d.add_argument("--baseline")
     d.add_argument("--update-baseline", action="store_true")
+    d.add_argument(
+        "--require-verdict",
+        action="store_true",
+        help="Require the candidate's companion .verdict to report exit=0",
+    )
     d.add_argument("--limit", type=int, default=40)
     d.add_argument("--gold-raw", action="store_true", help="Treat GOLDEN argument as a raw .jsonl capture instead of golden JSON")
     d.add_argument("--diff-payload", action="store_true", help="Compare masked pout byte payloads for matched OK steps")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot a disposable QEMU/KVM guest running the host Linux kernel, load standalone
 nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko (zero stock modules),
-execute tools/desktop_drm_smoke.c against /dev/dri/card0 and /dev/nvidia-rs-modeset,
+execute tools/desktop_drm_smoke.c (bare run: /dev/dri/card0 and /dev/nvidia-rs-modeset),
 and verify clean module unload with zero kernel oops/warnings.
 """
 from pathlib import Path
@@ -227,7 +227,8 @@ insmod /mods/nvidia_rs_modeset.ko virtual_display=1 virtual_heads={virtual_heads
 insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
 echo NV_RS_DESKTOP_MODULES_LOADED
 ls -la /dev/dri /dev/nvidia-rs-modeset 2>&1 || true
-if /desktop-drm-smoke /dev/dri/card0 /dev/nvidia-rs-modeset > /tmp/smoke.json; then
+# a bare run: only it has the live NVKMS part (a named node is checked over DRM only); same nodes by default
+if /desktop-drm-smoke > /tmp/smoke.json; then
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_OK
 else

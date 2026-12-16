@@ -596,3 +596,30 @@ fn profile_620_and_621_control_diffs_and_guards() {
         }
     }
 }
+
+#[test]
+fn gss_legacy_privileged_gates_all_five_unflagged_controls() {
+    for cmd in [
+        0x2080_c601u32,
+        0x2080_c602,
+        0x2080_c603,
+        0x2080_e0d0,
+        0x2080_e805,
+    ] {
+        assert!(
+            abi::gss_legacy_privileged(cmd),
+            "cmd {cmd:#x} must be gated as RM_GSS_LEGACY_MASK_PRIVILEGED"
+        );
+        assert_eq!(
+            abi::gss_legacy_check(cmd, 8, true, false),
+            Err(crate::rmapi::status::INSUFFICIENT_PERMISSIONS.0)
+        );
+        assert_eq!(abi::gss_legacy_check(cmd, 8, true, true), Ok(()));
+    }
+    assert!(!abi::gss_legacy_privileged(0x2080_8001));
+    assert!(!abi::gss_legacy_privileged(0x2080_4001));
+    assert!(!abi::gss_legacy_privileged(0x2080_0101));
+
+    let route = include_str!("../../kernel/gsp_route.rs");
+    assert!(route.contains("nv_rs_core::rmapi::abi::gss_legacy_privileged(cmd) && !admin"));
+}

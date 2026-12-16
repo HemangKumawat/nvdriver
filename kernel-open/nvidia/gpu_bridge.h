@@ -32,6 +32,7 @@ void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
                          u32 source, const u8 *data, size_t size);
 
 void nv_rs_rm_api_lock(void);
+bool nv_rs_rm_api_trylock(void);
 void nv_rs_rm_api_unlock(void);
 /* Dedicated native GSP session-pool mutex, strictly below nv_rs_rmapi_lock
  * (lock order: rm_api -> nv_rs_rmapi_lock -> gsp_sessions_lock -> p->access). */

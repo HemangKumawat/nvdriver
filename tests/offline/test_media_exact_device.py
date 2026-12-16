@@ -153,7 +153,7 @@ int main(void) {{
         for scenario, error, frames, unlocks in [
             ("immediate", 0, 4, 4), ("deferred", 0, 4, 4), ("flush", 20, 0, 0),
             ("release", 12, 4, 4),  # "picture" also fails release and must retain its first error
-            ("picture", 20, 2, 3), ("unlock", 12, 2, 3), ("empty", 8, 2, 3), ("missing", 8, 2, 3),
+            ("picture", 20, 2, 2), ("unlock", 12, 2, 3), ("empty", 8, 2, 3), ("missing", 8, 2, 3),
         ]:
             with self.subTest(scenario=scenario):
                 result = self.invoke(encode=scenario)

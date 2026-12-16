@@ -241,6 +241,24 @@ void nv_rs_gsp_queue_free(void *handle)
 	kfree(q);
 }
 
+/*
+ * Drop the PCI lease of a GSP shared queue whose device could not be confirmed
+ * quiesced. Like nv_rs_gsp_radix3_abandon_pci(), the coherent DMA pages remain
+ * mapped and allocated (deliberate leak) so firmware cannot fault or corrupt
+ * reused host memory. The caller must verify PCIe DMA quiescence first.
+ */
+void nv_rs_gsp_queue_abandon_pci(void *handle)
+{
+	struct nv_rs_gsp_queue *q = handle;
+
+	if (!q)
+		return;
+	if (q->pci) {
+		nv_rs_pci_put(q->pci);
+		q->pci = NULL;
+	}
+}
+
 int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,
 			  u32 statq_bytes, u64 *out_pt_dma, u8 **out_vmap,
 			  size_t *out_total_bytes, u32 *out_pt_entries,

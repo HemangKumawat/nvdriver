@@ -13,13 +13,17 @@ readings of a file agree, the ratio is scaled by their mean. When they differ, t
 the time of a pair is not known, and it need not lie between the readings; the scaled ratio is
 then printed once for each reading and never as one number.
 
-Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared.
+--csv never writes to a file that is also A or B, by name, symlink or hard link.
+
+Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared or --csv names an input.
 """
 import argparse
 import csv
 import math
+import os
 import statistics
 import sys
+import tempfile
 
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
@@ -120,6 +124,13 @@ def main(argv=None):
     except ValueError:
         parser.error("--within takes numbers; --expect-within takes PCT:COUNT")
 
+    csv_path = os.path.realpath(args.csv) if args.csv else None
+    for name in (args.a, args.b):
+        # A missing input is reported by load() below, not here.
+        if csv_path and os.path.exists(csv_path) and os.path.exists(name) and os.path.samefile(csv_path, name):
+            print(f"error: --csv {args.csv} is the same file as input {name}; refusing to overwrite it",
+                  file=sys.stderr)
+            return 2
     try:
         (ha, ma, sa), (hb, mb, sb) = load(args.a), load(args.b)
     except (OSError, ValueError, KeyError, TypeError) as error:   # unreadable, or not a sweep CSV
@@ -167,13 +178,27 @@ def main(argv=None):
             print("  not bounds: the clock during a pair may have been outside the two readings.")
 
     if args.csv:
-        with open(args.csv, "w", newline="") as stream:
-            out = csv.writer(stream)
-            out.writerow(["span_bytes", "stride_bytes", "distinct_addresses", "a_mreads_per_s", "b_mreads_per_s",
-                          "b_over_a", "a_spread", "b_spread"])
-            for key in keys:
-                out.writerow([key[0], key[1], key[0] // key[1], f"{ma[key]:.4f}", f"{mb[key]:.4f}",
-                              f"{ratios[key]:.5f}", f"{sa[key]:.5f}", f"{sb[key]:.5f}"])
+        # Write a new file next to the output and rename it over the output, so an input that the
+        # output name came to point at while the files loaded is never opened for writing. The
+        # output path was resolved before loading, so a symlink is updated in place of its target.
+        directory = os.path.dirname(csv_path)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", newline="", dir=directory, delete=False,
+                                             prefix=".compare_stride_sweeps-", suffix=".tmp") as stream:
+                tmp_path = stream.name
+                out = csv.writer(stream)
+                out.writerow(["span_bytes", "stride_bytes", "distinct_addresses", "a_mreads_per_s", "b_mreads_per_s",
+                              "b_over_a", "a_spread", "b_spread"])
+                for key in keys:
+                    out.writerow([key[0], key[1], key[0] // key[1], f"{ma[key]:.4f}", f"{mb[key]:.4f}",
+                                  f"{ratios[key]:.5f}", f"{sa[key]:.5f}", f"{sb[key]:.5f}"])
+            os.replace(tmp_path, csv_path)
+        except OSError as err:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            print(f"error: cannot write --csv {args.csv}: {err}", file=sys.stderr)
+            return 2
 
     failed = []
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:

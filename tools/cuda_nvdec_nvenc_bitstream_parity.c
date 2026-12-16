@@ -305,10 +305,12 @@ static NVENCSTATUS first_nvenc_error(NVENCSTATUS previous, NVENCSTATUS current) 
 }
 
 /* Copy while the bitstream is locked. The caller commits the byte count and
- * hash only after a successful unlock, including when the allocation grew. */
+ * hash only after a successful unlock, including when the allocation grew.
+ * Note: real libnvidia-encode.so populates locked->hwEncodeStatus with a
+ * hardware completion state (typically 2 on completed frames), not an
+ * NVENCSTATUS error code; API errors are reported by nvEncLockBitstream (#1628). */
 static NVENCSTATUS copy_locked_picture(const NV_ENC_LOCK_BITSTREAM_L *locked, uint8_t **data,
                                       size_t used, size_t *capacity) {
-    if (locked->hwEncodeStatus) return locked->hwEncodeStatus;
     size_t chunk = locked->bitstreamSizeInBytes;
     if (!chunk || !locked->bitstreamBufferPtr) return NV_ENC_ERR_INVALID_PARAM;
     if (chunk > SIZE_MAX - used) return NV_ENC_ERR_OUT_OF_MEMORY;

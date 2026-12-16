@@ -722,6 +722,26 @@ impl HbmAutoBackoff {
         }
     }
 
+    /// Called when an uncorrectable FBPA DRAM double-bit error (DBE) occurs at an unlocked
+    /// clock (#1538): immediately disqualifies unlocked HBM2 clocks for the remainder of the
+    /// session by stepping straight back to the stock baseline NDIV and locking `ceiling_ndiv`
+    /// there so passive polling cannot re-raise it.
+    pub fn on_dbe_disqualify(&mut self, baseline_ndiv: u8) -> Option<u8> {
+        let floor = if baseline_ndiv != 0 {
+            baseline_ndiv.min(STOCK_V100_NDIV)
+        } else {
+            STOCK_V100_NDIV
+        };
+        if self.active_ndiv <= floor {
+            self.ceiling_ndiv = self.ceiling_ndiv.min(floor);
+            return None;
+        }
+        self.active_ndiv = floor;
+        self.ceiling_ndiv = floor;
+        self.backoff_count = self.backoff_count.saturating_add(1);
+        Some(floor)
+    }
+
     /// Called when a memory-subsystem instability signal (CE scrub timeout, FBPA ECC
     /// SBE/DBE, or ECC poison Xid) occurs.
     /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
@@ -1402,6 +1422,11 @@ pub struct HbmDeferredOutcome {
 /// leaving the session write-inhibited in [`HbmSessionState::ClockUnknown`].
 pub const MAX_DEFERRED_ROLLBACK_RETRIES: u8 = 3;
 
+/// Maximum 1 Hz ticks an SBE/scrub adaptive HBM2 backoff may wait for organic GPU idle
+/// before the runtime thread actively pauses `NV_PFIFO_SCHED_DISABLE` to drain and step down
+/// (#1538). Uncorrectable DBEs never wait (`dbe_urgent == true` triggers immediate quiesce).
+pub const MAX_SBE_DEFER_TICKS: u16 = 5;
+
 /// Coalesces and defers live GV100 HBM2 PLL changes (adaptive ECC backoff and sysfs
 /// `v100_hbm_ndiv` writes) until the GPU is quiescent so `HBMPLL_COEFF_MC` (`0x98BC98`)
 /// is never written mid-workload.
@@ -1415,6 +1440,12 @@ pub struct HbmDeferredStep {
     pub suppressed_effective_ndiv: Option<u8>,
     pub pending_backoff: bool,
     pub pending_backoff_reasons: u32,
+    /// Consecutive busy 1 Hz ticks spent waiting for organic idle while `pending_backoff`
+    /// is queued (#1538).
+    pub pending_backoff_ticks: u16,
+    /// True when an uncorrectable DRAM DBE (or ECC poison Xid) triggered `pending_backoff`:
+    /// bypasses the organic-idle wait and reverts directly to stock baseline NDIV (#1538).
+    pub dbe_urgent: bool,
     /// Previous known-good coefficient awaiting verified rollback on the next strictly
     /// quiescent tick after an earlier target-write lock/readback failure could not roll
     /// back immediately because live GPU traffic arrived during the lock poll.
@@ -1440,12 +1471,45 @@ const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) ->
 }
 
 #[inline]
-const fn satisfies_pending_backoff(session: &HbmSession, effective_ndiv: u8) -> bool {
+const fn dbe_floor_ndiv(session: &HbmSession) -> u8 {
+    match session.baseline {
+        Some(base) => {
+            let b = base.ndiv();
+            if b != 0 && b < STOCK_V100_NDIV {
+                b
+            } else {
+                STOCK_V100_NDIV
+            }
+        }
+        None => STOCK_V100_NDIV,
+    }
+}
+
+#[inline]
+const fn required_backoff_target(session: &HbmSession, dbe_urgent: bool) -> Option<u8> {
+    if dbe_urgent {
+        let floor = dbe_floor_ndiv(session);
+        if session.backoff.active_ndiv > floor {
+            Some(floor)
+        } else {
+            None
+        }
+    } else {
+        next_lower_hbm_ndiv(session.backoff.active_ndiv)
+    }
+}
+
+#[inline]
+const fn satisfies_pending_backoff(
+    session: &HbmSession,
+    dbe_urgent: bool,
+    effective_ndiv: u8,
+) -> bool {
     if effective_ndiv >= session.backoff.active_ndiv {
         return false;
     }
-    match next_lower_hbm_ndiv(session.backoff.active_ndiv) {
-        Some(rung) => effective_ndiv <= rung,
+    match required_backoff_target(session, dbe_urgent) {
+        Some(target) => effective_ndiv <= target,
         None => true,
     }
 }
@@ -1458,6 +1522,8 @@ impl HbmDeferredStep {
             suppressed_effective_ndiv: None,
             pending_backoff: false,
             pending_backoff_reasons: 0,
+            pending_backoff_ticks: 0,
+            dbe_urgent: false,
             pending_rollback: None,
             pending_rollback_retries: 0,
         }
@@ -1471,7 +1537,7 @@ impl HbmDeferredStep {
             || (!session.write_inhibited()
                 && (self.pending_user_ndiv.is_some()
                     || (self.pending_backoff
-                        && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_some())))
+                        && required_backoff_target(session, self.dbe_urgent).is_some())))
     }
 
     /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
@@ -1535,7 +1601,7 @@ impl HbmDeferredStep {
         if self.suppressed_effective_ndiv == Some(effective) {
             return;
         }
-        let satisfies_safety = satisfies_pending_backoff(session, effective);
+        let satisfies_safety = satisfies_pending_backoff(session, self.dbe_urgent, effective);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
@@ -1603,9 +1669,13 @@ impl HbmDeferredStep {
     ///   stay queued while ALSO retaining `pending_backoff` in case the decrease is withdrawn
     ///   before quiescence; once applied cleanly to `<= required_rung`, `pending_backoff` clears.
     pub fn record_instability(&mut self, session: &mut HbmSession, reason_mask: u32) {
+        let is_dbe = (reason_mask
+            & (HbmBackoffReason::EccDbe.bit() | HbmBackoffReason::EccPoisonXid.bit()))
+            != 0;
+        let next_dbe_urgent = self.dbe_urgent || is_dbe;
         if let Some(pending) = self.pending_user_ndiv {
             let eff = effective_user_target_ndiv(pending, session);
-            if !satisfies_pending_backoff(session, eff) {
+            if !satisfies_pending_backoff(session, next_dbe_urgent, eff) {
                 if eff < session.backoff.active_ndiv {
                     // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
                     // user's choice so passive polling won't re-raise after the 82 -> 78 step.
@@ -1617,8 +1687,41 @@ impl HbmDeferredStep {
                 self.pending_user_explicit = false;
             }
         }
+        if !self.pending_backoff {
+            self.pending_backoff_ticks = 0;
+        }
         self.pending_backoff = true;
         self.pending_backoff_reasons |= reason_mask;
+        if is_dbe {
+            self.dbe_urgent = true;
+        }
+    }
+
+    /// Records one busy 1 Hz tick where organic GPU idle was not observed while a safety
+    /// backoff was pending (#1538).
+    pub fn observe_busy_tick(&mut self) {
+        if self.pending_backoff {
+            self.pending_backoff_ticks = self.pending_backoff_ticks.saturating_add(1);
+        }
+    }
+
+    /// Returns `true` when a pending safety backoff must actively quiesce the GPU
+    /// (pause `NV_PFIFO_SCHED_DISABLE` and drain `NV_PGRAPH_STATUS`) instead of waiting
+    /// indefinitely for organic idle (#1538):
+    /// - Immediately on any uncorrectable DBE / ECC poison Xid at an unlocked clock.
+    /// - After [`MAX_SBE_DEFER_TICKS`] consecutive busy 1 Hz ticks for SBE / scrub backoffs.
+    pub fn needs_active_quiesce(&self, session: &HbmSession) -> bool {
+        if session.write_inhibited() || !self.pending_backoff {
+            return false;
+        }
+        let floor = session
+            .baseline
+            .map_or(STOCK_V100_NDIV, |b| b.ndiv().min(STOCK_V100_NDIV));
+        if self.dbe_urgent && session.backoff.active_ndiv > floor {
+            return true;
+        }
+        self.pending_backoff_ticks >= MAX_SBE_DEFER_TICKS
+            && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_some()
     }
 
     /// Applies at most one queued HBM2 PLL step once `engines_idle` is true and
@@ -1677,6 +1780,8 @@ impl HbmDeferredStep {
             self.pending_user_explicit = false;
             self.pending_backoff = false;
             self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
             if let Some(ndiv) = pending_user {
                 if explicit {
                     return Some(HbmDeferredOutcome {
@@ -1691,10 +1796,12 @@ impl HbmDeferredStep {
         }
         if self.pending_backoff
             && self.pending_user_ndiv.is_none()
-            && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_none()
+            && required_backoff_target(session, self.dbe_urgent).is_none()
         {
             self.pending_backoff = false;
             self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
         }
         if !engines_idle {
             return None;
@@ -1712,7 +1819,7 @@ impl HbmDeferredStep {
                 return None;
             }
             let saved_backoff = session.backoff;
-            let required_rung = next_lower_hbm_ndiv(saved_backoff.active_ndiv);
+            let required_rung = required_backoff_target(session, self.dbe_urgent);
             session.backoff.user_ndiv = ndiv;
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
@@ -1735,6 +1842,8 @@ impl HbmDeferredStep {
                     {
                         self.pending_backoff = false;
                         self.pending_backoff_reasons = 0;
+                        self.pending_backoff_ticks = 0;
+                        self.dbe_urgent = false;
                     }
                     return Some(HbmDeferredOutcome {
                         status,
@@ -1753,9 +1862,17 @@ impl HbmDeferredStep {
         }
         if self.pending_backoff {
             let saved_backoff = session.backoff;
-            let Some(next) = session.backoff.on_instability() else {
+            let baseline_ndiv = session.baseline.map_or(STOCK_V100_NDIV, |b| b.ndiv());
+            let next_opt = if self.dbe_urgent {
+                session.backoff.on_dbe_disqualify(baseline_ndiv)
+            } else {
+                session.backoff.on_instability()
+            };
+            let Some(next) = next_opt else {
                 self.pending_backoff = false;
                 self.pending_backoff_reasons = 0;
+                self.pending_backoff_ticks = 0;
+                self.dbe_urgent = false;
                 return None;
             };
             match session.step_to_guarded(io, next, pre_write_ok, delay_us) {
@@ -1767,6 +1884,8 @@ impl HbmDeferredStep {
                     self.pending_backoff = false;
                     let reasons = self.pending_backoff_reasons;
                     self.pending_backoff_reasons = 0;
+                    self.pending_backoff_ticks = 0;
+                    self.dbe_urgent = false;
                     return Some(HbmDeferredOutcome {
                         status,
                         backoff_reason_mask: reasons,
@@ -4181,7 +4300,7 @@ mod tests {
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
-        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::CeTimeout.bit());
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
@@ -4208,7 +4327,7 @@ mod tests {
         ));
         assert_eq!(
             out.backoff_reason_mask,
-            HbmBackoffReason::EccSbe.bit() | HbmBackoffReason::EccDbe.bit()
+            HbmBackoffReason::EccSbe.bit() | HbmBackoffReason::CeTimeout.bit()
         );
         assert_eq!(sess.backoff.active_ndiv, 78);
         assert_eq!(mock.writes, writes_after_unlock + 1);
@@ -4244,7 +4363,7 @@ mod tests {
         // AND updates user_ndiv=78 so a later ECC backoff to 74 is NOT undone by passive polling.
         assert!(!deferred.record_user_write(78, &mut sess));
         assert_eq!(sess.backoff.user_ndiv, 78);
-        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
         let out_74 = deferred
             .poll_and_apply(&mut sess, &mut mock, true, |_| {})
             .expect("same-tick ECC backoff must still run after equal-active write");
@@ -4260,14 +4379,14 @@ mod tests {
             .is_none());
         assert_eq!(sess.backoff.active_ndiv, 74);
 
-        // User queues clamped upward raise (83 -> effective 82) while busy, then fresh DBE
+        // User queues clamped upward raise (83 -> effective 82) while busy, then fresh SBE
         // occurs before idle, then per-BDF override is removed leaving global 82 (same
         // effective NDIV 82): normalized suppression MUST hold so 74 -> 70 backoff runs.
         assert!(deferred.record_user_write(83, &mut sess));
         assert!(deferred
             .poll_and_apply(&mut sess, &mut mock, false, |_| {})
             .is_none());
-        deferred.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        deferred.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
         deferred.record_user_request(82, &mut sess);
         assert!(deferred.pending_user_ndiv.is_none());
         assert!(deferred.pending_backoff);
@@ -4278,7 +4397,7 @@ mod tests {
             out.status,
             HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 74 && to.ndiv() == 70
         ));
-        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccDbe.bit());
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
         assert_eq!(sess.backoff.active_ndiv, 70);
 
         // Removing a queued per-BDF override (82 -> global 70) invalidates the pending target
@@ -4733,5 +4852,56 @@ mod tests {
         assert_eq!(recovered.status, HbmUnlockStatus::FailedRolledBack);
         assert_eq!(sess2.state, HbmSessionState::RolledBack);
         assert_eq!(def2.pending_rollback, None);
+    }
+
+    #[test]
+    fn dbe_triggers_immediate_active_quiesce_and_reverts_straight_to_stock() {
+        let mut io = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        assert_eq!(sess.backoff.active_ndiv, 82);
+        let mut def = HbmDeferredStep::new();
+
+        // DBE while busy: immediately demands active quiesce (0 ticks waited).
+        def.record_instability(&mut sess, HbmBackoffReason::EccDbe.bit());
+        assert!(def.dbe_urgent);
+        assert!(def.needs_active_quiesce(&sess));
+        // While organic idle is false, poll_and_apply_quiesced defers without writing PLL.
+        assert!(def
+            .poll_and_apply_quiesced(&mut sess, &mut io, false, |_, _| true, |_| {})
+            .is_none());
+        // Once actively quiesced, DBE reverts straight from 82 -> STOCK_V100_NDIV (65),
+        // skipping intermediate rungs, and locks ceiling_ndiv at 65.
+        let out = def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .expect("DBE backoff must apply once quiesced");
+        assert_eq!(sess.backoff.active_ndiv, STOCK_V100_NDIV);
+        assert_eq!(sess.backoff.ceiling_ndiv, STOCK_V100_NDIV);
+        assert!(!def.dbe_urgent);
+        assert!(!def.pending_backoff);
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccDbe.bit());
+        // Passive polling of v100_hbm_ndiv=82 does not re-raise above 65.
+        def.record_user_request(82, &mut sess);
+        assert!(def.pending_user_ndiv.is_none());
+    }
+
+    #[test]
+    fn sbe_backoff_triggers_active_quiesce_after_bounded_busy_ticks() {
+        let mut io = MockGv100::new(65);
+        let (mut sess, _) = HbmSession::begin(&mut io, 82, |_| {});
+        let mut def = HbmDeferredStep::new();
+        def.record_instability(&mut sess, HbmBackoffReason::EccSbe.bit());
+        assert!(!def.dbe_urgent);
+        for _ in 0..(MAX_SBE_DEFER_TICKS - 1) {
+            def.observe_busy_tick();
+            assert!(!def.needs_active_quiesce(&sess));
+        }
+        def.observe_busy_tick();
+        assert!(def.needs_active_quiesce(&sess));
+        let out = def
+            .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
+            .expect("SBE backoff applies after bounded deferral");
+        assert_eq!(sess.backoff.active_ndiv, 78);
+        assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
+        assert_eq!(def.pending_backoff_ticks, 0);
     }
 }

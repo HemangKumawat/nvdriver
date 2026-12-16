@@ -220,6 +220,14 @@ pub const PARAM_COPY_MAX_PRIVILEGED: u32 = 32 * 1024 * 1024;
 /// entry_points.c:498-504) before any export table is searched: no table entry, no size rule of its own,
 /// the block goes to GSP-RM as it is. Stock 580's proprietary RM keeps such commands in its tables, so
 /// this rule applies to the 615 interface only.
+/// True when `cmd` has both bits of `RM_GSS_LEGACY_MASK_PRIVILEGED` (`0xc000`) set.
+/// Stock RM (`RmGssLegacyRpcCmd`, 580.178.04 & 620.73.04) refuses every such command to
+/// non-admin callers with `INSUFFICIENT_PERMISSIONS` before export-table lookup.
+#[inline]
+pub const fn gss_legacy_privileged(cmd: u32) -> bool {
+    (cmd & GSS_LEGACY_MASK_PRIVILEGED) == GSS_LEGACY_MASK_PRIVILEGED
+}
+
 pub fn gss_legacy(abi: Abi, cmd: u32) -> bool {
     abi == Abi::Gmc && cmd & GSS_LEGACY_MASK != 0
 }

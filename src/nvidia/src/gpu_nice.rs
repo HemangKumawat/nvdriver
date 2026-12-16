@@ -23,6 +23,8 @@ pub const MAX_TRACKED_TSGS: usize = 256;
 pub const MAX_TRACKED_CHANNELS: usize = 2048;
 /// Maximum runtime-configurable extra desktop/compositor comm names.
 pub const MAX_CUSTOM_DESKTOP_COMMS: usize = 16;
+/// Maximum simultaneously tracked GPUs for kernel-verified DRM Master tracking.
+pub const MAX_DRM_MASTERS: usize = 32;
 /// Number of periodic poller ticks (~250ms each) to back off after an ambiguous/timed-out
 /// `CMD_TSG_PREEMPT` before issuing a bounded-wait completion preempt.
 pub const PREEMPT_AMBIGUOUS_BACKOFF: u8 = 4;
@@ -626,6 +628,8 @@ struct PidEntry {
     has_desktop_cap: bool,
     /// Explicit administrator desktop-eligibility grant via `/proc/driver/nvidia/gpu-prio`.
     admin_desktop: bool,
+    /// Kernel-verified active DRM Master on at least one GPU (`nvidia_rs_drm`).
+    drm_master: bool,
     requested_high: bool,
     active_tsgs: u16,
     /// Monotonic touch sequence used for deterministic eviction of excess inactive overrides.
@@ -645,6 +649,7 @@ impl PidEntry {
             is_desktop_comm: false,
             has_desktop_cap: false,
             admin_desktop: false,
+            drm_master: false,
             requested_high: false,
             active_tsgs: 0,
             seq: 0,
@@ -662,6 +667,7 @@ impl PidEntry {
     const fn is_desktop(&self) -> bool {
         (self.requested_high && self.has_desktop_cap)
             || self.admin_desktop
+            || self.drm_master
             || (self.has_desktop_cap && self.is_desktop_comm)
     }
 
@@ -888,11 +894,31 @@ pub struct PidSummary {
     pub other_tsgs: u16,
 }
 
+#[derive(Clone, Copy)]
+struct DrmMasterSlot {
+    active: bool,
+    gpu_id: u32,
+    pid: u32,
+    start_time: u64,
+}
+
+impl DrmMasterSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            gpu_id: 0,
+            pid: 0,
+            start_time: 0,
+        }
+    }
+}
+
 /// Bounded `#![no_std]` tracking table for active GPU processes and their `0xa06c` TSGs.
 pub struct GpuNiceTable {
     pids: [PidEntry; MAX_TRACKED_PIDS],
     tsgs: [TsgEntry; MAX_TRACKED_TSGS],
     channels: [ChannelEntry; MAX_TRACKED_CHANNELS],
+    drm_masters: [DrmMasterSlot; MAX_DRM_MASTERS],
     custom_desktop_comms: [[u8; 16]; MAX_CUSTOM_DESKTOP_COMMS],
     config: GlobalPolicyConfig,
     next_pid_seq: u64,
@@ -933,6 +959,7 @@ impl GpuNiceTable {
             pids: [const { PidEntry::empty() }; MAX_TRACKED_PIDS],
             tsgs: [const { TsgEntry::empty() }; MAX_TRACKED_TSGS],
             channels: [const { ChannelEntry::empty() }; MAX_TRACKED_CHANNELS],
+            drm_masters: [const { DrmMasterSlot::empty() }; MAX_DRM_MASTERS],
             custom_desktop_comms: [[0u8; 16]; MAX_CUSTOM_DESKTOP_COMMS],
             config: GlobalPolicyConfig::default_enabled(),
             next_pid_seq: 1,
@@ -1116,6 +1143,7 @@ impl GpuNiceTable {
         self.pids[idx].is_desktop_comm = false;
         self.pids[idx].has_desktop_cap = false;
         self.pids[idx].admin_desktop = false;
+        self.pids[idx].drm_master = false;
         self.pids[idx].requested_high = false;
         self.pids[idx].active_tsgs = 0;
         self.pids[idx].seq = 0;
@@ -1150,6 +1178,7 @@ impl GpuNiceTable {
         let clamped_nice = GpuNice::clamp(linux_nice).as_i8();
         let trimmed = trim_comm(comm);
         let is_desktop = self.is_desktop_comm_name(trimmed);
+        let is_drm_master = self.is_active_drm_master(pid, start_time);
         let slot = &mut self.pids[idx];
         slot.pid = pid;
         slot.start_time = start_time;
@@ -1159,10 +1188,102 @@ impl GpuNiceTable {
         slot.override_nice = 0;
         slot.has_desktop_cap = has_desktop_cap;
         slot.admin_desktop = false;
+        slot.drm_master = is_drm_master;
         slot.requested_high = false;
         slot.seq = seq;
         copy_comm_buf(&mut slot.comm, trimmed);
         slot.is_desktop_comm = is_desktop;
+    }
+
+    fn is_active_drm_master(&self, pid: u32, start_time: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < MAX_DRM_MASTERS {
+            let s = &self.drm_masters[i];
+            if s.active
+                && s.pid == pid
+                && (s.start_time == 0 || start_time == 0 || s.start_time == start_time)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn sync_pid_drm_master_flags(&mut self, pid: u32) -> usize {
+        if pid == 0 {
+            return 0;
+        }
+        let mut dirty = 0usize;
+        let mut i = 0usize;
+        while i < MAX_TRACKED_PIDS {
+            if self.pids[i].pid == pid {
+                let want = self.is_active_drm_master(pid, self.pids[i].start_time);
+                if self.pids[i].drm_master != want {
+                    let old_desktop = self.pids[i].is_desktop();
+                    self.pids[i].drm_master = want;
+                    if self.pids[i].is_desktop() != old_desktop {
+                        dirty += self.mark_pid_dirty(i);
+                    }
+                }
+            }
+            i += 1;
+        }
+        dirty
+    }
+
+    /// Sets (or clears when `pid == 0`) the active kernel-verified DRM Master for `gpu_id`,
+    /// reconciling `drm_master` across affected PIDs (keeping a process boosted if it remains
+    /// DRM Master on another GPU) and marking affected TSGs dirty for immediate sync.
+    /// Returns the number of TSGs marked dirty.
+    pub fn set_drm_master(&mut self, gpu_id: u32, pid: u32, start_time: u64) -> usize {
+        let mut existing_idx = None;
+        let mut free_idx = None;
+        let mut i = 0usize;
+        while i < MAX_DRM_MASTERS {
+            if self.drm_masters[i].active && self.drm_masters[i].gpu_id == gpu_id {
+                existing_idx = Some(i);
+                break;
+            }
+            if !self.drm_masters[i].active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            i += 1;
+        }
+        let prev =
+            existing_idx.map(|idx| (self.drm_masters[idx].pid, self.drm_masters[idx].start_time));
+        if pid == 0 {
+            if let Some(idx) = existing_idx {
+                self.drm_masters[idx] = DrmMasterSlot::empty();
+            }
+        } else {
+            self.retire_if_stale_pid(pid, start_time);
+            let target = existing_idx.or(free_idx);
+            if let Some(idx) = target {
+                self.drm_masters[idx] = DrmMasterSlot {
+                    active: true,
+                    gpu_id,
+                    pid,
+                    start_time,
+                };
+            }
+        }
+        let mut dirty = 0usize;
+        if let Some((prev_pid, _)) = prev {
+            if prev_pid != 0 {
+                dirty += self.sync_pid_drm_master_flags(prev_pid);
+            }
+        }
+        if pid != 0 && prev.is_none_or(|(prev_pid, _)| prev_pid != pid) {
+            dirty += self.sync_pid_drm_master_flags(pid);
+        } else if pid != 0 {
+            // Same PID with possibly updated `start_time` (or backfilled `start_time == 0`).
+            dirty += self.sync_pid_drm_master_flags(pid);
+        }
+        dirty
     }
 
     fn override_only_pid_count(&self) -> usize {
@@ -1201,6 +1322,7 @@ impl GpuNiceTable {
             if self.pids[idx].start_time == 0 && start_time != 0 {
                 self.pids[idx].start_time = start_time;
                 self.backfill_tsg_start_time(pid, start_time);
+                self.pids[idx].drm_master = self.is_active_drm_master(pid, start_time);
             }
             let old_nice = self.pids[idx].linux_nice;
             self.pids[idx].uid = uid;
@@ -1829,7 +1951,7 @@ impl GpuNiceTable {
         let Some(pidx) = self.find_pid_instance_idx(pid, start_time) else {
             return false;
         };
-        if !self.pids[pidx].admin_desktop {
+        if !(self.pids[pidx].admin_desktop || self.pids[pidx].drm_master) {
             return false;
         }
         let eff = policy_for(
@@ -1898,7 +2020,9 @@ impl GpuNiceTable {
 
         if requested_level == InterleaveLevel::High
             && cur_eff <= 4
-            && (privileged || (self.config.desktop_boost && self.pids[pidx].admin_desktop))
+            && (privileged
+                || (self.config.desktop_boost
+                    && (self.pids[pidx].admin_desktop || self.pids[pidx].drm_master)))
         {
             if privileged
                 && caller_matches_instance
@@ -2287,8 +2411,9 @@ impl GpuNiceTable {
         }
     }
 
-    /// Removes all TSGs belonging to `gpu_id`.
-    pub fn remove_gpu(&mut self, gpu_id: u32) {
+    /// Removes all TSGs and channels belonging to `gpu_id` while preserving DRM master
+    /// ownership (used across temporary GSP teardown such as suspend/resume).
+    pub fn clear_gpu_scheduling(&mut self, gpu_id: u32) {
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
@@ -2315,10 +2440,18 @@ impl GpuNiceTable {
         }
     }
 
+    /// Removes all TSGs belonging to `gpu_id` and clears its DRM master ownership record
+    /// (used for physical GPU removal / full detach).
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        self.clear_gpu_scheduling(gpu_id);
+        let _ = self.set_drm_master(gpu_id, 0, 0);
+    }
+
     fn revoke_dead_instance_cap(&mut self, idx: usize) {
-        if self.pids[idx].has_desktop_cap {
+        if self.pids[idx].has_desktop_cap || self.pids[idx].drm_master {
             let old_desktop = self.pids[idx].is_desktop();
             self.pids[idx].has_desktop_cap = false;
+            self.pids[idx].drm_master = false;
             if self.pids[idx].is_desktop() != old_desktop {
                 let _ = self.mark_pid_dirty(idx);
             }
@@ -2331,6 +2464,13 @@ impl GpuNiceTable {
     pub fn retire_dead_pid(&mut self, pid: u32) {
         if pid == 0 {
             return;
+        }
+        let mut m = 0usize;
+        while m < MAX_DRM_MASTERS {
+            if self.drm_masters[m].active && self.drm_masters[m].pid == pid {
+                self.drm_masters[m] = DrmMasterSlot::empty();
+            }
+            m += 1;
         }
         let mut i = 0usize;
         while i < MAX_TRACKED_PIDS {
@@ -2352,6 +2492,19 @@ impl GpuNiceTable {
     pub fn retire_if_stale_pid(&mut self, pid: u32, live_start_time: u64) {
         if pid == 0 {
             return;
+        }
+        if live_start_time != 0 {
+            let mut m = 0usize;
+            while m < MAX_DRM_MASTERS {
+                if self.drm_masters[m].active
+                    && self.drm_masters[m].pid == pid
+                    && self.drm_masters[m].start_time != 0
+                    && self.drm_masters[m].start_time != live_start_time
+                {
+                    self.drm_masters[m] = DrmMasterSlot::empty();
+                }
+                m += 1;
+            }
         }
         let mut i = 0usize;
         while i < MAX_TRACKED_PIDS {
@@ -2386,6 +2539,7 @@ impl GpuNiceTable {
         if self.pids[pidx].start_time == 0 && start_time != 0 {
             self.pids[pidx].start_time = start_time;
             self.backfill_tsg_start_time(pid, start_time);
+            self.pids[pidx].drm_master = self.is_active_drm_master(pid, start_time);
         }
         if let Some(u) = uid {
             self.pids[pidx].uid = u;
@@ -3128,10 +3282,12 @@ impl GpuNiceTable {
             let is_desktop = if let Some(c) = live_comm {
                 (p.requested_high && live_has_desktop_cap)
                     || (p.admin_desktop && !ignore_override)
+                    || p.drm_master
                     || (live_has_desktop_cap && self.is_desktop_comm_name(c))
             } else {
                 (p.requested_high && p.has_desktop_cap)
                     || (p.admin_desktop && !ignore_override)
+                    || p.drm_master
                     || (p.has_desktop_cap && p.is_desktop_comm)
             };
             let ov = if ignore_override {
@@ -3150,8 +3306,8 @@ impl GpuNiceTable {
             .effective_nice
             .as_i8();
         }
-        let is_desktop =
-            live_has_desktop_cap && live_comm.is_some_and(|c| self.is_desktop_comm_name(c));
+        let is_desktop = self.is_active_drm_master(pid, live_start_time)
+            || (live_has_desktop_cap && live_comm.is_some_and(|c| self.is_desktop_comm_name(c)));
         policy_for(
             live_nice,
             is_desktop,
@@ -3347,6 +3503,35 @@ impl GpuNiceTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source guard (kernel-open has no host test runner): the `/proc/driver/nvidia/gpu-prio`
+    /// write handler (mode 0666) must decide privilege from the opener's credentials
+    /// (`file->f_cred`, `file_ns_capable`), not from the writing task. With `current`'s
+    /// credentials, a user's fd inherited by a setuid-root writer passed the admin checks.
+    #[test]
+    fn gpu_prio_write_checks_the_opener_credentials() {
+        let src = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+        let start = src
+            .find("static ssize_t nv_rs_proc_gpu_prio_write(")
+            .expect("write handler");
+        let len = src[start..]
+            .find("static const struct proc_ops nv_rs_proc_gpu_prio_ops")
+            .expect("end of write handler");
+        let body = &src[start..start + len];
+        for bad in [
+            "capable(CAP_",
+            "current_euid()",
+            "current_uid()",
+            "current_cred()",
+        ] {
+            assert!(
+                !body.replace("file_ns_capable(", "").contains(bad),
+                "gpu-prio write uses the writer's credentials: {bad}"
+            );
+        }
+        assert!(body.contains("file->f_cred->euid"));
+        assert!(body.contains("file_ns_capable(file, &init_user_ns, CAP_SYS_NICE)"));
+    }
 
     #[test]
     fn nice_validation_and_clamping() {
@@ -6380,5 +6565,171 @@ mod tests {
             assert!(!interleave_table_requires_nice(cmd), "621 {cmd:#x}");
         }
         crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn drm_master_boosts_unprivileged_compositor_handles_multigpu_pid_reuse_and_clear() {
+        let mut tbl = GpuNiceTable::new();
+
+        // 1. Unprivileged Hyprland (has_desktop_cap = false) starts as NORMAL/MED/1024us.
+        let init_pol = tbl
+            .register_tsg(
+                199_440,
+                100_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                1,
+                0xc1d0_1001,
+                0x10,
+                0x20,
+                1, // GR0
+            )
+            .unwrap();
+        assert_eq!(init_pol.class, GpuPrioClass::Normal);
+        assert_eq!(init_pol.interleave, InterleaveLevel::Medium);
+        assert_eq!(init_pol.timeslice_us, 1024);
+        assert!(!tbl.pid_summary(0).unwrap().is_desktop);
+        tbl.confirm_tsg_applied(0xc1d0_1001, 0x10, init_pol);
+
+        // 2. Kernel DRM Master notification on GPU 1 immediately boosts Hyprland to DESKTOP/HIGH/4000us.
+        assert_eq!(tbl.set_drm_master(1, 199_440, 100_000), 1);
+        let row = tbl.pid_summary(0).unwrap();
+        assert!(row.is_desktop);
+        assert_eq!(row.policy.class, GpuPrioClass::Desktop);
+        assert_eq!(row.policy.interleave, InterleaveLevel::High);
+        assert_eq!(row.policy.timeslice_us, 4000);
+        let act = tbl.pop_next_sync().expect("promotion sync queued");
+        assert_eq!(act.policy.interleave, InterleaveLevel::High);
+        assert_eq!(act.policy.timeslice_us, 4000);
+        assert!(!act.preempt_now);
+        tbl.finish_tsg_sync(&act, true, true, true);
+
+        // 3. Multi-GPU: Hyprland also holds DRM Master on GPU 2. Dropping GPU 1 MUST keep boost!
+        assert_eq!(tbl.set_drm_master(2, 199_440, 100_000), 0);
+        assert_eq!(tbl.set_drm_master(1, 0, 0), 0);
+        assert!(tbl.pid_summary(0).unwrap().is_desktop);
+        assert!(tbl.pop_next_sync().is_none());
+
+        // 4. Switching GPU 2 to another compositor (PID 200_000, registered BEFORE its TSG)
+        //    clears Hyprland's boost + queues demotion/preempt, and boosts the new compositor immediately on TSG creation.
+        assert_eq!(tbl.set_drm_master(2, 200_000, 200_000), 1);
+        assert!(!tbl.pid_summary(0).unwrap().is_desktop);
+        let demote = tbl.pop_next_sync().expect("demotion sync queued");
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Medium);
+        assert_eq!(demote.policy.timeslice_us, 1024);
+        assert!(demote.preempt_now);
+        tbl.finish_tsg_sync(&demote, true, true, true);
+
+        let comp2_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"sway",
+                false,
+                0,
+                2,
+                0xc1d0_2001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert_eq!(comp2_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(comp2_pol.interleave, InterleaveLevel::High);
+        assert_eq!(comp2_pol.timeslice_us, 4000);
+        tbl.confirm_tsg_applied(0xc1d0_2001, 0x11, comp2_pol);
+
+        // 5. PID reuse safety: new process reusing PID 200_000 with a DIFFERENT start_time (300_000)
+        //    must NEVER inherit the stale DRM Master boost!
+        let reused_pol = tbl
+            .register_tsg(
+                200_000,
+                300_000,
+                1000,
+                b"attacker",
+                false,
+                0,
+                2,
+                0xc1d0_3001,
+                0x12,
+                0x22,
+                1,
+            )
+            .unwrap();
+        assert_eq!(reused_pol.class, GpuPrioClass::Normal);
+        assert_eq!(reused_pol.interleave, InterleaveLevel::Medium);
+
+        // 6. pid=0 clear on GPU 2 cleanly drops any remaining master without error.
+        assert_eq!(tbl.set_drm_master(2, 0, 0), 0);
+        assert!(!tbl.can_unpriv_high_interleave(200_000, 300_000));
+    }
+
+    #[test]
+    fn drm_master_survives_clear_gpu_scheduling_and_clears_on_remove_gpu() {
+        let mut tbl = GpuNiceTable::new();
+        assert_eq!(tbl.set_drm_master(2, 200_000, 200_000), 0);
+        let initial_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert_eq!(initial_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(initial_pol.interleave, InterleaveLevel::High);
+        assert_eq!(initial_pol.timeslice_us, 4000);
+
+        // Temporary scheduling teardown (suspend/resume) removes TSGs while preserving DRM
+        // master ownership so recreated TSGs after resume keep DESKTOP priority.
+        tbl.clear_gpu_scheduling(2);
+        let resumed_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2002,
+                0x13,
+                0x23,
+                1,
+            )
+            .unwrap();
+        assert_eq!(resumed_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(resumed_pol.interleave, InterleaveLevel::High);
+        assert_eq!(resumed_pol.timeslice_us, 4000);
+
+        // Physical GPU removal clears both TSGs and the DRM master ownership record.
+        tbl.remove_gpu(2);
+        let after_remove_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2003,
+                0x14,
+                0x24,
+                1,
+            )
+            .unwrap();
+        assert_eq!(after_remove_pol.class, GpuPrioClass::Normal);
+        assert_eq!(after_remove_pol.interleave, InterleaveLevel::Medium);
     }
 }

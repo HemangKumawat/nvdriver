@@ -203,7 +203,7 @@ pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
 pub const CMD_PERF_GET_MON_A029: u32 = 0x2080_a029;
 /// `_nv058383rm` -> `_nv050422rm` (2 B): GV100 perf caps (`0x02` when `flag==0`, `b & 0xfa` when `flag!=0`).
 pub const CMD_PERF_GET_CAPS_A02E: u32 = 0x2080_a02e;
-/// `_nv058407rm` (20 B): copies 20 bytes from `perf+0x88198..+0x881ab` (zero on GV100), returns `OK`.
+/// `_nv058407rm` (20 B): copies the PERF TEST SPEC record (`perf+0x88198`) to bytes 0-5 and 8-19.
 pub const CMD_PERF_GET_INFO_A034: u32 = 0x2080_a034;
 /// `_nv058508rm` (56 B): `perf+0x8da2c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_PERF_GET_INFO_A06D: u32 = 0x2080_a06d;
@@ -450,25 +450,87 @@ pub fn misc_get_stats_e805(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20800a80` (`_nv058100rm`): writes 10 zero bytes (`params[0..10] = 0`), returns `OK`.
+/// `0x20800a80` (`_nv058100rm`): writes `perf+0x8f1f0` (8 bytes = 0), `perf+0x355`
+/// (byte 8 = 0), and `perf+0x353` (byte 9 = `sli_gpu_boost_sync`), leaving bytes
+/// 10..16 untouched, and returns `OK`.
 #[inline(never)]
-pub fn internal_perf_get_8f1f0(params: &mut [u8]) -> NvStatus {
+pub fn internal_perf_get_8f1f0(params: &mut [u8], sli_gpu_boost_sync: u8) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[0..10]);
+    zero_slice(&mut params[0..9]);
+    params[9] = sli_gpu_boost_sync;
     status::OK
 }
 
-/// `0x2080a034` (`_nv058407rm`): clears `[0..6]` and `[8..20]` (preserving 2-byte struct padding
-/// at `[6..8]`), returns `OK`.
+/// Default `perf+0x353` (`SLI_GPU_BOOST_SYNC`) as stock 580.178.04's property initializer
+/// `_nv005850rm` sets it for discrete Maxwell, Pascal, and Volta GPUs (before any
+/// `RmSliGpuBoostSyncOverride` registry override):
+/// - Group 0 (`0xff000000`, indices 24..=31): GM107/GM108, GM200/GM204/GM206, GP100/GP102/GP104 -> 1
+/// - Group 1 (index 35 explicit + `0xf9f8ffef`): GP106/GP107/GP108, GV100 -> 1
+/// - Tegra (`0x120:0xb`, `0x130:0xb`, `0x140:0xb`), GSP-RM chips, or unknown facts -> 0.
+pub const fn perf_sli_gpu_boost_sync_default(architecture: u32, implementation: u32) -> u8 {
+    match (architecture, implementation) {
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => 1,
+        _ => 0,
+    }
+}
+
+/// `0x2080a034` (`_nv058407rm`): fills bytes 0-5 and 8-19 from the VBIOS PERF TEST SPEC
+/// record and leaves the 2-byte padding at 6-7 untouched, as stock does; returns `OK`.
+/// Without a record (no table, a malformed one, or no GPU facts) the fields are 0.
+/// Stock reply verified on hardware by SAFry76 (#1382): Quadro K1200 populated, Tesla M10 zero.
 #[inline(never)]
-pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
+pub fn perf_get_info_a034(
+    params: &mut [u8],
+    spec: Option<&crate::rmapi::nvml_ctrl::PerfTestSpec>,
+) -> NvStatus {
     if params.len() < 20 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[0..6]);
-    zero_slice(&mut params[8..20]);
+    match spec {
+        Some(spec) => {
+            crate::le::idx::copy(&mut params[0..6], &spec.reply[0..6]);
+            crate::le::idx::copy(&mut params[8..20], &spec.reply[8..20]);
+        }
+        None => {
+            zero_slice(&mut params[0..6]);
+            zero_slice(&mut params[8..20]);
+        }
+    }
+    status::OK
+}
+
+/// `0x0080028c` (`_nv022208rm` -> `_nv030737rm`, `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`,
+/// 12 bytes = `defaultSetting`, `currentSetting`, `pendingSetting`):
+/// - `_nv005825rm` sets `gpu+0x92c = 1` for discrete Maxwell (`0x1f000000`: GM107/GM108,
+///   GM200/GM204/GM206) and `0` for all other chips.
+/// - `_nv040636rm` keeps `gpu+0x92c = 1` iff `max(ceil_mib(fb_bytes), 128) * 1024 > 0x3e87f`
+///   (i.e. `ceil_mib(fb_bytes) >= 251`, > 250 MiB).
+/// - When enabled with default `gpu+0x965 == 0` and no `RMOptimizeComputeOrSparseTex` override,
+///   `_nv030737rm` writes `[1, 1, 1]` (`COMPUTE`) and returns `OK`; otherwise returns
+///   `NOT_SUPPORTED` (`0x56`) without modifying `params`.
+#[inline(never)]
+pub fn dev_gpu_get_sparse_texture_compute_mode(
+    params: &mut [u8],
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let is_maxwell = matches!(
+        (architecture, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
+    );
+    let fb_mib = (fb_size_bytes.saturating_add(0xfffff) >> 20).max(0x80);
+    if !is_maxwell || fb_mib.saturating_mul(0x400) <= 0x3e87f {
+        return status::NOT_SUPPORTED;
+    }
+    put_u32(params, 0, 1);
+    put_u32(params, 4, 1);
+    put_u32(params, 8, 1);
     status::OK
 }
 
@@ -553,7 +615,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_INTERNAL_PERF_CLEAR_8AA2C
         | CMD_INTERNAL_NOOP_0AE4
         | CMD_INTERNAL_NOOP_0AE9 => status::OK,
-        CMD_INTERNAL_PERF_GET_8F1F0 => internal_perf_get_8f1f0(params),
+        CMD_INTERNAL_PERF_GET_8F1F0 => internal_perf_get_8f1f0(params, 0),
         CMD_INTERNAL_NVLINK_GET_830 => status::INVALID_ARGUMENT,
         CMD_INTERNAL_BIF_GET_95C => zero_and_return(params, 2, status::OK),
 
@@ -631,7 +693,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         // ---- Subdevice: PERF (`0x2080a0xx` / `0x2080e0xx`), PMGR (`0x2080a6xx`), LPWR (`0x2080a7xx`) ----
         CMD_PERF_GET_MON_A029 => zero_and_return(params, 1, status::OK),
         CMD_PERF_GET_CAPS_A02E => perf_get_caps_a02e(params),
-        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params),
+        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params, None),
         CMD_PERF_GET_INFO_A06D => status::NOT_SUPPORTED,
         CMD_PERF_GET_LIMITS_A088 => zero_and_return(params, 12, status::OK),
         CMD_PERF_GENERIC_A0B2 => status::UNKNOWN_ESCAPE,

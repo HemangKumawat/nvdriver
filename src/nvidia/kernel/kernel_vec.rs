@@ -227,6 +227,50 @@ impl<T, H: Heap> KernelVec<T, H> {
         Some(idx)
     }
 
+    /// Reserves one slot and runs `init` to initialize it in place before incrementing `len`,
+    /// avoiding large stack temporaries and LLVM `memset`/`memcpy` libcalls.
+    ///
+    /// # Safety
+    /// `init` must fully initialize the `T` at the provided pointer before returning.
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub unsafe fn push_with(&mut self, init: impl FnOnce(*mut T)) -> Option<usize> {
+        if !self.reserve_one() {
+            return None;
+        }
+        let idx = self.len;
+        // SAFETY: `idx < self.cap` and `self.ptr` is valid for `self.cap` elements.
+        let dst = unsafe { self.ptr.add(idx) };
+        init(dst);
+        self.len += 1;
+        Some(idx)
+    }
+
+    /// Appends a new element initialized in place on volatile-zeroed backing storage (no
+    /// by-value stack copy, so large structs never lower to `memcpy`/`memset` in kernel objects).
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub fn push_zeroed_with(&mut self, init: impl FnOnce(&mut MaybeUninit<T>)) -> Option<usize> {
+        if !self.reserve_one() {
+            return None;
+        }
+        let idx = self.len;
+        let elem_size = mem::size_of::<T>();
+        // SAFETY: `idx < self.cap` and `self.ptr` is valid for `self.cap` elements.
+        let dst = unsafe { self.ptr.add(idx) }.cast::<u8>();
+        for i in 0..elem_size {
+            // SAFETY: writing zero to every byte of the freshly reserved slot.
+            unsafe {
+                ptr::write_volatile(dst.add(i), 0);
+            }
+        }
+        // SAFETY: `self.ptr.add(idx)` is properly aligned and exclusive for `MaybeUninit<T>`.
+        let slot = unsafe { &mut *self.ptr.add(idx).cast::<MaybeUninit<T>>() };
+        init(slot);
+        self.len += 1;
+        Some(idx)
+    }
+
     /// Resets the logical length to 0 while keeping the allocated backing buffer and capacity.
     /// Caller is responsible for releasing any resources owned by elements first.
     #[inline]

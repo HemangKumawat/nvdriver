@@ -63,20 +63,30 @@ pub fn gsp_debug_mode(
 
 /// Whether the GPU can have a display engine, so the driver may send display controls such as
 /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
-/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
-/// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
-/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100, GH100,
+/// and GB100/GB102/GB110/GB112 (`Gb10x`) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE
+/// (`g_gpu_nvoc.c:2129-2151`, `_nv005980rm` in `nv-kernel.o_binary`). GB20B/GB20C (`Gb20y`) use
+/// `gpuFuseSupportsDisplay_e661f0` (constant NV_TRUE); the other families read
+/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`).
 pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
-    !matches!(family, GspFirmwareChipFamily::Ga100)
+    !matches!(
+        family,
+        GspFirmwareChipFamily::Ga100 | GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb10x
+    )
 }
 
 /// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
 /// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
-/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
-/// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
+/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on GA10x/AD10x/GB10B/GB20x; bit 0
+/// set (and not a PRI error) is fused off. GA100/GH100/GB10x read no fuse (constant fused-off:
+/// stock `gpuFuseSupportsDisplay_d69453`); GB20B/GB20C (`Gb20y`) read no fuse (constant present:
+/// stock `gpuFuseSupportsDisplay_e661f0`).
 pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
     if !has_display(family) {
         return true;
+    }
+    if matches!(family, GspFirmwareChipFamily::Gb20y) {
+        return false;
     }
     let reg = if is_turing(family) {
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
@@ -672,6 +682,107 @@ pub fn fb_flush_wait(
         }
         if now_ns() > end {
             return read() & FB_FLUSH_BUSY == 0;
+        }
+        pause();
+    }
+}
+
+/// Hopper+ `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` (`XAL_BASE 0x10f000 + 0x800`) and
+/// `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_COMPLETED` (`0x10f000 + 0x804`), derived from stock 580.178.04
+/// `kbusSendSysmembarSingleWithXalUflush_GH100` (`kern_bus_gh100.c:3100-3160`,
+/// `dev_nv_xal_ep_zb.h:36-44`, `dev_nv_xal_zb_addendum.h:29`).
+pub const XAL_UFLUSH_FB_FLUSH: u32 = 0x10_f800;
+pub const XAL_UFLUSH_FB_FLUSH_COMPLETED: u32 = 0x10_f804;
+pub const XAL_UFLUSH_TOKEN_MASK: u32 = 0x7fff_ffff;
+pub const XAL_UFLUSH_STATUS_BUSY: u32 = 1 << 31;
+pub const XAL_UFLUSH_MAX_OUTSTANDING: u32 = 140;
+/// `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (0-byte payload), sent by stock 580.178.04
+/// `kbusSendSysmembarSingle_KERNEL` (`kern_bus.c:433-447`) on GH100, GB100, and GB102.
+pub const CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
+
+/// Per-chip sysmembar flush mechanism matching stock 580.178.04 `kbusSendSysmembarSingle`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmembarFlush {
+    /// Turing, Ampere, Ada (`NV_UFLUSH_FB_FLUSH` `0x70000`).
+    LegacyUflush = 0,
+    /// GB10B, GB10C, GB110, GB112, GB20x, GB20B, GB20C, Rubin (`0x10f800`/`0x10f804`).
+    XalUflush = 1,
+    /// GH100, GB100, GB102 (`kbusSendSysmembarSingle_KERNEL` -> GSP control `0x2080_0a70`).
+    GspControl = 2,
+}
+
+impl SysmembarFlush {
+    /// Selects the stock 580.178.04 `kbusSendSysmembarSingle` transport for `boot`.
+    pub const fn for_boot(boot: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match (boot.arch_family(), boot.implementation) {
+            // GH100 (0x18:0), GB100 (0x1a:0), GB102 (0x1a:2): kbusSendSysmembarSingle_KERNEL.
+            (Some(ArchFamily::Hopper), 0x0) | (Some(ArchFamily::Blackwell1), 0x0 | 0x2) => {
+                Self::GspControl
+            }
+            // GB10B/GB10C/GB110/GB112, GB20x/GB20B/GB20C, Rubin: direct XAL UFLUSH 0x10f800/0x10f804.
+            (
+                Some(
+                    ArchFamily::Hopper
+                    | ArchFamily::Blackwell1
+                    | ArchFamily::Blackwell2
+                    | ArchFamily::Rubin,
+                ),
+                _,
+            ) => Self::XalUflush,
+            _ => Self::LegacyUflush,
+        }
+    }
+}
+
+/// Returns `true` when `completed_raw` (read from [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]) indicates
+/// the flush started by `start_token` has completed (status bit 31 clear, or token distance
+/// past [`XAL_UFLUSH_MAX_OUTSTANDING`]). Bus-loss (`u32::MAX`) is never treated as done.
+pub const fn xal_uflush_completed(start_token: u32, completed_raw: u32) -> bool {
+    if completed_raw == u32::MAX {
+        return false;
+    }
+    if completed_raw & XAL_UFLUSH_STATUS_BUSY == 0 {
+        return true;
+    }
+    let completed = completed_raw & XAL_UFLUSH_TOKEN_MASK;
+    (start_token.wrapping_sub(completed) & XAL_UFLUSH_TOKEN_MASK) > XAL_UFLUSH_MAX_OUTSTANDING
+}
+
+/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
+/// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
+/// until [`xal_uflush_completed`], timeout, or bus loss (`u32::MAX`).
+pub fn xal_fb_flush_wait(
+    start_raw: u32,
+    mut read_completed: impl FnMut() -> u32,
+    mut now_ns: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> bool {
+    if start_raw == u32::MAX {
+        return false;
+    }
+    let start_token = start_raw & XAL_UFLUSH_TOKEN_MASK;
+    for _ in 0..FB_FLUSH_FAST_READS {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+    }
+    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    loop {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+        if now_ns() > end {
+            return xal_uflush_completed(start_token, read_completed());
         }
         pause();
     }
@@ -1774,6 +1885,9 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); an independent
+/// contiguous SYSMEM LibOS argument, not WPR partition metadata.
+pub const GSP_OOM_REPORT_BYTES: u64 = 16 * 1024;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {
@@ -2586,6 +2700,328 @@ pub const fn is_gsp_media_class(class: u32) -> bool {
     )
 }
 
+/// Read-only lookup of `va`'s small-page entry: `dirs` are its entry offsets from the root down
+/// (the last one the small half of a dual PD0 entry), `child` a directory entry's table.
+/// Returns `(levels resolved, last entry read, PD0 big half)`; the PD0 big half is read only
+/// when the walk stops at the small half, and is 0 otherwise.
+pub fn walk_4k(
+    dirs: &[u64],
+    root: u64,
+    va: u64,
+    rd: impl Fn(u64) -> u64,
+    child: impl Fn(u64) -> Option<u64>,
+) -> (u32, u64, u64) {
+    let mut t = root;
+    for (i, &off) in dirs.iter().enumerate() {
+        let e = rd(t + off);
+        match child(e) {
+            Some(c) => t = c,
+            None if i + 1 == dirs.len() => return (i as u32, e, rd(t + off - 8)),
+            None => return (i as u32, e, 0),
+        }
+    }
+    (dirs.len() as u32, rd(t + ((va >> 12) & 0x1ff) * 8), 0)
+}
+
+/// Video memory holding an MMU version 3 page tree, as [`v3_set_4k`] reads, writes and grows it.
+pub trait V3Tables {
+    fn rd64(&self, pa: u64) -> u64;
+    fn wr64(&mut self, pa: u64, v: u64);
+    /// A zeroed 4 KiB table; `None` when there is no room.
+    fn alloc_table(&mut self) -> Option<u64>;
+}
+
+/// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
+/// PD2 (46:38), PD1 (37:29), and the small-page half of its PD0 dual entry (28:21).
+pub const fn v3_dirs(va: u64) -> [u64; 5] {
+    [
+        ((va >> 56) & 1) * 8,
+        ((va >> 47) & 0x1ff) * 8,
+        ((va >> 38) & 0x1ff) * 8,
+        ((va >> 29) & 0x1ff) * 8,
+        ((va >> 21) & 0xff) * 16 + 8,
+    ]
+}
+
+/// The version 3 4 KiB PTE for the attributes a version 2 range map takes: NVIDIA's kernel-side PTE
+/// (`mmu_v3::make_rm_pte`), with the uncached PCF bit controlled explicitly by `volatile`.
+pub const fn v3_range_pte(pa: u64, sys: bool, kind: u8, read_only: bool, volatile: bool) -> u64 {
+    // NV_MMU_VER3_PTE_PCF bit 0 (PTE bit 3): uncached. `make_rm_pte` defaults sysmem to uncached,
+    // so clear bit 3 when a cacheable sysmem mapping (`volatile == false`) is requested.
+    let base = crate::uvm::mmu_v3::make_rm_pte(pa, sys, kind, false, read_only);
+    if volatile {
+        base | (1 << 3)
+    } else {
+        base & !(1 << 3)
+    }
+}
+
+/// Splits a sparse MMU v3 PDE at `(t_pa, off)` (at directory level `depth`: 0=PD4..4=PD0) into a
+/// freshly allocated 4 KiB child table pre-filled with sparse entries for the child level.
+fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize) -> Option<u64> {
+    use crate::uvm::mmu_v3;
+    let child = t.alloc_table()?;
+    let fill = if depth == 4 {
+        mmu_v3::make_sparse_pte()
+    } else {
+        mmu_v3::make_sparse_single_pde(false)
+    };
+    for idx in 0..512u64 {
+        t.wr64(child + idx * 8, fill);
+    }
+    if depth == 4 {
+        // Clear the 64 KiB big-page half of the PD0 dual entry before pointing the small half at
+        // the new 4 KiB page table.
+        t.wr64(t_pa + off - 8, 0);
+    }
+    t.wr64(
+        t_pa + off,
+        mmu_v3::make_single_pde(Some((child, true)), false),
+    );
+    Some(child)
+}
+
+/// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(page index, old entry)`.
+/// `create`: make each missing directory and page table (splitting sparse PDEs into sparse-filled
+/// child tables so sibling pages stay sparse); otherwise pages without a page table are skipped.
+/// An entry that is a leaf PTE above the page table is never replaced. `Err` carries the pages already set.
+pub fn v3_set_4k<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    create: bool,
+    mut entry: impl FnMut(u64, u64) -> u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let mut pt_for = (u64::MAX, None);
+    for i in 0..n {
+        let cur = va + (i << 12);
+        if cur >> 21 != pt_for.0 {
+            let mut table = Some(root);
+            for (depth, off) in v3_dirs(cur).into_iter().enumerate() {
+                let Some(t_pa) = table else { break };
+                let e = t.rd64(t_pa + off);
+                table = match mmu_v3::pde_child(e) {
+                    Some(child) => Some(child),
+                    None if e & mmu_v3::PTE_VALID_TRUE != 0 && create => return Err(i),
+                    None if !create => None,
+                    None if mmu_v3::is_sparse_single_pde(e) => {
+                        Some(v3_split_sparse_pde(t, t_pa, off, depth).ok_or(i)?)
+                    }
+                    None => {
+                        let child = t.alloc_table().ok_or(i)?;
+                        t.wr64(
+                            t_pa + off,
+                            mmu_v3::make_single_pde(Some((child, true)), false),
+                        );
+                        Some(child)
+                    }
+                };
+            }
+            pt_for = (cur >> 21, table);
+        }
+        if let Some(pt) = pt_for.1 {
+            let a = pt + ((cur >> 12) & 0x1ff) * 8;
+            let old = t.rd64(a);
+            t.wr64(a, entry(i, old));
+        }
+    }
+    Ok(())
+}
+
+/// Ensures the directory at `target_depth` (3 = PD1, 4 = PD0) exists for `va`.
+/// Returns `Ok(Some(dir_pa))` on success, `Ok(None)` when an ancestor is already sparse or a valid
+/// leaf PTE (nothing to populate), or `Err(())` when table allocation fails.
+fn v3_ensure_dir<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    target_depth: usize,
+) -> core::result::Result<Option<u64>, ()> {
+    use crate::uvm::mmu_v3;
+    let dirs = v3_dirs(va);
+    let mut table = root;
+    for &off in &dirs[..target_depth] {
+        let e = t.rd64(table + off);
+        if let Some(child) = mmu_v3::pde_child(e) {
+            table = child;
+        } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
+            return Ok(None);
+        } else {
+            let child = t.alloc_table().ok_or(())?;
+            t.wr64(
+                table + off,
+                mmu_v3::make_single_pde(Some((child, true)), false),
+            );
+            table = child;
+        }
+    }
+    Ok(Some(table))
+}
+
+/// Marks all unmapped entries in `[va, va + pages_n * 4 KiB)` as MMU v3 sparse, using 512 MiB PD1
+/// and 2 MiB PD0 sparse PDEs wherever aligned so multi-gigabyte sparse pools allocate O(1) tables.
+pub fn v3_sparsify<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    pages_n: u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let sparse_pde = mmu_v3::make_sparse_single_pde(false);
+    let sparse_pte = mmu_v3::make_sparse_pte();
+    let mut done = 0u64;
+    while done < pages_n {
+        let cur = va + (done << 12);
+        let rem = pages_n - done;
+
+        // Fast path 1: 512 MiB aligned PD1 sparse entry.
+        if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
+            match v3_ensure_dir(t, root, cur, 3).map_err(|_| done)? {
+                None => {
+                    done += 1 << 17;
+                    continue;
+                }
+                Some(pd1) => {
+                    let off = v3_dirs(cur)[3];
+                    let e = t.rd64(pd1 + off);
+                    if e == 0 {
+                        t.wr64(pd1 + off, sparse_pde);
+                        done += 1 << 17;
+                        continue;
+                    } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
+                        done += 1 << 17;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: 2 MiB aligned PD0 sparse dual entry.
+        let pd0 = match v3_ensure_dir(t, root, cur, 4).map_err(|_| done)? {
+            Some(p) => p,
+            None => {
+                // Ancestor PD1 (or higher) is already sparse or a valid leaf PTE.
+                let pd1_rem = (0x2000_0000 - (cur & 0x1fff_ffff)) >> 12;
+                done += rem.min(pd1_rem);
+                continue;
+            }
+        };
+        let slot_off = ((cur >> 21) & 0xff) * 16;
+        let big = t.rd64(pd0 + slot_off);
+        let small = t.rd64(pd0 + slot_off + 8);
+        if (cur & 0x1f_ffff) == 0 && rem >= 512 {
+            if big == 0 && small == 0 {
+                t.wr64(pd0 + slot_off, sparse_pde);
+                t.wr64(pd0 + slot_off + 8, sparse_pde);
+                done += 512;
+                continue;
+            } else if mmu_v3::is_sparse_single_pde(small)
+                && (big == 0 || mmu_v3::is_sparse_single_pde(big))
+            {
+                done += 512;
+                continue;
+            }
+        }
+
+        let pt_idx = (cur >> 12) & 0x1ff;
+        let chunk = rem.min(512 - pt_idx);
+        if (mmu_v3::is_sparse_single_pde(small) && (big == 0 || mmu_v3::is_sparse_single_pde(big)))
+            || (big & mmu_v3::PTE_VALID_TRUE) != 0
+        {
+            done += chunk;
+            continue;
+        }
+        v3_set_4k(t, root, cur, chunk, true, |_, old| {
+            if old == 0 {
+                sparse_pte
+            } else {
+                old
+            }
+        })
+        .map_err(|k| done + k)?;
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Clears all sparse and valid entries in `[va, va + pages_n * 4 KiB)` back to `0` (`INVALID`).
+/// Whole 512 MiB / 2 MiB sparse PDEs are cleared without allocating; partial clears split cleanly.
+pub fn v3_unsparsify<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    pages_n: u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let mut done = 0u64;
+    while done < pages_n {
+        let cur = va + (done << 12);
+        let rem = pages_n - done;
+        let dirs = v3_dirs(cur);
+        let pd1_rem = (0x2000_0000 - (cur & 0x1fff_ffff)) >> 12;
+
+        // Walk PD4 -> PD3 -> PD2 without allocating.
+        let mut table = Some(root);
+        for &off in &dirs[..3] {
+            let Some(t_pa) = table else { break };
+            table = mmu_v3::pde_child(t.rd64(t_pa + off));
+        }
+        let Some(pd1) = table else {
+            done += rem.min(pd1_rem);
+            continue;
+        };
+
+        let pd1_off = dirs[3];
+        let mut pd1_e = t.rd64(pd1 + pd1_off);
+        if pd1_e == 0 {
+            done += rem.min(pd1_rem);
+            continue;
+        }
+        if mmu_v3::is_sparse_single_pde(pd1_e) {
+            if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
+                t.wr64(pd1 + pd1_off, 0);
+                done += 1 << 17;
+                continue;
+            }
+            v3_split_sparse_pde(t, pd1, pd1_off, 3).ok_or(done)?;
+            pd1_e = t.rd64(pd1 + pd1_off);
+        }
+        let Some(pd0) = mmu_v3::pde_child(pd1_e) else {
+            done += rem.min(pd1_rem);
+            continue;
+        };
+
+        let slot_off = ((cur >> 21) & 0xff) * 16;
+        let pt_idx = (cur >> 12) & 0x1ff;
+        let step = rem.min(512 - pt_idx);
+        let big = t.rd64(pd0 + slot_off);
+        let small = t.rd64(pd0 + slot_off + 8);
+        if mmu_v3::is_sparse_single_pde(small) || (small == 0 && mmu_v3::is_sparse_single_pde(big))
+        {
+            if (cur & 0x1f_ffff) == 0 && step == 512 {
+                t.wr64(pd0 + slot_off, 0);
+                t.wr64(pd0 + slot_off + 8, 0);
+            } else {
+                let pt = v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?;
+                for idx in pt_idx..pt_idx + step {
+                    t.wr64(pt + idx * 8, 0);
+                }
+            }
+            done += step;
+            continue;
+        }
+        if let Some(pt) = mmu_v3::pde_child(small) {
+            for idx in pt_idx..pt_idx + step {
+                t.wr64(pt + idx * 8, 0);
+            }
+        }
+        done += step;
+    }
+    Ok(())
+}
+
 // ---- boot RPC payloads ----
 
 /// `GspSystemInfo` (580.178.04: 0x3a8 bytes).
@@ -2815,6 +3251,9 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
+pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -2840,16 +3279,22 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
     write_registry_entries(out, &REGISTRY)
 }
 
-/// Encodes [`REGISTRY`] plus opt-in/default feature-unlock keys (`EnableResizableBar`,
+/// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
 /// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
+///
+/// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
+/// with every other module parameter (`os_registry_init` -> `RmPackageRegistry`); GSP-RM reads it before it reports
+/// Xids through `EVENT_OS_ERROR_LOG` (see [`crate::gpu::gsp_xid`]).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
+    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
     let mut n = 0usize;
     for &(name, val) in REGISTRY.iter() {
         entries[n] = (name, val);
         n += 1;
     }
+    entries[n] = LOGON_RC;
+    n += 1;
     if opts.enable_resizable_bar {
         entries[n] = (b"EnableResizableBar\0", 1);
         n += 1;
@@ -2936,6 +3381,13 @@ pub mod static_info {
     /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
     /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
     pub const IS_MOBILE: usize = 0x674;
+    /// `bIsGc6Rtd3Allowed`, `bIsGcOffRtd3Allowed` and `bIsGcoffLegacyAllowed`. [D] 580.196.07 `_nv041376rm`
+    /// (`_kgspInitGpuProperties` inlined, 0x716d5e..0x716da6) stores `+0x675` in GPU+0x94e
+    /// (`PDB_PROP_GPU_RTD3_GC6_SUPPORTED`), `+0x677` in GPU+0x959 (`_RTD3_GCOFF_SUPPORTED`) and `+0x678` in GPU+0x958
+    /// (`_LEGACY_GCOFF_SUPPORTED`); `rm_get_power_info` tests +0x94e and the halfword at +0x958.
+    pub const GC6_RTD3: usize = 0x675;
+    pub const GCOFF_RTD3: usize = 0x677;
+    pub const GCOFF_LEGACY: usize = 0x678;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -2965,6 +3417,29 @@ pub struct StaticInfo {
     pub is_tesla: bool,
     /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
     pub is_mobile: bool,
+    /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
+    pub gcx: GcxSupport,
+}
+
+/// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
+/// in its static config. All false when not known (no GSP-RM static config).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcxSupport {
+    pub gc6_rtd3: bool,
+    pub gcoff_rtd3: bool,
+    pub gcoff_legacy: bool,
+}
+
+impl GcxSupport {
+    /// `RmGetGpuGcxSupport(pGpu, NV_TRUE)`: the "Video Memory Self Refresh" line of `/proc/.../power`.
+    pub const fn gc6(self) -> bool {
+        self.gc6_rtd3
+    }
+
+    /// `RmGetGpuGcxSupport(pGpu, NV_FALSE)`: the "Video Memory Off" line, GC-OFF by RTD3 or the legacy path.
+    pub const fn gcoff(self) -> bool {
+        self.gcoff_rtd3 || self.gcoff_legacy
+    }
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -3029,6 +3504,11 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
         is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -3208,6 +3688,136 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`, 1 B: `NvBool bNotifyEachChannelInTSG`).
+pub const CMD_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xa06f_0108;
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` (`0xa06f_0113`, 4 B: `NvU32 contextId`).
+pub const CMD_CHANNEL_GET_CONTEXT_ID: u32 = 0xa06f_0113;
+/// `sizeof(NvNotification)` (`nvgputypes.h:57-64`).
+pub const NV_NOTIFICATION_BYTES: usize = 16;
+/// `ROBUST_CHANNEL_GR_EXCEPTION` (`nverror.h:37`), written to `info32` by `SET_ERROR_NOTIFIER`.
+pub const ROBUST_CHANNEL_GR_EXCEPTION: u32 = 13;
+/// `notifierStatus` (`0xffff`) written by `krcErrorSetNotifier_IMPL`.
+pub const ERROR_NOTIFIER_STATUS: u16 = 0xffff;
+
+/// Encodes a 16-byte `NvNotification` record matching stock `notifyFillNvNotification`
+/// (`method_notification.c:154-186` in 580.178.04 & 620.73.04):
+/// - `+0..+4`: `timeStamp.nanoseconds[0]` = high 32 bits of `time_ns`
+/// - `+4..+8`: `timeStamp.nanoseconds[1]` = low 32 bits of `time_ns`
+/// - `+8..+12`: `info32`
+/// - `+12..+14`: `info16`
+/// - `+14..+16`: `status` (callers must write bytes `0..14` before `14..16` with a release fence).
+pub const fn encode_nv_notification(
+    time_ns: u64,
+    info32: u32,
+    info16: u16,
+    status: u16,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    let hi = (time_ns >> 32) as u32;
+    let lo = time_ns as u32;
+    [
+        hi as u8,
+        (hi >> 8) as u8,
+        (hi >> 16) as u8,
+        (hi >> 24) as u8,
+        lo as u8,
+        (lo >> 8) as u8,
+        (lo >> 16) as u8,
+        (lo >> 24) as u8,
+        info32 as u8,
+        (info32 >> 8) as u8,
+        (info32 >> 16) as u8,
+        (info32 >> 24) as u8,
+        info16 as u8,
+        (info16 >> 8) as u8,
+        status as u8,
+        (status >> 8) as u8,
+    ]
+}
+
+/// Formats slot 0 of a channel's error notifier for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`
+/// (`ROBUST_CHANNEL_GR_EXCEPTION`, `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`).
+pub const fn error_notifier_record(
+    time_ns: u64,
+    engine_nv2080: u32,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    encode_nv_notification(
+        time_ns,
+        ROBUST_CHANNEL_GR_EXCEPTION,
+        engine_nv2080 as u16,
+        ERROR_NOTIFIER_STATUS,
+    )
+}
+
+/// Returns `(prefix_len, tail_len)` for writing a 16-byte `NvNotification` at `addr` so that
+/// `status` (`+14..+16`) is never published before `info16` (`+12..+14`): 4-byte-aligned addresses
+/// publish `info16 + status` together (`12 + 4`), while unaligned addresses write `info16` in the
+/// 14-byte prefix and `status` in the 2-byte tail (`14 + 2`).
+pub const fn notifier_prefix_tail(addr: u64) -> (usize, usize) {
+    if addr.is_multiple_of(4) {
+        (12, 4)
+    } else {
+        (14, 2)
+    }
+}
+
+/// Writes `bytes` to VRAM starting at `addr` using checked 4-byte-aligned `rd32`/`wr32` accesses.
+/// Returns the last written 4-byte-aligned address when `bytes` is non-empty.
+pub fn write_vram_bytes<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    bytes: &[u8],
+) -> core::result::Result<Option<u64>, E> {
+    let mut cur = addr;
+    let mut pos = 0usize;
+    let mut last_word = None;
+    while pos < bytes.len() {
+        let word_addr = cur & !3;
+        let byte_in_word = (cur & 3) as usize;
+        let take = (4 - byte_in_word).min(bytes.len() - pos);
+        let word = if take == 4 {
+            crate::le::idx::u32(bytes, pos)
+        } else {
+            let mut buf = [0u8; 4];
+            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr)?);
+            crate::le::idx::copy(
+                &mut buf[byte_in_word..byte_in_word + take],
+                &bytes[pos..pos + take],
+            );
+            crate::le::idx::u32(&buf, 0)
+        };
+        wr32(word_addr, word)?;
+        last_word = Some(word_addr);
+        cur = cur.saturating_add(take as u64);
+        pos += take;
+    }
+    Ok(last_word)
+}
+
+/// Writes a 16-byte `NvNotification` record to VRAM at `addr` (aligned or unaligned) using
+/// checked 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status`
+/// with a release fence and performing a same-device readback of the final written word so
+/// posted PCI writes are drained before reporting success.
+pub fn write_vram_notification_ordered<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    rec: &[u8; NV_NOTIFICATION_BYTES],
+) -> core::result::Result<(), E> {
+    let (prefix_len, _) = notifier_prefix_tail(addr);
+    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len])?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    if let Some(last_word) = write_vram_bytes(
+        &mut rd32,
+        &mut wr32,
+        addr + prefix_len as u64,
+        &rec[prefix_len..],
+    )? {
+        let _ = rd32(last_word)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3298,6 +3908,90 @@ mod tests {
     }
 
     #[test]
+    fn xal_fb_flush_wait_matches_gh100_token_and_bus_loss_rules() {
+        // Bit 31 clear = idle -> immediate completion.
+        assert!(xal_uflush_completed(500, 490));
+        // Bit 31 set, distance <= 140 -> still busy.
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 500));
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 360));
+        // Bit 31 set, completed advanced past start (unsigned wrap > 140) -> completed.
+        assert!(xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 501));
+        assert!(xal_uflush_completed(
+            XAL_UFLUSH_TOKEN_MASK,
+            XAL_UFLUSH_STATUS_BUSY
+        ));
+        // Bus loss (0xffff_ffff) is never treated as completed.
+        assert!(!xal_uflush_completed(500, u32::MAX));
+        assert!(!xal_fb_flush_wait(u32::MAX, || 0, || 0, || {}));
+        assert!(!xal_fb_flush_wait(500, || u32::MAX, || 0, || {}));
+        let mut step = 0u32;
+        let ok = xal_fb_flush_wait(
+            500,
+            || {
+                step += 1;
+                if step < 3 {
+                    XAL_UFLUSH_STATUS_BUSY | 495
+                } else {
+                    XAL_UFLUSH_STATUS_BUSY | 501
+                }
+            },
+            || 0,
+            || {},
+        );
+        assert!(ok);
+        assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn sysmembar_flush_selection_matches_stock_580_per_chip() {
+        use crate::gpu::chip_arch::BootId;
+        let id = |arch: u32, imp: u32| BootId::decode(0, (arch << 24) | (imp << 20));
+        // Turing, Ampere, Ada -> LegacyUflush (0x70000)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x16, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x17, 0x0)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x19, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        // GH100, GB100, GB102 -> GspControl (0x2080_0a70)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x18, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x2)),
+            SysmembarFlush::GspControl
+        );
+        // GB10B, GB110, GB112, GB20x, GB20B -> XalUflush (0x10f800/0x10f804)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x6)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0x2)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+    }
+
+    #[test]
     fn ga100_uses_the_turing_falcon_path() {
         use GspFirmwareChipFamily::*;
         for (f, tu) in [
@@ -3322,8 +4016,8 @@ mod tests {
             (Ga10x, true),
             (Ad10x, true),
             (Null, true),
-            (Gh100, true),
-            (Gb10x, true),
+            (Gh100, false),
+            (Gb10x, false),
             (Gb20x, true),
             (Gb10y, true),
             (Gb20y, true),
@@ -3335,8 +4029,15 @@ mod tests {
     #[test]
     fn display_fused_off_reads_no_fuse_on_ga100() {
         use GspFirmwareChipFamily::*;
-        // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
-        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        // stock gpuFuseSupportsDisplay_d69453: GA100, GH100, GB10x read no fuse and have no display
+        for f in [Ga100, Gh100, Gb10x] {
+            assert!(
+                display_fused_off(f, |r| panic!("{f:?} read {r:#x}")),
+                "{f:?}"
+            );
+        }
+        // stock gpuFuseSupportsDisplay_e661f0: GB20B/GB20C (Gb20y) read no fuse and always have display
+        assert!(!display_fused_off(Gb20y, |r| panic!("Gb20y read {r:#x}")));
         let fuse = |reg: u32, v: u32| {
             move |r: u32| {
                 assert_eq!(r, reg);
@@ -3347,7 +4048,7 @@ mod tests {
         assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
         assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
         assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
-        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
+        for f in [Ga10x, Ad10x, Gb20x, Gb10y] {
             assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
             // a PRI error with bit 0 set is not fused off
@@ -4292,14 +4993,15 @@ mod tests {
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
         assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
-        assert_eq!(rd32(&full, 4).unwrap(), 9);
+        assert_eq!(rd32(&full, 4).unwrap(), 10);
         assert!(full_len <= 512);
 
         // Decode every entry and confirm names + DWORD values match.
         let mut found_ecc = false;
         let mut found_p2p = false;
         let mut found_prof = false;
-        for i in 0..9usize {
+        let mut found_logon_rc = false;
+        for i in 0..10usize {
             let e = 8 + i * 16;
             let name_off = rd32(&full, e).unwrap() as usize;
             let ty = rd8(&full, e + 4).unwrap();
@@ -4321,9 +5023,12 @@ mod tests {
             } else if name == b"RMRestrictProfilingToAdminUsers" {
                 assert_eq!(val, 0);
                 found_prof = true;
+            } else if name == b"RmLogonRC" {
+                assert_eq!(val, 1);
+                found_logon_rc = true;
             }
         }
-        assert!(found_ecc && found_p2p && found_prof);
+        assert!(found_ecc && found_p2p && found_prof && found_logon_rc);
 
         // Buffer smaller than encoded size fails cleanly with Truncated.
         let mut small = [0u8; 64];
@@ -7006,6 +7711,315 @@ mod tests {
         }
     }
 
+    /// A range the chunk log cannot name must not retire the channel.
+    #[test]
+    fn oversized_scrub_submit_does_not_retire() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn submit_range(").unwrap().1;
+        let before_chunks = body.split_once("let chunks").unwrap().0;
+        assert!(before_chunks.contains("bytes > max_bytes"));
+        assert!(!before_chunks.contains("retire"));
+    }
+
+    /// Byte offset of each needle in `body`, in order. Panics on a missing one.
+    fn glue_offsets<const N: usize>(body: &str, needles: [&str; N]) -> [usize; N] {
+        needles.map(|n| body.find(n).unwrap_or_else(|| panic!("missing {n}")))
+    }
+
+    /// The first arm of a load: a fresh `Ga10xGpu` over a table that is still armed
+    /// stops first; then parked frees are zeroed, the CE comes up, the gpu is armed, and
+    /// only then is the heap zero queued. A failed arm or zero disarms.
+    #[test]
+    fn client_heap_scrub_order() {
+        let src = include_str!("../../kernel/ga10x.rs");
+        let body = src
+            .split_once("fn start_client_heap_scrub(")
+            .unwrap()
+            .1
+            .split_once("\n}\n")
+            .unwrap()
+            .0;
+        let at = glue_offsets(
+            body,
+            [
+                "ga10x_scrub::is_fresh(g)",
+                "boot_dropped_spans(gpu_id, g)",
+                "ga10x_scrub::activate(g)",
+                "ga10x_arm_scrub(gpu_id)",
+                "boot_zero_heap(gpu_id, g, base, last)",
+            ],
+        );
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let tail = &body[at[4]..];
+        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+    }
+
+    /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.
+    fn glue_fn<'a>(src: &'a str, open: &str) -> &'a str {
+        let body = src.split_once(open).unwrap().1;
+        body.split_once("\n}\n").unwrap().0
+    }
+
+    /// The needles appear in order and the one at `live` is not commented out.
+    fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
+        let at = glue_offsets(body, needles);
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+        let line = body[..at[live]].rsplit_once('\n').unwrap().1;
+        assert!(!line.contains("//"), "{} is commented out", needles[live]);
+    }
+
+    /// PCI remove ends the `Ga10xGpu`, then forgets this load's heap zero before the
+    /// gpu leaves the node, so a card bound again at the BDF zeros its heap again.
+    #[test]
+    fn gpu_remove_forgets_heap_zero() {
+        let body = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn nv_rs_rmapi_gpu_remove(",
+        );
+        assert_glue_order(
+            body,
+            [
+                "ga10x::end(gpu_id, true)",
+                "memory.forget_heap_zeroed(gpu_id)",
+                "gpus.remove(gpu_id)",
+            ],
+            1,
+        );
+    }
+
+    /// PM suspend (system, hibernate, runtime) ends the `Ga10xGpu`, then forgets the heap
+    /// zero under the same node lock, so the resume boot zeros the heap again. Another OS
+    /// or a D3cold may have changed VRAM in between.
+    #[test]
+    fn pm_suspend_forgets_heap_zero() {
+        let body = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_suspend_cleanup(",
+        );
+        assert_glue_order(
+            body,
+            [
+                "NodeLockGuard::acquire()",
+                "ga10x::end(gpu_id, removing)",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+                "teardown_gsp_rm(gpu_id)",
+            ],
+            2,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/rmapi_node.rs"),
+            "fn ga10x_forget_heap_zeroed(",
+        );
+        assert_glue_order(
+            helper,
+            ["node_ptr.is_null()", "memory.forget_heap_zeroed(gpu_id)"],
+            1,
+        );
+    }
+
+    /// A Nested suspend skips `nv_rs_gpu_pm_suspend_cleanup`, so it forgets the heap zero
+    /// itself. Otherwise an open that boots the GPU while it is still marked suspended (after
+    /// a failed resume) keeps its zero through the next hibernate.
+    #[test]
+    fn pm_nested_suspend_forgets_heap_zero() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        let suspend = pci
+            .split_once("nv_rs_pm_do_suspend(")
+            .unwrap()
+            .1
+            .split_once("nv_rs_pm_do_resume(")
+            .unwrap()
+            .0;
+        assert_glue_order(
+            suspend,
+            [
+                "if (decision == 0) {",
+                "nv_rs_gpu_pm_forget_heap_zero(gpu_id);",
+            ],
+            1,
+        );
+        let skipped = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(",
+        );
+        assert_glue_order(
+            skipped,
+            [
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+            ],
+            1,
+        );
+        let helper = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_forget_heap_zero(",
+        );
+        assert_glue_order(
+            helper,
+            [
+                "NodeLockGuard::acquire()",
+                "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
+            ],
+            1,
+        );
+    }
+
+    /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
+    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
+    /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
+    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
+    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
+    /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
+    ///
+    /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
+    /// The only allowed calls are the balanced pairs in `ALLOWED`. The GV11B platform
+    /// driver's `pm_runtime_put_sync` (its test stub and the unbind put of probe's
+    /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
+    #[test]
+    fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
+        const CALLS: [&str; 10] = [
+            "pm_runtime_allow(",
+            "pm_runtime_put(",
+            "pm_runtime_put_sync(",
+            "pm_runtime_put_autosuspend(",
+            "pm_runtime_put_sync_autosuspend(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_idle(",
+            "pm_runtime_mark_last_busy(",
+            "pm_runtime_put_noidle(",
+        ];
+        const ALLOWED: [(&str, &str, usize); 3] = [
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
+            (
+                "kernel-open/nvidia/platform_driver.c",
+                "pm_runtime_put_sync(",
+                2,
+            ),
+            (
+                // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("c" | "h" | "rs")
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        walk(&root.join("kernel-open"), &mut files);
+        walk(&root.join("src/nvidia/kernel"), &mut files);
+        assert!(files.len() >= 120, "scanned only {} files", files.len());
+        let mut seen = 0;
+        for path in &files {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            let bytes = std::fs::read(path).unwrap();
+            let text = std::string::String::from_utf8_lossy(&bytes);
+            for call in CALLS {
+                let n = text.matches(call).count();
+                let allowed = ALLOWED
+                    .iter()
+                    .find(|(f, c, _)| *f == rel && *c == call)
+                    .map_or(0, |a| a.2);
+                assert_eq!(n, allowed, "{rel} calls {call} {n} times");
+                if allowed != 0 {
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, ALLOWED.len());
+        let adapter = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        let platform = include_str!("../../../../kernel-open/nvidia/platform_driver.c");
+        assert!(platform.contains("pm_runtime_resume_and_get(dev)"));
+        assert!(platform.contains("if (g->pm_active) {\n        pm_runtime_put_sync(dev);"));
+        let power = glue_fn(adapter, "int nv_rs_pci_power_get(");
+        assert!(power.contains("pm_runtime_put_noidle(dev);"));
+        let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
+        assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
+        let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
+        assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
+        assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
+    }
+
+    /// The poll itself drains. A drain only above `poll_sleep` does not count.
+    #[test]
+    fn wait_seq_drains_msgq_inside_the_poll() {
+        let src = include_str!("../../kernel/ga10x_scrub.rs");
+        let body = src.split_once("fn wait_seq(").unwrap().1;
+        let after_poll = body.split_once("poll_sleep").unwrap().1;
+        let poll_closure = after_poll.split_once("}) {").unwrap().0;
+        assert!(poll_closure.contains("drain_gsp_msgq"));
+    }
+
+    /// A missing semaphore read is `None`, not seq 0. The next method's doc is not part of this one.
+    #[test]
+    fn video_scrub_sample_default_is_not_zero() {
+        let src = include_str!("../rmapi/channel.rs");
+        let body = src.split_once("fn video_scrub_sample").unwrap().1;
+        let method = body.split_once("\n    ///").unwrap().0;
+        assert!(method.contains("None"));
+        assert!(!method.contains("video_scrub_done"));
+        assert!(!method.contains("Some(0)"));
+    }
+
+    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    #[test]
+    fn modeset_fallback_frames_are_zeroed() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
+        let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
+        let fallback = fallback.split_once("Err(").unwrap().0;
+        assert!(fallback.contains("zero_granted_video"));
+        assert!(fallback.contains(".is_err()"));
+        assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
+        assert!(fallback.contains("return -12; // -ENOMEM"));
+        let zero_pos = alloc.find("zero_granted_video").unwrap();
+        let insert_pos = alloc
+            .find(".insert(nv_rs_core::rmapi::memory::Object")
+            .unwrap();
+        assert!(
+            zero_pos < insert_pos,
+            "zero_granted_video must run before publishing the modeset allocation"
+        );
+        let channel = include_str!("../rmapi/channel.rs");
+        let zero = channel.split_once("pub fn zero_granted_video").unwrap().1;
+        let zero = zero.split_once("\n}\n").unwrap().0;
+        assert!(zero.contains("scrub_video_memory_for_kind"));
+    }
+
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    #[test]
+    fn modeset_free_releases_only_unreferenced_video() {
+        let src = include_str!("../../kernel/rmapi_node.rs");
+        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let free = free.split_once("\n}\n").unwrap().0;
+        assert!(free.contains("channel::release_video_if_unreferenced("));
+        assert!(!free.contains("release_video_final"));
+    }
+
     #[test]
     fn disp_low_engine_idx_resolves_r580_and_gmcapi_r620() {
         assert_eq!(MC_ENGINE_IDX_DISP, 0x02);
@@ -7102,5 +8116,338 @@ mod tests {
         let events_src = include_str!("../../kernel/ga10x_events.rs");
         assert!(events_src.contains("fw::intr_kernel_table_param_size("));
         assert!(events_src.contains("fw::resolve_disp_stall_vector("));
+    }
+
+    #[test]
+    fn walk_4k_names_the_level_a_lookup_stops_at() {
+        let va = 0x1_200a_0000u64;
+        let pte_at = 0x4000 + ((va >> 12) & 0x1ff) * 8;
+        let dirs = [0x8u64, 0x10, 0x18];
+        // in this fake a directory entry is `child << 4 | 1`
+        let child = |e: u64| if e & 1 != 0 { Some(e >> 4) } else { None };
+        let full = [
+            (0x1008, 0x2000 << 4 | 1),
+            (0x2010, 0x3000 << 4 | 1),
+            (0x3018, 0x4000 << 4 | 1),
+            (0x3010, 0x77),
+            (pte_at, 0xabcd),
+        ];
+        let rd = |m: &[(u64, u64)], a: u64| m.iter().find(|e| e.0 == a).map_or(0, |e| e.1);
+        assert_eq!(
+            walk_4k(&dirs, 0x1000, va, |a| rd(&full, a), child),
+            (3, 0xabcd, 0)
+        );
+        // the small half of the last directory is empty: its big half (8 bytes before) comes back
+        let no_small = [full[0], full[1], full[3]];
+        assert_eq!(
+            walk_4k(&dirs, 0x1000, va, |a| rd(&no_small, a), child),
+            (2, 0, 0x77)
+        );
+        // nothing under the root
+        assert_eq!(
+            walk_4k(&dirs, 0x5000, va, |a| rd(&full, a), child),
+            (0, 0, 0)
+        );
+    }
+
+    /// Video memory as 8-byte words; tables come from 0x10_0000 up, `room` of them.
+    struct FakeVram {
+        words: std::collections::BTreeMap<u64, u64>,
+        next: u64,
+        room: u32,
+    }
+
+    impl V3Tables for FakeVram {
+        fn rd64(&self, pa: u64) -> u64 {
+            self.words.get(&pa).copied().unwrap_or(0)
+        }
+        fn wr64(&mut self, pa: u64, v: u64) {
+            self.words.insert(pa, v);
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            self.room = self.room.checked_sub(1)?;
+            self.next += 0x1000;
+            Some(self.next)
+        }
+    }
+
+    #[test]
+    fn v3_set_4k_maps_the_whole_range_where_the_v3_walk_reads_it() {
+        use crate::uvm::mmu_v3;
+        let pde = |pa| mmu_v3::make_single_pde(Some((pa, true)), false);
+        // a kernel space as `vas_server_pdes` builds it: PD4[0] -> PD3[0] -> PD2[0] -> PD1[8] -> GSP-RM's PD0
+        let (root, pd3, pd2, pd1, gsp_pd0) =
+            (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64, 0x5000u64);
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 64,
+        };
+        for (a, v) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1 + 8 * 8, gsp_pd0)] {
+            f.wr64(a, pde(v));
+        }
+        // HW-CODEC5: hMem 0x80000012 at 0x120080000, 0x30000 bytes; the GPFIFO at 0x1200a0000
+        let (va, n) = (0x1_2008_0000u64, 0x30u64);
+        let pte = |i: u64| v3_range_pte(0x7000_0000 + (i << 12), true, 0, false, true);
+        assert_eq!(
+            pte(0),
+            0x7000_0000 | 0x8d,
+            "sysmem: coherent, uncached, access counters off"
+        );
+        assert_eq!(v3_range_pte(0x4000, false, 6, false, false), 0x4681);
+        assert_eq!(v3_range_pte(0x4000, false, 6, true, true), 0x4000 | 0x6e9);
+        // Cacheable sysmem (`volatile == false`) must clear bit 3 (PCF uncached).
+        assert_eq!(v3_range_pte(0x4000, true, 0, false, false), 0x4085);
+        assert_eq!(v3_range_pte(0x4000, true, 0, false, true), 0x408d);
+        v3_set_4k(&mut f, root, va, n, true, |i, _| pte(i)).unwrap();
+        let walk = |f: &FakeVram, va: u64| {
+            walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
+        };
+        for i in [0, 0x20, n - 1] {
+            assert_eq!(walk(&f, va + (i << 12)), (5, pte(i), 0), "page {i:#x}");
+        }
+        assert_eq!(walk(&f, va + (n << 12)).1, 0, "past the end");
+        assert_eq!(walk(&f, va - 0x1000).1, 0, "before the start");
+        assert_eq!(f.rd64(pd1 + 8 * 8), pde(gsp_pd0), "GSP-RM's PD0 stays");
+        assert_eq!(f.rd64(pd1 + 9 * 8) & mmu_v3::PDE_ADDRESS, 0x10_1000);
+
+        // across a 2 MiB boundary inside one PD0, then across a 512 MiB one
+        let mid = 0x1_201f_e000u64;
+        let far = 0x1_3fff_e000u64;
+        for at in [mid, far] {
+            v3_set_4k(&mut f, root, at, 4, true, |i, _| pte(i)).unwrap();
+            for i in 0..4 {
+                assert_eq!(walk(&f, at + (i << 12)), (5, pte(i), 0), "{at:#x} page {i}");
+            }
+        }
+        let every_field = 1 << 56 | 3 << 47 | 5 << 38 | 7 << 29 | 9 << 21 | 0x1f_f000;
+        assert_eq!(v3_dirs(every_field), [8, 3 * 8, 5 * 8, 7 * 8, 9 * 16 + 8]);
+
+        // unmap: entries cleared, nothing made where nothing is mapped
+        v3_set_4k(&mut f, root, va, n, false, |_, _| 0).unwrap();
+        assert_eq!(walk(&f, va + 0x2_0000), (5, 0, 0));
+        let used = f.next;
+        v3_set_4k(&mut f, root, 0x2_0000_0000, 4, false, |_, _| 0).unwrap();
+        assert_eq!(f.next, used);
+
+        // sparse fill keeps mapped pages
+        v3_set_4k(&mut f, root, far, 2, false, |_, _| 0).unwrap();
+        v3_set_4k(&mut f, root, far, 1, true, |_, _| 0x1234_5001).unwrap();
+        v3_set_4k(
+            &mut f,
+            root,
+            far,
+            2,
+            true,
+            |_, old| if old == 0 { 8 } else { old },
+        )
+        .unwrap();
+        assert_eq!(walk(&f, far).1, 0x1234_5001);
+        assert_eq!(walk(&f, far + 0x1000).1, 8);
+
+        // a leaf PTE above the page table is kept, and so are the pages set before it
+        let leaf_va = 0x1_4000_0000u64;
+        f.wr64(pd1 + 10 * 8, 0x8000_0001);
+        assert_eq!(
+            v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |i, _| pte(i)),
+            Err(2)
+        );
+        assert_eq!(f.rd64(pd1 + 10 * 8), 0x8000_0001);
+        assert_eq!(walk(&f, leaf_va - 0x1000).1, pte(1));
+
+        // out of tables: the pages set so far
+        f.room = 0;
+        assert_eq!(
+            v3_set_4k(&mut f, root, 0x1_6000_0000, 1, true, |i, _| pte(i)),
+            Err(0)
+        );
+    }
+
+    #[test]
+    fn v3_sparsify_uses_directory_entries_and_splits_on_map_and_unsparsify() {
+        use crate::uvm::mmu_v3;
+        let root = 0x1000u64;
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 16,
+        };
+        let sparse_pde = mmu_v3::make_sparse_single_pde(false);
+        let sparse_pte = mmu_v3::make_sparse_pte();
+        assert_eq!(sparse_pde, 0x18);
+        assert!(mmu_v3::is_sparse_single_pde(sparse_pde));
+        assert!(!mmu_v3::is_sparse_single_pde(0));
+
+        // 1 GiB aligned sparse reservation (2 * 512 MiB PD1 entries) allocates only PD3+PD2+PD1 = 3 tables.
+        let base = 0x20_0000_0000u64; // 128 GiB, 512 MiB aligned
+        let one_gib_pages = 1u64 << 18;
+        v3_sparsify(&mut f, root, base, one_gib_pages).unwrap();
+        assert_eq!(
+            (f.next - 0x10_0000) / 0x1000,
+            3,
+            "1 GiB sparse reservation must only allocate PD3+PD2+PD1"
+        );
+        let pd1 = mmu_v3::pde_child(
+            f.rd64(mmu_v3::pde_child(f.rd64(mmu_v3::pde_child(f.rd64(root)).unwrap())).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(f.rd64(pd1 + v3_dirs(base)[3]), sparse_pde);
+        assert_eq!(f.rd64(pd1 + v3_dirs(base + 0x2000_0000)[3]), sparse_pde);
+
+        // Mapping 2 pages inside the first 512 MiB splits PD1 -> PD0 -> PT while keeping siblings sparse.
+        let target = base + 0x40_3000;
+        let mapped = v3_range_pte(0x8000_0000, false, 6, false, false);
+        v3_set_4k(&mut f, root, target, 2, true, |i, _| mapped + (i << 12)).unwrap();
+        let walk = |f: &FakeVram, va: u64| {
+            walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
+        };
+        assert_eq!(walk(&f, target), (5, mapped, 0));
+        assert_eq!(walk(&f, target + 0x1000), (5, mapped + 0x1000, 0));
+        assert_eq!(walk(&f, target - 0x1000), (5, sparse_pte, 0));
+        assert_eq!(walk(&f, target + 0x2000), (5, sparse_pte, 0));
+        // Second 512 MiB slot is still a single sparse PD1 entry.
+        assert_eq!(f.rd64(pd1 + v3_dirs(base + 0x2000_0000)[3]), sparse_pde);
+
+        // Partial unsparsify of 1 page in the second 512 MiB splits PD1 -> PD0 -> PT, zeroing only that page.
+        let partial = base + 0x2000_0000 + 0x5000;
+        v3_unsparsify(&mut f, root, partial, 1).unwrap();
+        assert_eq!(walk(&f, partial), (5, 0, 0));
+        assert_eq!(walk(&f, partial + 0x1000), (5, sparse_pte, 0));
+        assert_eq!(walk(&f, partial - 0x1000), (5, sparse_pte, 0));
+
+        // Full unsparsify clears the entire 1 GiB back to invalid without failing.
+        v3_unsparsify(&mut f, root, base, one_gib_pages).unwrap();
+        assert_eq!(walk(&f, target), (5, 0, 0));
+        assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
+        assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
+    }
+
+    #[test]
+    fn nva06f_error_notifier_and_context_id_match_openrm() {
+        // Export table sizes & CPU-side (non-ROUTE_TO_PHYSICAL) flags in both 580 and GMC ABIs
+        // (`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL = 0x40` in stock 580/620 `control.h`).
+        const ROUTE_TO_PHYSICAL: u32 = 0x40;
+        for abi in [crate::rmapi::abi::Abi::R580, crate::rmapi::abi::Abi::Gmc] {
+            let get_cid =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_GET_CONTEXT_ID).unwrap();
+            assert_eq!(get_cid.param_size, 4);
+            assert_eq!(get_cid.flags & ROUTE_TO_PHYSICAL, 0);
+
+            let set_err =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_SET_ERROR_NOTIFIER).unwrap();
+            assert_eq!(set_err.param_size, 1);
+            assert_eq!(set_err.flags & ROUTE_TO_PHYSICAL, 0);
+        }
+
+        // `notifyFillNvNotification` places TimeHi in nanoseconds[0] (+0) and TimeLo in
+        // nanoseconds[1] (+4), then info32 (+8), info16 (+12), status (+14).
+        let rec = error_notifier_record(0x0123_4567_89ab_cdef, 0x0009);
+        assert_eq!(rd32(&rec, 0).unwrap(), 0x0123_4567);
+        assert_eq!(rd32(&rec, 4).unwrap(), 0x89ab_cdef);
+        assert_eq!(rd32(&rec, 8).unwrap(), ROBUST_CHANNEL_GR_EXCEPTION);
+        assert_eq!(rd16(&rec, 12).unwrap(), 0x0009);
+        assert_eq!(rd16(&rec, 14).unwrap(), ERROR_NOTIFIER_STATUS);
+
+        // Confirm `gsp_route` handles both controls host-side and `ga10x_objects` provides
+        // `set_error_notifier` with write-status propagation and host-retired channel gating.
+        let route = include_str!("../../kernel/gsp_route.rs");
+        assert!(route.contains("fw::CMD_CHANNEL_GET_CONTEXT_ID"));
+        assert!(route.contains("fw::CMD_CHANNEL_SET_ERROR_NOTIFIER"));
+        assert!(route.contains("objs::retire_channels_host("));
+        let objs = include_str!("../../kernel/ga10x_objects.rs");
+        assert!(objs.contains("pub(crate) fn set_error_notifier("));
+        assert!(objs.contains("pub(crate) fn retire_channels_host("));
+        assert!(objs.contains("fn write_notifier_slot("));
+    }
+
+    #[test]
+    fn write_vram_notification_ordered_preserves_info16_before_status_at_every_alignment() {
+        assert_eq!(notifier_prefix_tail(0), (12, 4));
+        assert_eq!(notifier_prefix_tail(51), (14, 2));
+
+        let rec = error_notifier_record(0x1122_3344_5566_7788, 0x0009);
+        for off in [0u64, 1, 2, 3, 4, 51] {
+            let vram = std::cell::RefCell::new([0xaau8; 96]);
+            let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();
+            let ops = std::cell::RefCell::new(std::vec::Vec::<(bool, u64)>::new());
+            let base = 16 + off;
+            write_vram_notification_ordered::<i32>(
+                |addr| {
+                    assert_eq!(addr & 3, 0, "rd32 must be 4-byte aligned");
+                    ops.borrow_mut().push((false, addr));
+                    let i = addr as usize;
+                    let b = vram.borrow();
+                    Ok(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]))
+                },
+                |addr, word| {
+                    assert_eq!(addr & 3, 0, "wr32 must be 4-byte aligned");
+                    ops.borrow_mut().push((true, addr));
+                    let i = addr as usize;
+                    let mut v = vram.borrow_mut();
+                    v[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                    let b = base as usize;
+                    let info16 = [v[b + 12], v[b + 13]];
+                    let status = [v[b + 14], v[b + 15]];
+                    writes.push((addr, word, info16, status));
+                    Ok(())
+                },
+                base,
+                &rec,
+            )
+            .unwrap();
+
+            let vram = vram.into_inner();
+            let b = base as usize;
+            // Exact record written and every neighboring sentinel byte untouched.
+            assert_eq!(&vram[b..b + NV_NOTIFICATION_BYTES], &rec);
+            assert!(vram[..b].iter().all(|&x| x == 0xaa));
+            assert!(vram[b + NV_NOTIFICATION_BYTES..].iter().all(|&x| x == 0xaa));
+
+            // Before `status` moves off the sentinel `[0xaa, 0xaa]`, `info16` must already equal `rec[12..14]`.
+            let first_status_change = writes
+                .iter()
+                .position(|(_, _, _, status)| *status != [0xaa, 0xaa])
+                .expect("status must be written");
+            assert_eq!(writes[first_status_change].2, [rec[12], rec[13]]);
+
+            // The final operation must be a same-device readback of the final written word to drain posted PCI writes.
+            let ops = ops.into_inner();
+            let last_written_word = writes.last().unwrap().0;
+            assert_eq!(ops.last(), Some(&(false, last_written_word)));
+        }
+
+        // Write and readback failures must propagate immediately without continuing writes.
+        let mut wr_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| Ok(0),
+            |_, _| {
+                wr_calls += 1;
+                if wr_calls == 2 {
+                    Err(-19)
+                } else {
+                    Ok(())
+                }
+            },
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(wr_calls, 2);
+
+        let mut rd_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| {
+                rd_calls += 1;
+                Err(-19)
+            },
+            |_, _| Ok(()),
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(
+            rd_calls, 1,
+            "readback failure after aligned writes must propagate"
+        );
     }
 }

@@ -35,7 +35,8 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    decode, lookup, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType, Lookup,
+    decode, lookup, zero_bytes_u64, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType,
+    Lookup,
 };
 use super::r620_service::{InstanceTable, Serviced, INSTANCE_TABLE_ENTRIES};
 use crate::le;
@@ -120,7 +121,7 @@ impl ShadowGeometry {
 /// addresses are the caller's ([`register_pte`]). `None`: `p` is too short.
 pub fn register_header(p: &mut [u8], queue_dma: u64, geo: &ShadowGeometry) -> Option<()> {
     let p = p.get_mut(..REGISTER_SHADOW_PARAMS)?;
-    le::idx::zero(p);
+    zero_bytes_u64(p);
     le::idx::put_u64(p, REGISTER_QUEUE_OFFSET, queue_dma);
     le::idx::put_u32(p, REGISTER_SIZE_OFFSET, geo.size);
     le::idx::put_u32(p, REGISTER_METADATA_SIZE_OFFSET, geo.metadata_size);
@@ -741,4 +742,70 @@ pub fn bases_of(bases: &[RunlistBases], runlist: u32) -> Option<RunlistBases> {
         .iter()
         .copied()
         .find(|b| b.runlist == runlist && b.runlist_pri_base != 0 && b.chram_pri_base != 0)
+}
+
+#[cfg(test)]
+mod r13_tests {
+    extern crate alloc;
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn register_header_word_zeroing_clears_all_24032_bytes() {
+        let geo = ShadowGeometry::new(0x10_0000, 0x1000).unwrap();
+        let mut buf = vec![0xa5u8; REGISTER_SHADOW_PARAMS];
+        let queue_dma = 0x0000_0002_3456_7000u64;
+        assert_eq!(register_header(&mut buf, queue_dma, &geo), Some(()));
+        assert_eq!(
+            u64::from_le_bytes(
+                buf[REGISTER_QUEUE_OFFSET..REGISTER_QUEUE_OFFSET + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            queue_dma
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_SIZE_OFFSET..REGISTER_SIZE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            geo.size
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_METADATA_SIZE_OFFSET..REGISTER_METADATA_SIZE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            geo.metadata_size
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                buf[REGISTER_TYPE_OFFSET..REGISTER_TYPE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            FAULT_BUFFER_NON_REPLAYABLE
+        );
+        // Every byte outside the written header fields (including the entire 3000-entry PTE array) must be 0.
+        for (i, &b) in buf.iter().enumerate() {
+            let in_header = (REGISTER_QUEUE_OFFSET..REGISTER_QUEUE_OFFSET + 8).contains(&i)
+                || (REGISTER_SIZE_OFFSET..REGISTER_SIZE_OFFSET + 4).contains(&i)
+                || (REGISTER_METADATA_SIZE_OFFSET..REGISTER_METADATA_SIZE_OFFSET + 4).contains(&i)
+                || (REGISTER_TYPE_OFFSET..REGISTER_TYPE_OFFSET + 4).contains(&i);
+            if !in_header {
+                assert_eq!(b, 0, "non-zero stale byte at offset {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_bytes_u64_clears_aligned_and_tail_lengths() {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 23] {
+            let mut buf = vec![0x5au8; len];
+            zero_bytes_u64(&mut buf);
+            assert!(buf.iter().all(|&b| b == 0), "stale byte in len={len}");
+        }
+    }
 }

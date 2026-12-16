@@ -26,17 +26,22 @@
 //! [`reserved_heap`] also takes the user register access map (`pGpu->userRegisterAccessMapSize`, what GSP-RM answers
 //! to `NV2080_CTRL_CMD_INTERNAL_GPU_GET_USER_REGISTER_ACCESS_MAP`; 512 KiB on the RTX 4090 [O]).
 //!
-//! Not yet accounted, both seen in the stock reservation table (`tools/probe_fb_stats.py`, `NV2080_CTRL_CMD_FB_
-//! STATS_GET`) [O] on the RTX 4090 (ECC off, GSP-RM region 0x61e0000..0x5f242ffff under nvidia_rs), whose stock
-//! total is 0x5e6010000:
-//! * the CPU-RM reserved memory (`memmgrPreInitReservedMemory_GM107`: display instance memory, BAR1/BAR2 instance
-//!   blocks, BAR2 page directories and tables, 64 KiB aligned), its own region at the top of the last usable region
-//!   (`CPU_RM_RESERVED`): 0x30000 [O];
-//! * the start of GSP-RM's usable region: stock sends the UEFI console size (`rm_get_uefi_console_size`, NVGMC_SI_
-//!   CONSOLE_MEM_SIZE; 0x300000 for the RTX 4090's efifb console [O]) and `NVGMC_SI_PLATFORM_FLAGS_RESERVE_ZERO_FB_
-//!   ADDR_AS_REGION` (the AD10x HAL default), and GSP-RM's usable region then starts 0x3c0000 higher (stock
-//!   0x65a0000): under nvidia_rs the console size alone moved it to 0x64e0000, the flag the last 0xc0000 [HW];
-//!   this shrinks `usable`.
+//! [`cpu_rm_reserved`] is the CPU-RM reserved memory (`memmgrPreInitReservedMemory_GM107`, sized for a GSP client):
+//! display instance memory (0x10000 with a KernelDisplay), the BAR1 and BAR2 instance blocks
+//! (`GF100_BUS_INSTANCEBLOCK_SIZE` each) and the BAR2 page directories and tables (`memmgrReserveBar2BackingStore`)
+//! for the CPU-visible BAR2 aperture alone (`kbusSetBarsApertureSize_GM107`: `BUS_BAR2_APERTURE_MB`, 32 MiB without
+//! `RMBar2ApertureSizeMB`; a FWCLIENT has no CPU-invisible part, `kbusGetVaLimitForBar2_FWCLIENT`), rounded up to
+//! 64 KiB by `memmgrInitReservedMemory_GM107`. That function places it at the top of the last non-reserved,
+//! non-protected region (`memmgrGetLastUsableFbRegion`; `bReservedMemAtBottom` is never set), 64 KiB aligned
+//! downwards, as a region of its own (`CPU_RM_RESERVED`), and takes it off `fbUsableMemSize` before
+//! `memmgrCalcReservedFbSpace` runs (`memmgrStateInitLocked_IMPL`). On the RTX 4090 it is 0x30000, as stock's
+//! reservation table shows (`tools/probe_fb_stats.py`, `NV2080_CTRL_CMD_FB_STATS_GET`, `cpu.reserved` 196608) [O].
+//!
+//! The start of GSP-RM's usable region depends on what the CPU-RM sends GSP-RM: the UEFI console size
+//! (`rm_get_uefi_console_size`, NVGMC_SI_CONSOLE_MEM_SIZE; 0x300000 for the RTX 4090's efifb console [O]) and
+//! `NVGMC_SI_PLATFORM_FLAGS_RESERVE_ZERO_FB_ADDR_AS_REGION` (the AD10x HAL default); GSP-RM's usable region then
+//! starts 0x3c0000 higher (stock 0x65a0000): under nvidia_rs the console size alone moved it to 0x64e0000, the flag
+//! the last 0xc0000 [HW]. This shrinks `usable`.
 //!
 //! With these the stock parts are reproduced exactly: PTEs 0x3256000 for stock's usable size, circular buffer,
 //! USERD, runlists, contexts, access map and UVM sum to 0x5e50000 after rounding, the stock reserved heap [O].
@@ -83,14 +88,89 @@ fn size(r: &FbRegion) -> u64 {
     r.limit.saturating_sub(r.base).saturating_add(1)
 }
 
-/// The two numbers of GSP-RM's region table that `pmaGetTotalMemory` depends on: the size of the non-reserved
-/// regions (`fbUsableMemSize`) and of the largest of them that may hold the reserved heap (not protected). Kept
-/// instead of the total because the access map that the reserved heap includes is only known once GSP-RM answers
-/// controls. All zero: no region table (580).
+/// `GF100_BUS_INSTANCEBLOCK_SIZE`
+const INSTANCE_BLOCK: u64 = 0x1000;
+/// `RM_PAGE_SIZE`
+const RM_PAGE: u64 = 0x1000;
+/// `BUS_BAR2_APERTURE_MB`: a GSP client's CPU-visible BAR2 VA range, the whole BAR2 VA range of a FWCLIENT
+const BAR2_APERTURE: u64 = 32 * MIB;
+/// `kbusGetSizeOfBar2PageDirs_GM107` walks the directory levels from the root down to PD0, each entry's VA span
+/// (`mmuFmtEntryVirtAddrMask + 1`) and size: MMU format version 2 (`kgmmuFmtInitLevels_GP10X`/`_GA10X`: PD3 [48:47],
+/// PD2 [46:38], PD1 [37:29], PD0 [28:21] with dual 16-byte PDEs) and version 3 (`kgmmuFmtInitLevels_GH10X`: PD4 [56]
+/// above them).
+const BAR2_DIRS_V2: [(u32, u64); 4] = [(47, 8), (38, 8), (29, 8), (21, 16)];
+const BAR2_DIRS_V3: [(u32, u64); 5] = [(56, 8), (47, 8), (38, 8), (29, 8), (21, 16)];
+/// The 4 KiB page table level (`mmuFmtFindLevelWithPageShift(.., 12)`): [20:12], 8-byte PTEs.
+const PT_SPAN_SHIFT: u32 = 21;
+const PT_ENTRY: u64 = 8;
+
+/// `_kbusGetSizeOfBar2PageDir_GM107` for the CPU-visible aperture `[0, BAR2_APERTURE - 1]`: the entries the range
+/// needs (`NV_CEIL(vaLimit - vaBase, vaPerEntry)`, `vaLimit` inclusive), 4 KiB rounded.
+const fn bar2_dir(span_shift: u32, entry: u64) -> u64 {
+    round_up(
+        (BAR2_APERTURE - 1).div_ceil(1 << span_shift) * entry,
+        RM_PAGE,
+    )
+}
+
+/// `kbusGetSizeOfBar2PageDirs_GM107` for a FWCLIENT (contiguous: no CPU-invisible part).
+pub const fn bar2_page_dirs(mmu_v3: bool) -> u64 {
+    let mut size = 0;
+    let mut i = 0;
+    if mmu_v3 {
+        while i < BAR2_DIRS_V3.len() {
+            size += bar2_dir(BAR2_DIRS_V3[i].0, BAR2_DIRS_V3[i].1);
+            i += 1;
+        }
+    } else {
+        while i < BAR2_DIRS_V2.len() {
+            size += bar2_dir(BAR2_DIRS_V2[i].0, BAR2_DIRS_V2[i].1);
+            i += 1;
+        }
+    }
+    size
+}
+
+/// `kbusGetSizeOfBar2PageTables_GM107` for a FWCLIENT: `vaLimit` is the aperture size; whole 4 KiB-page tables
+/// (`mmuFmtLevelSize`) when it spans at least one, else only the entries it needs.
+pub const fn bar2_page_tables() -> u64 {
+    let span = 1u64 << PT_SPAN_SHIFT;
+    let floor = BAR2_APERTURE / span;
+    if floor == 0 {
+        BAR2_APERTURE.div_ceil(RM_PAGE) * PT_ENTRY
+    } else {
+        BAR2_APERTURE.div_ceil(span) * ((span / RM_PAGE) * PT_ENTRY)
+    }
+}
+
+/// The CPU-RM reserved memory of a GSP client (`memmgrPreInitReservedMemory_GM107` with BAR instance blocks and
+/// BAR2 page tables in video memory, the defaults without `RMInstLoc` overrides), rounded up to 64 KiB as
+/// `memmgrInitReservedMemory_GM107` does. `display`: the GPU has a KernelDisplay.
+pub const fn cpu_rm_reserved(display: bool, mmu_v3: bool) -> u64 {
+    let mut a = if display { 0x1_0000 } else { 0 };
+    // BAR1, then BAR2 instance block
+    a = round_up(a, INSTANCE_BLOCK) + INSTANCE_BLOCK;
+    a = round_up(a, INSTANCE_BLOCK) + INSTANCE_BLOCK;
+    // memmgrReserveBar2BackingStore: page directories, then page tables, each 4 KiB aligned
+    a = round_up(a, RM_PAGE) + bar2_page_dirs(mmu_v3);
+    a = round_up(a, RM_PAGE) + bar2_page_tables();
+    a = round_up(a, RM_PAGE);
+    round_up(a, PAGE_64K)
+}
+
+/// The numbers of GSP-RM's region table that `pmaGetTotalMemory` depends on: the size of the non-reserved regions
+/// (`fbUsableMemSize`), the last of them that is not protected (where the CPU-RM reserved memory goes) and the largest
+/// of the others that may hold the reserved heap (not protected). Kept instead of the total because the access map
+/// that the reserved heap includes is only known once GSP-RM answers controls. All zero: no region table (580).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmaRegions {
     pub usable: u64,
-    pub largest: u64,
+    /// size of the last non-reserved, non-protected region (`memmgrGetLastUsableFbRegion`), 0 if there is none
+    pub last: u64,
+    /// end of that region (`limit + 1`)
+    pub last_top: u64,
+    /// size of the largest other non-reserved, non-protected region
+    pub largest_other: u64,
 }
 
 impl PmaRegions {
@@ -105,27 +185,69 @@ impl PmaRegions {
         if usable == 0 {
             return None;
         }
-        let largest = regions
+        let holds = |r: &&FbRegion| r.reserved == 0 && !r.protected && r.limit > r.base;
+        let last = regions.iter().rposition(|r| holds(&r));
+        let largest_other = regions
             .iter()
-            .filter(|r| r.reserved == 0 && !r.protected && r.limit > r.base)
-            .map(size)
+            .enumerate()
+            .filter(|(i, r)| Some(*i) != last && holds(r))
+            .map(|(_, r)| size(r))
             .max()
             .unwrap_or(0);
-        Some(Self { usable, largest })
+        let (last, last_top) = match last {
+            Some(i) => (size(&regions[i]), regions[i].limit.saturating_add(1)),
+            None => (0, 0),
+        };
+        Some(Self {
+            usable,
+            last,
+            last_top,
+            largest_other,
+        })
     }
 
-    /// `pmaGetTotalMemory` after the CPU-RM's region setup: the usable size minus the reserved heap, which
-    /// `memmgrCalcReservedFbSpace` books on the fastest non-reserved, non-protected region that holds it (so it is
-    /// carved whenever the largest such region does); nothing is carved when none does. 0 without a region table.
-    pub const fn total(&self, access_map: u64) -> u64 {
+    /// What `memmgrInitReservedMemory_GM107` takes off the top of the last usable region for `reserved` bytes of
+    /// CPU-RM reserved memory: from the 64 KiB-aligned base below the region's end up to the end. 0 when the region is
+    /// missing or too small (stock then fails the region insert).
+    pub const fn cpu_rm_carve(&self, reserved: u64) -> u64 {
+        if reserved == 0 || self.last_top < reserved {
+            return 0;
+        }
+        let base = (self.last_top - reserved) / PAGE_64K * PAGE_64K;
+        let carve = self.last_top - base;
+        if carve > self.last {
+            0
+        } else {
+            carve
+        }
+    }
+
+    /// `pmaGetTotalMemory` after the CPU-RM's region setup: the CPU-RM reserved memory comes off the last usable
+    /// region and `fbUsableMemSize`; then the reserved heap, sized for what is left, which `memmgrCalcReservedFbSpace`
+    /// books on the fastest non-reserved, non-protected region that holds it (so it is carved whenever the largest
+    /// such region does); nothing is carved when none does. 0 without a region table.
+    pub const fn total(&self, access_map: u64, cpu_rm_reserved: u64) -> u64 {
         if self.usable == 0 {
             return 0;
         }
-        let reserve = reserved_heap(self.usable, access_map);
-        if self.largest >= reserve {
-            self.usable - reserve
+        let carve = self.cpu_rm_carve(cpu_rm_reserved);
+        // `carve` is at most `last`, but rounded up to a page it can pass `usable` when region ends are not page
+        // aligned (a table the RM does not build): nothing is left then, rather than an underflow in the kernel
+        let usable = self
+            .usable
+            .saturating_sub(carve.div_ceil(RM_PAGE).saturating_mul(RM_PAGE));
+        let last = self.last - carve;
+        let largest = if last > self.largest_other {
+            last
         } else {
-            self.usable
+            self.largest_other
+        };
+        let reserve = reserved_heap(usable, access_map);
+        if largest >= reserve {
+            // `largest` (`last - carve`) can be up to a page above `usable` (the carve comes off it page rounded)
+            usable.saturating_sub(reserve)
+        } else {
+            usable
         }
     }
 }

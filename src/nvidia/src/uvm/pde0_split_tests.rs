@@ -5,7 +5,8 @@ extern crate std;
 use super::mmu_v2::{self, PTE_KIND_GENERIC_16BX2, PTE_KIND_PITCH, PTE_VALID_TRUE};
 use super::mmu_v3::{self, Aperture};
 use super::pde0_split::{
-    unmap_2m, unmap_4k, write_2m, write_4k, Pde0Entry, Unmap4k, Write2m, Write4k,
+    split_2m, unmap_2m, unmap_4k, unmap_4k_now, write_2m, write_4k, Pde0Entry, Split2m, Unmap4k,
+    Write2m, Write4k,
 };
 use super::va_space::Protection;
 use std::vec::Vec;
@@ -157,8 +158,8 @@ impl Pde0Entry for Model {
         self.pde
     }
 
-    fn low(&self) -> u64 {
-        self.low
+    fn low(&self) -> Option<u64> {
+        Some(self.low)
     }
 
     fn unmapped(&self) -> [u64; 8] {
@@ -317,8 +318,8 @@ fn the_split_follows_stock_order() {
     want.extend([
         Op::Clear,
         Op::Invalidate,
-        Op::Forget,
         Op::Pde(0),
+        Op::Forget,
         Op::Invalidate,
         Op::Pte(0, 300),
         Op::End,
@@ -366,7 +367,7 @@ fn a_failed_second_invalidate_leaves_the_old_translations() {
     assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
     assert_eq!(
         s.m.ops[s.m.ops.len() - 4..],
-        [Op::Forget, Op::Pde(0), Op::Invalidate, Op::End]
+        [Op::Pde(0), Op::Forget, Op::Invalidate, Op::End]
     );
     assert_eq!(s.m.pde, Some(0));
     assert!(s.m.pending_invalidate);
@@ -644,6 +645,18 @@ impl Seq {
         result
     }
 
+    /// [`unmap_4k_now`], then the caller's TLB invalidate of the range.
+    fn unmap_now(&mut self, index: u16) -> Unmap4k {
+        self.m.before = self.m.view();
+        self.m.after = self.m.before.clone();
+        self.m.after[usize::from(index)] = None;
+        let result = unmap_4k_now(&mut self.m, index);
+        self.m.caller_flush();
+        self.stock[usize::from(index)] = None;
+        self.check();
+        result
+    }
+
     fn write(&mut self, index: u16, pte: u64) -> Write4k {
         let mut want = self.stock.clone();
         want[usize::from(index)] = (pte & PTE_VALID_TRUE != 0).then_some(pte);
@@ -817,4 +830,154 @@ fn random_sequences_match_stock() {
             }
         }
     }
+}
+
+/// Stock splits the 2 MiB PTE on a 4 KiB unmap (`block_gpu_unmap_split_2m`): once the caller's flush completes, page 3
+/// is unmapped and every other page keeps its translation; the entry waits for an invalidate before the next write.
+#[test]
+fn a_4k_unmap_under_a_2m_pte_splits_now_and_unmaps_only_that_page() {
+    let base = 0x4000_0000;
+    let mut s = Seq::new(sys(base));
+    assert_eq!(s.unmap_now(3), Unmap4k::Split);
+    for page in 0..512usize {
+        let want = (page != 3).then(|| sys(base + page as u64 * 0x1000));
+        assert_eq!(s.m.translate(page), want, "page {page}");
+    }
+    assert!(
+        !s.m.pending_invalidate(),
+        "the split invalidated the 2 MiB PTE itself"
+    );
+    assert!(
+        s.m.unmapped.iter().all(|u| !u),
+        "record kept after the split"
+    );
+    // a later unmap goes into the table
+    assert_eq!(s.unmap_now(9), Unmap4k::Cleared);
+    assert_eq!(s.m.translate(9), None);
+    assert_eq!(s.m.translate(10), Some(sys(base + 10 * 0x1000)));
+}
+
+/// Pages an earlier `unmap_4k` recorded stay unmapped through the split.
+#[test]
+fn a_split_on_unmap_keeps_the_recorded_pages_unmapped() {
+    let base = 0x20_0000;
+    let mut s = Seq::new(sys(base));
+    assert_eq!(s.unmap(7), Unmap4k::Recorded);
+    assert_eq!(s.unmap_now(511), Unmap4k::Split);
+    assert_eq!(s.m.translate(7), None);
+    assert_eq!(s.m.translate(511), None);
+    assert_eq!(s.m.translate(8), Some(sys(base + 8 * 0x1000)));
+}
+
+/// Without the record of unmapped pages, a table, or the split's TLB lock, the whole window goes: an over-unmap,
+/// never a page that stays mapped.
+#[test]
+fn a_4k_unmap_without_a_table_clears_the_whole_2m_window() {
+    let cleared = |m: &Model| (0..512).all(|page| m.translate(page).is_none());
+    let mut m = Model::with_2m(sys(0x4000_0000));
+    m.memory = 0;
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::NoMemory);
+    assert!(cleared(&m) && !m.pending_invalidate());
+    let mut m = Model::with_2m(sys(0x4000_0000));
+    m.record_memory = false;
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::NoMemory);
+    assert!(cleared(&m));
+    let mut m = Model::with_2m(sys(0x4000_0000));
+    m.invalidates = false;
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::NoMemory);
+    assert!(cleared(&m));
+    // The first invalidate of the split fails: the table goes back, the window stays unmapped.
+    let mut m = Model::with_2m(sys(0x4000_0000));
+    m.failing_invalidates = 1;
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::NoMemory);
+    assert!(cleared(&m) && m.tables.is_empty() && m.memory == 4);
+}
+
+/// A failed second invalidate leaves the split in place and waits for the next write's retry.
+#[test]
+fn a_split_on_unmap_with_a_failed_second_invalidate_waits_for_the_next_write() {
+    let base = 0x4000_0000;
+    let mut m = Model::with_2m(sys(base));
+    m.failing_invalidates = 2;
+    assert_eq!(unmap_4k_now(&mut m, 3), Unmap4k::Split);
+    assert!(m.pending_invalidate());
+    assert_eq!(m.translate(3), None);
+    assert_eq!(m.translate(4), Some(sys(base + 4 * 0x1000)));
+}
+
+/// `split_2m` (a boundary split before a partial unmap, or before replacing part of a 2 MiB mapping) is `write_4k`'s
+/// split without the new PTE: the same stock order, every page keeps the 2 MiB PTE's translation and a recorded page
+/// becomes 0.
+#[test]
+fn split_2m_keeps_every_translation_in_stock_order() {
+    let mut s = Seq::new(sys(0x4000_0000));
+    assert_eq!(s.unmap(3), Unmap4k::Recorded);
+    s.m.ops.clear();
+    s.m.before = s.m.view();
+    s.m.after = s.stock.clone();
+    assert_eq!(split_2m(&mut s.m), Split2m::Split);
+    let mut want = std::vec![Op::Begin, Op::Alloc(0)];
+    want.extend((0..512).map(|i| Op::Pte(0, i)));
+    want.extend([
+        Op::Clear,
+        Op::Invalidate,
+        Op::Pde(0),
+        Op::Forget,
+        Op::Invalidate,
+        Op::End,
+    ]);
+    assert_eq!(s.m.ops, want);
+    s.m.check_done();
+    s.check();
+    assert_eq!(s.m.translate(3), None);
+    assert_eq!(s.m.translate(4), Some(sys(0x4000_4000)));
+    // the window has a table now: nothing more to split, and a 4 KiB write goes into it
+    s.m.ops.clear();
+    assert_eq!(split_2m(&mut s.m), Split2m::NotNeeded);
+    assert!(s.m.ops.is_empty());
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::Written);
+    assert_eq!(s.m.ops, [Op::Pte(0, 7)]);
+}
+
+/// `split_2m` fails as `write_4k`'s split does, and every page then translates as before the call.
+#[test]
+fn split_2m_failures_leave_the_window_as_it_was() {
+    let pte_2m = sys(0x4000_0000);
+    let mut m = Model::empty();
+    assert_eq!(split_2m(&mut m), Split2m::NotNeeded);
+    assert!(m.ops.is_empty());
+
+    let mut m = Model::with_2m(pte_2m);
+    m.memory = 0;
+    assert_eq!(split_2m(&mut m), Split2m::NoMemory);
+    assert_eq!(m.ops, [Op::Begin, Op::End]);
+    m.check_done();
+
+    let mut m = Model::with_2m(pte_2m);
+    m.invalidates = false;
+    assert_eq!(split_2m(&mut m), Split2m::SplitUnavailable);
+    assert!(m.ops.is_empty());
+    m.check_done();
+
+    let mut m = Model::with_2m(pte_2m);
+    m.failing_invalidates = 0b01;
+    assert_eq!(split_2m(&mut m), Split2m::InvalidateFailed);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty());
+    m.check_done();
+
+    let mut m = Model::with_2m(pte_2m);
+    m.failing_invalidates = 0b10;
+    assert_eq!(split_2m(&mut m), Split2m::InvalidateFailed);
+    assert_eq!(m.pde, Some(0));
+    assert!(m.pending_invalidate);
+    m.check_done();
+
+    let mut s = Seq::new(pte_2m);
+    s.m.record_memory = false;
+    assert_eq!(s.unmap(3), Unmap4k::NoMemory);
+    s.m.ops.clear();
+    assert_eq!(split_2m(&mut s.m), Split2m::UnmappedUnknown);
+    assert!(s.m.ops.is_empty());
+    assert_eq!(s.m.low, pte_2m);
 }

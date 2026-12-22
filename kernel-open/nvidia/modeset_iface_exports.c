@@ -227,6 +227,8 @@ extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
                                          u64 p_flip_head, u32 num_flip_heads);
+extern int nv_rs_nvkms_validate_flip_620(u64 address, u32 size, u32 device_handle,
+                                         u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
                                   u64 grant_file_id, u32 perm_type, const u8 *payload);
@@ -1059,6 +1061,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_580);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_620);
 EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant_rm_dev);

@@ -1388,6 +1388,47 @@ pub const fn validate_flip(
     Ok(())
 }
 
+/// Wire ABI variant for `NVKMS_IOCTL_FLIP` (`cmd = 15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlipAbi {
+    /// R580 `NvKmsFlipParams` (`3,112` bytes).
+    R580,
+    /// R620 `NvKmsFlipParams` (`3,104` bytes; also tolerates `3,112` bytes when
+    /// an unversioned client defaults to R620 on a GMC GPU).
+    R620,
+}
+
+/// Exact R580 `NvKmsFlipParams` size in bytes.
+pub const NVKMS_FLIP_PARAMS_SIZE_580: u32 = 3_112;
+/// Exact R620 `NvKmsFlipParams` size in bytes (`ogkm-620.85.02 nvkms-api.h`).
+pub const NVKMS_FLIP_PARAMS_SIZE_620: u32 = 3_104;
+
+/// Validates `NVKMS_IOCTL_FLIP` (`cmd = 15`) for the selected wire ABI using
+/// the real userspace `size`.
+pub const fn validate_flip_abi(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+    abi: FlipAbi,
+) -> Result<(), i32> {
+    let size_ok = match abi {
+        FlipAbi::R580 => size == NVKMS_FLIP_PARAMS_SIZE_580,
+        FlipAbi::R620 => size == NVKMS_FLIP_PARAMS_SIZE_620 || size == NVKMS_FLIP_PARAMS_SIZE_580,
+    };
+    if address == 0
+        || !size_ok
+        || device_handle == 0
+        || p_flip_head == 0
+        || num_flip_heads == 0
+        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// Validates exact 580.178.04 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes, REA `_nv000399kms`):
 /// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`.
 pub const fn validate_flip_580(
@@ -1397,15 +1438,33 @@ pub const fn validate_flip_580(
     p_flip_head: u64,
     num_flip_heads: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 3_112).is_err()
-        || device_handle == 0
-        || p_flip_head == 0
-        || num_flip_heads == 0
-        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
+    validate_flip_abi(
+        address,
+        size,
+        device_handle,
+        p_flip_head,
+        num_flip_heads,
+        FlipAbi::R580,
+    )
+}
+
+/// Validates R620 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,104 bytes, or 3,112 bytes for
+/// unversioned GMC fallback clients) using the real userspace `size`.
+pub const fn validate_flip_620(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+) -> Result<(), i32> {
+    validate_flip_abi(
+        address,
+        size,
+        device_handle,
+        p_flip_head,
+        num_flip_heads,
+        FlipAbi::R620,
+    )
 }
 
 /// Validates `NVKMS_IOCTL_SET_DPY_ATTRIBUTE` (`cmd = 22`, 32 bytes).
@@ -2324,6 +2383,23 @@ mod tests {
         assert_eq!(validate_flip(0x1000, 3_112, 1, 1), Ok(()));
         assert_eq!(validate_flip(0x1000, 3_112, 1, 0), Err(EINVAL));
         assert_eq!(validate_flip(0x1000, 3_108, 1, 1), Err(EINVAL));
+
+        // R580 accepts only 3,112 bytes and rejects R620's 3,104-byte layout.
+        assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0x2000, 1), Ok(()));
+        assert_eq!(validate_flip_580(0x1000, 3_104, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0, 1), Err(EINVAL));
+        assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0x2000, 0), Err(EINVAL));
+
+        // R620 accepts real 3,104-byte params (and 3,112 fallback) without size rewriting.
+        assert_eq!(validate_flip_620(0x1000, 3_104, 1, 0x2000, 1), Ok(()));
+        assert_eq!(validate_flip_620(0x1000, 3_112, 1, 0x2000, 1), Ok(()));
+        assert_eq!(validate_flip_620(0x1000, 3_108, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(validate_flip_620(0, 3_104, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(validate_flip_620(0x1000, 3_104, 0, 0x2000, 1), Err(EINVAL));
+        assert_eq!(
+            validate_flip_620(0x1000, 3_104, 1, 0x2000, MAX_HEADS_PER_DISP * 8 + 1),
+            Err(EINVAL)
+        );
     }
 
     #[test]

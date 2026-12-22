@@ -273,6 +273,8 @@ extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
 					 u64 p_flip_head, u32 num_flip_heads);
+extern int nv_rs_nvkms_validate_flip_620(u64 address, u32 size, u32 device_handle,
+					 u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
 				  u64 grant_file_id, u32 perm_type, const u8 *payload);
@@ -12292,16 +12294,15 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	int rc;
 
 	bool r620 = READ_ONCE(f->is_r620);
-	u32 valid_size = p->size;
 
 	if (!p->address || (p->size != 3112u && !(r620 && p->size == 3104u)))
 		return -EINVAL;
-	if (r620 && valid_size == 3104u)
-		valid_size = 3112u;
 	if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_flip_580(p->address, valid_size, req.device_handle,
-					   req.p_flip_head, req.num_flip_heads);
+	rc = r620 ? nv_rs_nvkms_validate_flip_620(p->address, p->size, req.device_handle,
+						  req.p_flip_head, req.num_flip_heads)
+		  : nv_rs_nvkms_validate_flip_580(p->address, p->size, req.device_handle,
+						  req.p_flip_head, req.num_flip_heads);
 	if (rc)
 		return rc;
 
@@ -13412,12 +13413,15 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		/*
 		 * R620 removed NVKMS_IOCTL_CHECK_LUT_NOTIFIER (13) and R580 63/64
 		 * (ogkm-620.85.02 nvkms-api.h:207-272), shifting 13..61 by -1 and
-		 * FRAMEBUFFER_CONSOLE_DISABLED from 65 -> 62. Remap to canonical R580 IDs.
+		 * FRAMEBUFFER_CONSOLE_DISABLED from 65 -> 62. Remap to canonical R580 IDs
+		 * and reject any R620 cmd > 62 so removed R580 IDs 63/64/65 cannot pass through.
 		 */
 		if (p.cmd >= 13u && p.cmd <= 61u)
 			p.cmd += 1u;
 		else if (p.cmd == 62u)
 			p.cmd = NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED;
+		else if (p.cmd > 62u)
+			return -EINVAL;
 	}
 
 	pr_debug("nvidia_rs_modeset: nvkms ioctl cmd=%u size=%u\n", p.cmd, p.size);

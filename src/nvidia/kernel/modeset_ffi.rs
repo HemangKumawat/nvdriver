@@ -3400,6 +3400,26 @@ pub extern "C" fn nv_rs_nvkms_validate_flip_580(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_flip_620(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_flip_620(
+        address,
+        size,
+        device_handle,
+        p_flip_head,
+        num_flip_heads,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32 {
     match nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, mask) {
         Ok(()) => 0,

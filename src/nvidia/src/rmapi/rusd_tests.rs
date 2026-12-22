@@ -1130,3 +1130,87 @@ fn read_section_takes_a_copy_between_equal_timestamps() {
     assert!(!read_section(&mut v, 0, &mut out));
     assert_eq!(v.copies, READ_ATTEMPTS);
 }
+
+#[test]
+fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
+    let mut p = Pages::new();
+    // Unwritten buffer yields all None.
+    assert_eq!(read_r620_telemetry(&p), RusdTelemetry::default());
+
+    let ts = SEQ_START + 4;
+    // clkPublicDomainInfos @ 72: GPC actual=2610_000 kHz, MCLK target=14001 MHz, VIDEO target=1850 MHz
+    p.0[72 / 8] = ts;
+    p.0[80 / 8] = (2_610_000u64 << 32) | 2500u64;
+    p.0[88 / 8] = 14_001u64;
+    p.0[96 / 8] = 1_850u64;
+    // clkThrottleInfo @ 112: reasonMask = 0x05
+    p.0[112 / 8] = ts;
+    p.0[120 / 8] = 0x05;
+    // perfDevUtil @ 1992: gpu=87, mem=63, nvenc=42, nvdec=19
+    p.0[1992 / 8] = ts;
+    p.0[2000 / 8] = (63u64 << 32) | 87u64;
+    p.0[2008 / 8] = 42u64;
+    p.0[2016 / 8] = 19u64;
+    // memEcc @ 2040: corrVol=3, uncorrVol=0
+    p.0[2040 / 8] = ts;
+    p.0[2048 / 8] = 3;
+    p.0[2064 / 8] = 0;
+    // perfCurrentPstate @ 2280: P0 = 0x1
+    p.0[2280 / 8] = ts;
+    p.0[2288 / 8] = 0x1;
+    // powerLimitGpu @ 2296: requested=300000 mW, enforced=295000 mW
+    p.0[2296 / 8] = ts;
+    p.0[2304 / 8] = (295_000u64 << 32) | 300_000u64;
+    // temperatures[GPU] @ 2312: 52.5 C = 52*256 + 128 = 13440
+    p.0[2312 / 8] = ts;
+    p.0[2320 / 8] = (52 * 256 + 128) as u64;
+    // avgPowerUsage @ 2472: 185_400 mW; instPowerUsage @ 2496: 212_500 mW
+    p.0[2472 / 8] = ts;
+    p.0[2480 / 8] = 185_400;
+    p.0[2496 / 8] = ts;
+    p.0[2504 / 8] = 212_500;
+    // pciBusData @ 2536: packed PCIE_GEN_INFO 0x0044_4000 (CURR_LEVEL bits 19:16 = 4 -> Gen5),
+    // data[2]=crc=2, data[6]=nonfatal=1 (must NOT inflate fatal), data[7]=fatal=0.
+    p.0[2536 / 8] = ts;
+    p.0[2544 / 8] = 0x0044_4000u64;
+    p.0[2552 / 8] = 2u64;
+    p.0[2568 / 8] = 1u64;
+    // fanCoolerStatus @ 2584: fan0=1450, fan1=1420
+    p.0[2584 / 8] = ts;
+    p.0[2592 / 8] = (1420u64 << 32) | 1450u64;
+
+    let got = read_r620_telemetry(&p);
+    assert_eq!(got.gpc_mhz, Some(2610));
+    assert_eq!(got.mem_mhz, Some(14001));
+    assert_eq!(got.video_mhz, Some(1850));
+    assert_eq!(got.throttle_reasons, Some(0x05));
+    assert_eq!(got.gpu_util_pct, Some(87));
+    assert_eq!(got.mem_util_pct, Some(63));
+    assert_eq!(got.nvenc_util_pct, Some(42));
+    assert_eq!(got.nvdec_util_pct, Some(19));
+    assert_eq!(got.ecc_corrected, Some(3));
+    assert_eq!(got.ecc_uncorrected, Some(0));
+    assert_eq!(got.pstate, Some(0));
+    assert_eq!(got.power_cap_uw, Some(295_000_000));
+    assert_eq!(got.temp_mc, Some(52_500));
+    assert_eq!(got.power_uw, Some(185_400_000));
+    assert_eq!(got.inst_power_uw, Some(212_500_000));
+    assert_eq!(got.pcie_gen, Some(5));
+    assert_eq!(got.pcie_corr_errors, Some(2));
+    assert_eq!(got.pcie_fatal_errors, Some(0));
+    assert_eq!(got.fan_rpm_0, Some(1450));
+    assert_eq!(got.fan_rpm_1, Some(1420));
+
+    // Actual fatal counter (data[7], upper 32 bits of word at +32) is reported on its own.
+    p.0[2568 / 8] = (3u64 << 32) | 1u64;
+    assert_eq!(read_r620_telemetry(&p).pcie_fatal_errors, Some(3));
+
+    // Overflowing raw S24.8 temperature (1_099_520_000 -> 4_295_000_000 mC) must NOT wrap into valid range.
+    p.0[2320 / 8] = 1_099_520_000u64;
+    assert_eq!(read_r620_telemetry(&p).temp_mc, None);
+
+    // Write-in-progress timestamp (odd sequence) rejects that block cleanly.
+    p.0[2312 / 8] = SEQ_START + 5;
+    p.0[2320 / 8] = (52 * 256 + 128) as u64;
+    assert_eq!(read_r620_telemetry(&p).temp_mc, None);
+}

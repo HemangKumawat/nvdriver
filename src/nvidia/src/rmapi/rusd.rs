@@ -40,6 +40,18 @@ pub const CLASS: u32 = 0xde;
 pub const CMD_REQUEST_DATA_POLL: u32 = 0x00de_0001;
 /// `NV00DE_CTRL_CMD_REQUEST_POLL_INTERVAL` (`{ NvU32 pollingIntervalMs }`).
 pub const CMD_REQUEST_POLL_INTERVAL: u32 = 0x00de_0002;
+/// `NV00DE_RUSD_POLL_*` bitmask bits (`cl00de.h` of 620.85.02).
+pub const POLL_CLOCK: u64 = 0x01;
+pub const POLL_PERF: u64 = 0x02;
+pub const POLL_MEMORY: u64 = 0x04;
+pub const POLL_POWER: u64 = 0x08;
+pub const POLL_THERMAL: u64 = 0x10;
+pub const POLL_PCI: u64 = 0x20;
+pub const POLL_FAN: u64 = 0x40;
+pub const POLL_PROC_UTIL: u64 = 0x80;
+/// Full kernel telemetry mask for native R620 RUSD (zero-RPC hwmon + LLM health introspection).
+pub const KERNEL_TELEMETRY_MASK: u64 =
+    POLL_CLOCK | POLL_PERF | POLL_MEMORY | POLL_POWER | POLL_THERMAL | POLL_PCI | POLL_FAN;
 fn profile() -> &'static crate::profile::Rusd {
     &crate::profile::current().rusd
 }
@@ -317,6 +329,204 @@ fn write_section(io: &mut impl ShadowIo, offset: usize, words: &[u64]) -> bool {
     io.store(offset, open.wrapping_add(1));
     fence(Ordering::Release);
     true
+}
+
+/// Decoded zero-RPC telemetry snapshot read directly from a native R620 `NV00DE_SHARED_DATA` buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RusdTelemetry {
+    pub temp_mc: Option<i32>,
+    pub power_uw: Option<u64>,
+    pub inst_power_uw: Option<u64>,
+    pub power_cap_uw: Option<u64>,
+    pub gpc_mhz: Option<u32>,
+    pub mem_mhz: Option<u32>,
+    pub video_mhz: Option<u32>,
+    pub gpu_util_pct: Option<u32>,
+    pub mem_util_pct: Option<u32>,
+    pub nvenc_util_pct: Option<u32>,
+    pub nvdec_util_pct: Option<u32>,
+    pub pstate: Option<u32>,
+    pub throttle_reasons: Option<u32>,
+    pub ecc_corrected: Option<u64>,
+    pub ecc_uncorrected: Option<u64>,
+    pub pcie_gen: Option<u32>,
+    pub pcie_corr_errors: Option<u32>,
+    pub pcie_fatal_errors: Option<u32>,
+    pub fan_rpm_0: Option<u32>,
+    pub fan_rpm_1: Option<u32>,
+}
+
+/// Reads up to `N` 8-byte words starting at `base + 8` under RUSD's seqlock (`lastModifiedTimestamp` at `base`).
+fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option<[u64; N]> {
+    use core::sync::atomic::{fence, Ordering};
+    for _ in 0..SHADOW_COPY_ATTEMPTS {
+        let seq = io.load(base);
+        fence(Ordering::Acquire);
+        if !seq_valid(seq) {
+            if seq == TIMESTAMP_INVALID {
+                return None;
+            }
+            continue;
+        }
+        let mut words = [0u64; N];
+        let mut i = 0usize;
+        while i < N {
+            words[i] = io.load(base + 8 + i * 8);
+            i += 1;
+        }
+        fence(Ordering::Acquire);
+        if io.load(base) == seq {
+            return Some(words);
+        }
+    }
+    None
+}
+
+/// Lock-free seqlock decode of R620 `NV00DE_SHARED_DATA` (`cl00de.h` of 620.85.02).
+/// Offsets match `gcc offsetof(NV00DE_SHARED_DATA, ...)` and [`SHADOW_BLOCKS`].
+#[inline(never)]
+pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
+    let mut out = RusdTelemetry::default();
+
+    // clkPublicDomainInfos @ 72: info[0]=GRAPHICS (+8), info[1]=MEMORY (+16), info[2]=VIDEO (+24).
+    // Each entry: { u32 targetClkMHz, u32 actualClkKHz }.
+    if let Some([gfx, mem, vid]) = read_seqlock_words::<3>(io, 72) {
+        let gpc_target = gfx as u32;
+        let gpc_actual = (gfx >> 32) as u32;
+        let gpc = if gpc_actual != 0 {
+            gpc_actual / 1000
+        } else {
+            gpc_target
+        };
+        if gpc != 0 {
+            out.gpc_mhz = Some(gpc);
+        }
+        let mem_target = mem as u32;
+        let mem_actual = (mem >> 32) as u32;
+        let mclk = if mem_actual != 0 {
+            mem_actual / 1000
+        } else {
+            mem_target
+        };
+        if mclk != 0 {
+            out.mem_mhz = Some(mclk);
+        }
+        let vid_target = vid as u32;
+        let vid_actual = (vid >> 32) as u32;
+        let vclk = if vid_actual != 0 {
+            vid_actual / 1000
+        } else {
+            vid_target
+        };
+        if vclk != 0 {
+            out.video_mhz = Some(vclk);
+        }
+    }
+
+    // clkThrottleInfo @ 112: reasonMask @ +8.
+    if let Some([w0]) = read_seqlock_words::<1>(io, 112) {
+        out.throttle_reasons = Some(w0 as u32);
+    }
+
+    // perfDevUtil @ 1992: { gpuPct, memPct } @ +8, engUtil[NVENC] @ +16, engUtil[NVDEC] @ +24.
+    if let Some([gm, enc, dec]) = read_seqlock_words::<3>(io, 1992) {
+        out.gpu_util_pct = Some((gm as u32).min(100));
+        out.mem_util_pct = Some(((gm >> 32) as u32).min(100));
+        out.nvenc_util_pct = Some((enc as u32).min(100));
+        out.nvdec_util_pct = Some((dec as u32).min(100));
+    }
+
+    // memEcc @ 2040: count[TOTAL] = { corrVol @ +8, corrAgg @ +16, uncorrVol @ +24, uncorrAgg @ +32 }.
+    if let Some([corr_vol, _corr_agg, uncorr_vol, _uncorr_agg]) = read_seqlock_words::<4>(io, 2040)
+    {
+        out.ecc_corrected = Some(corr_vol);
+        out.ecc_uncorrected = Some(uncorr_vol);
+    }
+
+    // perfCurrentPstate @ 2280: currentPstate bitmask @ +8 (0x1 = P0, 0x100 = P8).
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2280) {
+        let mask = w0 as u32;
+        if mask != 0 {
+            let idx = mask.trailing_zeros();
+            if idx <= 15 {
+                out.pstate = Some(idx);
+            }
+        }
+    }
+
+    // powerLimitGpu @ 2296: { requestedmW, enforcedmW } @ +8.
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2296) {
+        let req_mw = w0 as u32;
+        let enf_mw = (w0 >> 32) as u32;
+        let mw = if enf_mw != 0 { enf_mw } else { req_mw };
+        if mw != 0 {
+            out.power_cap_uw = Some(u64::from(mw).saturating_mul(1000));
+        }
+    }
+
+    // temperatures[GPU=0] @ 2312: NvTemp (24.8 fixed-point deg C) @ +8.
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2312) {
+        let raw = w0 as u32 as i32;
+        let mc = (i64::from(raw) * 1000) >> 8;
+        if (-40_000..=150_000).contains(&mc) {
+            out.temp_mc = Some(mc as i32);
+        }
+    }
+
+    // Power draw: prefer avgPowerUsage @ 2472, then powerPolicyStatus.tgpmW @ 2520, then instPowerUsage @ 2496.
+    let mut pwr_mw = 0u32;
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2472) {
+        let avg_gpu = w0 as u32;
+        let avg_mod = (w0 >> 32) as u32;
+        pwr_mw = if avg_gpu != 0 { avg_gpu } else { avg_mod };
+    }
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2496) {
+        let inst_gpu = w0 as u32;
+        let inst_mod = (w0 >> 32) as u32;
+        let inst = if inst_gpu != 0 { inst_gpu } else { inst_mod };
+        if inst != 0 {
+            out.inst_power_uw = Some(u64::from(inst).saturating_mul(1000));
+        }
+        if pwr_mw == 0 {
+            pwr_mw = inst;
+        }
+    }
+    if pwr_mw == 0
+        && let Some([w0]) = read_seqlock_words::<1>(io, 2520)
+    {
+        pwr_mw = w0 as u32;
+    }
+    if pwr_mw != 0 {
+        out.power_uw = Some(u64::from(pwr_mw).saturating_mul(1000));
+    }
+
+    // pciBusData @ 2536: data[0..9] @ +8 (cl00de.h:322-330: 0=PCIE_GEN_INFO bits 19:16 = CURR_LEVEL
+    // 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr; 6=nonfatal, 7=fatal, 8=unsupported_req).
+    if let Some([w0, w1, w2, w3, _w4]) = read_seqlock_words::<5>(io, 2536) {
+        let raw_gen = w0 as u32;
+        let link_gen = if raw_gen == 0 {
+            0
+        } else {
+            ((raw_gen >> 16) & 0xf) + 1
+        };
+        let corr = ((w0 >> 32) as u32)
+            .saturating_add(w1 as u32)
+            .saturating_add((w1 >> 32) as u32)
+            .saturating_add(w2 as u32)
+            .saturating_add((w2 >> 32) as u32);
+        let fatal = (w3 >> 32) as u32;
+        out.pcie_gen = Some(link_gen);
+        out.pcie_corr_errors = Some(corr);
+        out.pcie_fatal_errors = Some(fatal);
+    }
+
+    // fanCoolerStatus @ 2584: rpmCurr[0..16] @ +8.
+    if let Some([w0]) = read_seqlock_words::<1>(io, 2584) {
+        out.fan_rpm_0 = Some(w0 as u32);
+        out.fan_rpm_1 = Some((w0 >> 32) as u32);
+    }
+
+    out
 }
 
 /// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (Linux), `_TESLA` and `_MIN` (`nvrm_registry.h`; 500, 100, 100 in

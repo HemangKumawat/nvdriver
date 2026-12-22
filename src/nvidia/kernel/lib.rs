@@ -587,3 +587,22 @@ pub extern "C" fn nv_rs_ga10x_pending_tgp_restore_for_probe(
         false
     }
 }
+
+/// Returns `0` when toggling `disable_cuda_p2` is safe (no outstanding `0x0080_1909`
+/// references on any mirrored device), or `-EBUSY` (`-16`) otherwise.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        if gsp_route::cuda_p2_toggle_allowed() {
+            0
+        } else {
+            -16 // -EBUSY
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        0
+    }
+}

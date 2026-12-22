@@ -1058,3 +1058,9 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
 /// Guest stub for the ACPI NVPCF power-mode notification. The EDU guest has no GA10x power path.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
+
+/// Guest stub of the runtime `disable_cuda_p2` idle check.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
+    0
+}

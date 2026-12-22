@@ -71,6 +71,98 @@ struct nv_rs_hwmon_sample {
     u32 source_deadline_ms;
 };
 
+/* Bitmask bits for nv_rs_llm_health::valid_mask (must match kernel::ga10x::LLM_VALID_*). */
+#define NV_RS_LLM_VALID_FAN        (1u << 0)
+#define NV_RS_LLM_VALID_VID_UTIL   (1u << 1)
+#define NV_RS_LLM_VALID_THROTTLE   (1u << 2)
+#define NV_RS_LLM_VALID_ECC        (1u << 3)
+#define NV_RS_LLM_VALID_PCIE       (1u << 4)
+#define NV_RS_LLM_VALID_CLK_BOUNDS (1u << 5)
+#define NV_RS_LLM_VALID_VRAM_FREE  (1u << 6)
+#define NV_RS_LLM_VALID_FAN1       (1u << 7)
+
+/* Layout-identical to Rust `kernel::ga10x::LlmHealth` (128 bytes, explicit padding). */
+struct nv_rs_llm_health {
+    u32 valid_mask;
+    u8 gsp_running;
+    u8 rusd_linked;
+    u8 in_lockdown;
+    u8 gmc_mode;
+    u32 gsp_init_ms;
+    u32 xid_count;
+    u32 last_xid;
+    u32 fan_rpm_0;
+    u32 fan_rpm_1;
+    u32 nvenc_util_pct;
+    u32 nvdec_util_pct;
+    u32 throttle_reasons;
+    u32 pcie_gen;
+    u32 pcie_corr_errors;
+    u32 pcie_fatal_errors;
+    s32 clk_gpc_min_mhz;
+    s32 clk_gpc_max_mhz;
+    s32 clk_mem_min_mhz;
+    s32 clk_mem_max_mhz;
+    u32 reserved_pad;
+    u64 rpc_ok_count;
+    u64 rpc_err_count;
+    u64 ecc_corrected;
+    u64 ecc_uncorrected;
+    u64 vram_total_bytes;
+    u64 vram_free_bytes;
+    u64 bar1_size_bytes;
+};
+
+/* Bitmask bits for nv_rs_deep_telemetry::valid_mask (must match kernel::ga10x::DEEP_VALID_*). */
+#define NV_RS_DEEP_VALID_RAILS      (1u << 0)
+#define NV_RS_DEEP_VALID_THERMALS   (1u << 1)
+#define NV_RS_DEEP_VALID_FAN_PWM    (1u << 2)
+#define NV_RS_DEEP_VALID_DIE_INFO   (1u << 3)
+#define NV_RS_DEEP_VALID_RUSD_EXTRA (1u << 4)
+#define NV_RS_DEEP_VALID_PEX12V     (1u << 5)
+#define NV_RS_DEEP_VALID_EXT12V     (1u << 6)
+#define NV_RS_DEEP_VALID_TPC        (1u << 7)
+
+/* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (144 bytes, zero padding). */
+struct nv_rs_deep_telemetry {
+    u32 valid_mask;
+    u32 total_mw;
+    u32 total_ma;
+    u32 total_mv;
+    u32 pex12v_mw;
+    u32 pex12v_ma;
+    u32 pex12v_mv;
+    u32 ext12v_mw;
+    u32 ext12v_ma;
+    u32 ext12v_mv;
+    u32 nvvdd_mw;
+    u32 nvvdd_ma;
+    u32 nvvdd_mv;
+    u32 msvdd_mw;
+    u32 msvdd_ma;
+    u32 msvdd_mv;
+    u32 inst_power_mw;
+    u32 video_clock_mhz;
+    s32 core_mc;
+    s32 hotspot_mc;
+    s32 mem_mc;
+    s32 target_mc;
+    s32 slowdown_mc;
+    s32 shutdown_mc;
+    s32 hotspot_max_mc;
+    s32 mem_max_mc;
+    u32 fan0_pwm_pct;
+    u32 fan1_pwm_pct;
+    u32 phys_gpc_mask;
+    u32 gpc_count;
+    u32 tpc_count;
+    u32 sm_count;
+    u32 rop_count;
+    u32 l2_kib;
+    u32 bus_bits;
+    u32 ram_type_vendor;
+};
+
 /* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */
 typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
 

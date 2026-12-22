@@ -606,3 +606,53 @@ pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
         0
     }
 }
+
+/// Sets live GPU TGP power limit in milliwatts (`0x2080_e61e`) on an active GA10x+ GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::set_power_limit_mw(gpu_id, limit_mw)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, limit_mw);
+        -19
+    }
+}
+
+/// Populates zero-RPC kernel LLM health & fault introspection counters for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_llm_health(gpu_id: u32, out: *mut core::ffi::c_void) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::llm_health(gpu_id, out.cast::<ga10x::LlmHealth>())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, out);
+        -19
+    }
+}
+
+/// Populates deep R620 power rails (12V-2x6 / PCIe / NVVDD / MSVDD), thermal junctions
+/// (Core / Hotspot / GDDR7), fan PWM duty, and die floorplan for `gpu_id`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_deep_telemetry(
+    gpu_id: u32,
+    query_mask: u32,
+    out: *mut core::ffi::c_void,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::deep_telemetry(gpu_id, query_mask, out.cast::<ga10x::R620DeepTelemetry>())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, query_mask, out);
+        -19
+    }
+}

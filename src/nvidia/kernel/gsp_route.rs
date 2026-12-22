@@ -15534,7 +15534,12 @@ pub(crate) fn rusd_link(
     // policy; the adapter's `hwmon_poll_ms` only sets how often the host reads the buffer, and its passive setting
     // does not withdraw the request. Values written for an earlier link are not served until they change.
     if g.gmc() {
-        node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
+        node.classes
+            .rusd
+            .add_kernel_mask(gpu, rusd::hwmon_poll_mask() | rusd::KERNEL_TELEMETRY_MASK);
+        if !shadow {
+            g.rusd_kaddr = os.kernel_address(b.pages).unwrap_or(0) as usize;
+        }
     }
     g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
     // the hwmon adapter drops values it read in an earlier session, however fresh they are

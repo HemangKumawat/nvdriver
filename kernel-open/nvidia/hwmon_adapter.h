@@ -80,6 +80,8 @@ struct nv_rs_hwmon_sample {
 #define NV_RS_LLM_VALID_CLK_BOUNDS (1u << 5)
 #define NV_RS_LLM_VALID_VRAM_FREE  (1u << 6)
 #define NV_RS_LLM_VALID_FAN1       (1u << 7)
+#define NV_RS_LLM_VALID_GPC_BOUNDS (1u << 8)
+#define NV_RS_LLM_VALID_MEM_BOUNDS (1u << 9)
 
 /* Layout-identical to Rust `kernel::ga10x::LlmHealth` (128 bytes, explicit padding). */
 struct nv_rs_llm_health {
@@ -119,9 +121,21 @@ struct nv_rs_llm_health {
 #define NV_RS_DEEP_VALID_FAN_PWM    (1u << 2)
 #define NV_RS_DEEP_VALID_DIE_INFO   (1u << 3)
 #define NV_RS_DEEP_VALID_RUSD_EXTRA (1u << 4)
-#define NV_RS_DEEP_VALID_PEX12V     (1u << 5)
-#define NV_RS_DEEP_VALID_EXT12V     (1u << 6)
-#define NV_RS_DEEP_VALID_TPC        (1u << 7)
+#define NV_RS_DEEP_VALID_PEX12V        (1u << 5)
+#define NV_RS_DEEP_VALID_EXT12V        (1u << 6)
+#define NV_RS_DEEP_VALID_TPC           (1u << 7)
+#define NV_RS_DEEP_VALID_TOTAL         (1u << 8)
+#define NV_RS_DEEP_VALID_NVVDD         (1u << 9)
+#define NV_RS_DEEP_VALID_MSVDD         (1u << 10)
+#define NV_RS_DEEP_VALID_INST_PWR      (1u << 11)
+#define NV_RS_DEEP_VALID_VIDEO_CLK     (1u << 12)
+#define NV_RS_DEEP_VALID_THERM_CORE    (1u << 13)
+#define NV_RS_DEEP_VALID_THERM_HOTSPOT (1u << 14)
+#define NV_RS_DEEP_VALID_THERM_MEM     (1u << 15)
+#define NV_RS_DEEP_VALID_THERM_LIMITS  (1u << 16)
+#define NV_RS_DEEP_VALID_HOTSPOT_MAX   (1u << 17)
+#define NV_RS_DEEP_VALID_MEM_MAX       (1u << 18)
+#define NV_RS_DEEP_VALID_FAN1_PWM      (1u << 19)
 
 /* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (144 bytes, zero padding). */
 struct nv_rs_deep_telemetry {

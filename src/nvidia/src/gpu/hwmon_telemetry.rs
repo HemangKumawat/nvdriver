@@ -537,18 +537,7 @@ pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
 /// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
 /// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
 pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
-    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
-    if !(30_000..=150_000).contains(&max_mc) {
-        return None;
-    }
-    let abs = |off: usize| -> Option<i64> {
-        let raw = rd32(buf, off)? as i32;
-        (raw != 0xff00).then_some(max_mc - fxp24_8_to_millic_i64(raw))
-    };
-    let (a, b) = (abs(0x18)?, abs(0x1c)?);
-    let (lo, hi) = (a.min(b), a.max(b));
-    ((30_000..=150_000).contains(&lo) && hi <= 150_000 && lo != hi)
-        .then_some((lo as i32, hi as i32))
+    decode_r620_thermal_policy_limits(buf, gpu_max_idx).map(|(_, lo, hi)| (lo, hi))
 }
 
 /// Extracts the power monitor channel mask from a `0x2080_a612` reply.
@@ -705,46 +694,9 @@ const RUSD_SECTION_MAX: usize = 64;
 /// power limit, clocks, P-state.
 const RUSD_SECTIONS: usize = 5;
 
-/// How recently each section [`sample_from_rusd`] reads last changed. A section GSP-RM stopped updating keeps a valid
-/// timestamp, so validity alone would serve its last values indefinitely: a section's fields are served only while
-/// its `lastModifiedTimestamp` (or sequence number) has changed within the allowed age. A change is dated at the read
-/// before the one that saw it, the earliest time it can have happened, so its age is never understated: after a read
-/// gap longer than the allowed age a change is not served until the next one, while sections read more often than
-/// that stay served. The first value seen after [`RusdFreshness::new`] (a GPU's RUSD buffer just linked, or linked
-/// again) is a baseline of unknown age and is not served until it changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RusdFreshness {
-    seq: [Option<u64>; RUSD_SECTIONS],
-    changed_ns: [Option<u64>; RUSD_SECTIONS],
-    read_ns: [u64; RUSD_SECTIONS],
-}
-
-impl RusdFreshness {
-    pub const fn new() -> Self {
-        Self {
-            seq: [None; RUSD_SECTIONS],
-            changed_ns: [None; RUSD_SECTIONS],
-            read_ns: [0; RUSD_SECTIONS],
-        }
-    }
-
-    /// Records section `i`'s valid timestamp `seq` read at `now_ns`; the age of its last change when that is at most
-    /// `max_age_ns`, counting the change from the previous read of the section.
-    fn fresh(&mut self, i: usize, seq: u64, now_ns: u64, max_age_ns: u64) -> Option<u64> {
-        match self.seq[i] {
-            Some(last) if last == seq => {}
-            Some(_) => {
-                self.seq[i] = Some(seq);
-                self.changed_ns[i] = Some(self.read_ns[i]);
-            }
-            None => self.seq[i] = Some(seq),
-        }
-        self.read_ns[i] = now_ns;
-        self.changed_ns[i]
-            .map(|t| now_ns.saturating_sub(t))
-            .filter(|&age| age <= max_age_ns)
-    }
-}
+/// How recently each section [`sample_from_rusd`] reads last changed (shared with extended R620
+/// telemetry via [`crate::rmapi::rusd::SectionFreshness`]).
+pub type RusdFreshness = crate::rmapi::rusd::SectionFreshness<RUSD_SECTIONS>;
 
 /// When a section's fields are read: the freshness state, the section's index in it, the time of the read, the
 /// allowed age of the section's last change, and the measurement time of the oldest section served so far.
@@ -789,7 +741,7 @@ fn rusd_fields<const N: usize>(
     let seq = crate::le::idx::u64(data, 0);
     let Some(age) = clock
         .fresh
-        .fresh(index, seq, clock.now_ns, clock.max_age_ns)
+        .fresh_age(index, seq, clock.now_ns, clock.max_age_ns)
     else {
         return (out, 0);
     };
@@ -1336,13 +1288,12 @@ pub fn decode_r620_pwr_monitor_status(buf: &[u8], ch: &R620PwrChannels) -> Optio
         Some((mw, ma, uv / 1000))
     };
     let mut out = R620PowerRails::default();
-    if let Some((mw, ma, mv)) = read_ch(ch.total) {
-        if mw > 0 || ma > 0 || mv > 0 {
-            out.total_mw = mw;
-            out.total_ma = ma;
-            out.total_mv = mv;
-            out.rail_mask |= R620_RAIL_TOTAL;
-        }
+    if let Some((mw, ma, mv)) = read_ch(ch.total).filter(|&(mw, ma, mv)| mw > 0 || ma > 0 || mv > 0)
+    {
+        out.total_mw = mw;
+        out.total_ma = ma;
+        out.total_mv = mv;
+        out.rail_mask |= R620_RAIL_TOTAL;
     } else if let Some(tot) = rd32(buf, 36).filter(|&v| v > 0) {
         out.total_mw = tot;
         out.rail_mask |= R620_RAIL_TOTAL;
@@ -1417,7 +1368,7 @@ pub fn decode_r620_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<
 /// Each policy `idx` sits at `0x2fc + idx * 0xa0` with current S24.8 temp at `+4` and limit at `+0x3c`.
 pub fn decode_r620_thermal_policy_status(buf: &[u8], mask: u32) -> R620ThermalStatus {
     let mut out = R620ThermalStatus::default();
-    let read_pol = |idx: u8| -> Option<(i32, i32)> {
+    let read_pol = |idx: u8| -> Option<(i32, i64)> {
         if idx >= 16 || (mask & (1u32 << idx)) == 0 {
             return None;
         }
@@ -1427,7 +1378,7 @@ pub fn decode_r620_thermal_policy_status(buf: &[u8], mask: u32) -> R620ThermalSt
         }
         let cur = fxp24_8_to_millic_i64(rd32(buf, base + 0x04)? as i32);
         let lim = fxp24_8_to_millic_i64(rd32(buf, base + 0x3c)? as i32);
-        ((-40_000..=150_000).contains(&cur) && cur != 0).then_some((cur as i32, lim as i32))
+        ((-40_000..=150_000).contains(&cur) && cur != 0).then_some((cur as i32, lim))
     };
     if let Some((cur, _)) = read_pol(0) {
         out.core_mc = Some(cur);
@@ -1435,13 +1386,13 @@ pub fn decode_r620_thermal_policy_status(buf: &[u8], mask: u32) -> R620ThermalSt
     if let Some((cur, lim)) = read_pol(1) {
         out.hotspot_mc = Some(cur);
         if (30_000..=150_000).contains(&lim) {
-            out.hotspot_max_mc = Some(lim);
+            out.hotspot_max_mc = Some(lim as i32);
         }
     }
     if let Some((cur, lim)) = read_pol(4) {
         out.mem_mc = Some(cur);
         if (30_000..=150_000).contains(&lim) {
-            out.mem_max_mc = Some(lim);
+            out.mem_max_mc = Some(lim as i32);
         }
     }
     out
@@ -1449,7 +1400,8 @@ pub fn decode_r620_thermal_policy_status(buf: &[u8], mask: u32) -> R620ThermalSt
 
 /// Decodes R620 `0x2080_852f` (`FAN_COOLER_GET_STATUS`, 844 B) PWM duty percentages `(fan0_pct, fan1_pct)`.
 /// Each cooler entry sits at `0x0c + idx * 0x34` with U16.16 fraction at `+0x0c`.
-pub fn decode_r620_fan_cooler_pwm(buf: &[u8], mask: u32) -> Option<(u8, u8)> {
+/// Returns `fan1_pct = None` when fan 1 is absent from `mask`, while preserving valid `Some(0)` duty.
+pub fn decode_r620_fan_cooler_pwm(buf: &[u8], mask: u32) -> Option<(u8, Option<u8>)> {
     if buf.len() < 0x0c + 0x34 || mask == 0 {
         return None;
     }
@@ -1469,7 +1421,7 @@ pub fn decode_r620_fan_cooler_pwm(buf: &[u8], mask: u32) -> Option<(u8, u8)> {
         Some(pct)
     };
     let f0 = read_pct(0)?;
-    let f1 = read_pct(1).unwrap_or(0);
+    let f1 = read_pct(1);
     Some((f0, f1))
 }
 
@@ -2313,6 +2265,20 @@ mod tests {
         assert_eq!(pex_rails.rail_mask, R620_RAIL_PEX12V);
         assert_eq!(pex_rails.pex12v_mv, 11_930);
 
+        // All-zero total channel falls back to header total at +36; wholly empty stays None.
+        let tot_ch = R620PwrChannels {
+            mask: 1 << 0,
+            total: 0,
+            ..R620PwrChannels::default()
+        };
+        assert_eq!(decode_r620_pwr_monitor_status(&empty_pms, &tot_ch), None);
+        let mut hdr_pms = vec![0u8; LEN_PMGR_PWR_MONITOR_GET_STATUS_R620];
+        wr32(&mut hdr_pms, 36, 60_000);
+        let hdr_rails = decode_r620_pwr_monitor_status(&hdr_pms, &tot_ch)
+            .expect("header total fallback must trigger when total channel is all zeros");
+        assert_eq!(hdr_rails.rail_mask, R620_RAIL_TOTAL);
+        assert_eq!(hdr_rails.total_mw, 60_000);
+
         // 3. THERMAL_POLICY_GET_CONTROL (88 / 90 / 93 C) + GET_STATUS (Core / Hotspot / GDDR7)
         let mut tpc = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
         assert!(encode_r620_boardobj_req(&mut tpc, 0x13));
@@ -2339,12 +2305,20 @@ mod tests {
             (th.hotspot_max_mc, th.mem_max_mc),
             (Some(105_000), Some(105_000))
         );
+        // Out-of-range raw limit that would wrap into 30_000..=150_000 as i32 must be rejected.
+        wr32(&mut tps, 0x3d8, 1_099_520_000);
+        let th_wrap = decode_r620_thermal_policy_status(&tps, 0x13);
+        assert_eq!(th_wrap.hotspot_mc, Some(71_250));
+        assert_eq!(th_wrap.hotspot_max_mc, None);
 
-        // 4. FAN_COOLER_GET_STATUS PWM %
+        // 4. FAN_COOLER_GET_STATUS PWM % (dual-fan, single-fan, and valid 0% fan1)
         let mut fcs = vec![0u8; LEN_FAN_COOLER_GET_STATUS_R620];
         wr32(&mut fcs, 0x0c + 0x0c, 19_661); // 30%
         wr32(&mut fcs, 0x40 + 0x0c, 26_214); // 40%
-        assert_eq!(decode_r620_fan_cooler_pwm(&fcs, 0x3), Some((30, 40)));
+        assert_eq!(decode_r620_fan_cooler_pwm(&fcs, 0x3), Some((30, Some(40))));
+        assert_eq!(decode_r620_fan_cooler_pwm(&fcs, 0x1), Some((30, None)));
+        wr32(&mut fcs, 0x40 + 0x0c, 0); // 0% valid on dual-fan GPU
+        assert_eq!(decode_r620_fan_cooler_pwm(&fcs, 0x3), Some((30, Some(0))));
 
         // 5. FB_GET_INFO_V2 (256-bit GDDR7 48MiB L2 SK Hynix)
         let mut fb = vec![0u8; LEN_FB_GET_INFO_V2];

@@ -78,10 +78,12 @@ int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 
 static u32 mock_last_power_limit_mw;
 static int mock_power_limit_rc;
+static u32 mock_power_limit_confirmed_mw;
 int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw)
 {
-    (void)gpu_id;
     mock_last_power_limit_mw = limit_mw;
+    if (mock_power_limit_rc == 0 && mock_power_limit_confirmed_mw != 0)
+        nv_rs_hwmon_set_limits(gpu_id, mock_power_limit_confirmed_mw, 0, 0);
     return mock_power_limit_rc;
 }
 
@@ -1917,7 +1919,7 @@ static int dummy_custom_poll_for_cap_test(void *cookie, struct nv_rs_hwmon_sampl
 
 static void test_power_cap_write_and_llm_health(void)
 {
-    char buf[512];
+    char buf[4096];
     long val = 0;
 
     /* Custom poll_fn slot must expose power1_cap as read-only 0444 (matching write -EOPNOTSUPP). */
@@ -1937,19 +1939,29 @@ static void test_power_cap_write_and_llm_health(void)
     mock_power_limit_rc = 0;
     CHECK(nv_rs_hwmon_is_visible(dev_get_drvdata(&mock_dev), hwmon_power, hwmon_power_cap, 0) == 0644,
           "power1_cap is root-writable 0644 for built-in GSP-RM slot");
-    /* Reject out-of-safety-bounds values before calling Rust. */
-    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 50000000L) == -EINVAL,
-          "power1_cap rejects < 100 W");
-    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 900000000L) == -EINVAL,
-          "power1_cap rejects > 600 W");
-    /* Valid write (295 W = 295_000_000 uW) calls Rust with 295_000 mW and updates cache. */
+    /* Reject out-of-safety-bounds values before calling Rust (1 W..1500 W conversion guard). */
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 500000L) == -EINVAL,
+          "power1_cap rejects < 1 W");
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 2000000000L) == -EINVAL,
+          "power1_cap rejects > 1500 W");
+    /* 55 W Ada laptop power cap passes conversion guard and reaches Rust/firmware. */
+    mock_power_limit_confirmed_mw = 0;
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 55000000L) == 0,
+          "power1_cap forwards 55 W laptop cap to Rust");
+    CHECK(mock_last_power_limit_mw == 55000, "power1_cap forwards 55000 mW");
+    /* Without confirmed firmware readback, hwmon_write must not fabricate a cached power1_cap. */
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == -ENODATA,
+          "power1_cap is not fabricated without firmware readback");
+    /* Valid write with firmware arbitrated readback publishes the confirmed effective cap. */
+    mock_power_limit_confirmed_mw = 290000;
     CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 295000000L) == 0,
           "power1_cap accepts valid 295 W");
     CHECK(mock_last_power_limit_mw == 295000, "power1_cap forwards mW to Rust");
-    mock_poll_rc = -ENODEV;
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
-              val == 295000000L,
-          "power1_cap read reflects newly written limit");
+              val == 290000000L,
+          "power1_cap read reflects firmware-confirmed arbitrated limit");
+    mock_power_limit_confirmed_mw = 0;
 
     /* LLM health introspection attributes return -ENODATA when unavailable, live data when ready. */
     mock_llm_health_rc = -ENODEV;
@@ -2006,42 +2018,85 @@ static void test_power_cap_write_and_llm_health(void)
     CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
               strstr(buf, "running=1 gmc=1 rusd=1") != NULL &&
               strstr(buf, "vram_free=") == NULL &&
-              strstr(buf, "gpc_max_mhz=1000 mem_min_mhz=-2000 mem_max_mhz=6000") != NULL,
-          "gsp_health omits vram_free when NV_RS_LLM_VALID_VRAM_FREE is unset");
-    mock_llm_health.valid_mask |= NV_RS_LLM_VALID_VRAM_FREE;
+              strstr(buf, "gpc_min_mhz=") == NULL &&
+              strstr(buf, "mem_min_mhz=") == NULL,
+          "gsp_health omits vram_free and clock bounds when their valid bits are unset");
+    mock_llm_health.valid_mask |= NV_RS_LLM_VALID_VRAM_FREE | NV_RS_LLM_VALID_GPC_BOUNDS;
     CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
-              strstr(buf, "vram_free=") != NULL,
-          "gsp_health prints vram_free when NV_RS_LLM_VALID_VRAM_FREE is set");
+              strstr(buf, "vram_free=") != NULL &&
+              strstr(buf, "gpc_min_mhz=-1000 gpc_max_mhz=1000") != NULL &&
+              strstr(buf, "mem_min_mhz=") == NULL,
+          "gsp_health prints only domains with valid clock bounds");
+    mock_llm_health.valid_mask |= NV_RS_LLM_VALID_MEM_BOUNDS;
+    CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
+              strstr(buf, "mem_min_mhz=-2000 mem_max_mhz=6000") != NULL,
+          "gsp_health prints mem clock bounds when NV_RS_LLM_VALID_MEM_BOUNDS is set");
 
-    /* Deep power_rails: omit dv_mv when pex12v is absent; print dv_mv when both measured. */
+    /* Deep power_rails: omit unmeasured rails, dv_mv, and inst_mw unless valid bits are set. */
     memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
     mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_RAILS | NV_RS_DEEP_VALID_EXT12V;
     mock_deep_telemetry.ext12v_mv = 11742;
     mock_deep_telemetry_rc = 0;
     CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
-              strstr(buf, "dv_mv=") == NULL,
-          "power_rails omits dv_mv when pex12v is absent");
-    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_PEX12V;
+              strstr(buf, "ext12v_mv=11742") != NULL &&
+              strstr(buf, "total_mw=") == NULL &&
+              strstr(buf, "pex12v_mw=") == NULL &&
+              strstr(buf, "dv_mv=") == NULL &&
+              strstr(buf, "inst_mw=") == NULL,
+          "power_rails omits unmeasured rails, dv_mv, and inst_mw");
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_INST_PWR;
     mock_deep_telemetry.pex12v_mv = 11896;
+    mock_deep_telemetry.inst_power_mw = 210000;
     CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
-              strstr(buf, "dv_mv=154 ") != NULL,
-          "power_rails prints dv_mv when both pex12v and ext12v are measured");
+              strstr(buf, "dv_mv=154") != NULL &&
+              strstr(buf, "inst_mw=210000") != NULL,
+          "power_rails prints dv_mv and inst_mw when both are valid");
 
-    /* Deep die_info: omit tpcs/sms/cuda_cores unless all GPCs replied (NV_RS_DEEP_VALID_TPC). */
+    /* Deep thermals: omit mem_mc/mem_max_mc when memory thermal policy is absent. */
+    memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_THERMALS | NV_RS_DEEP_VALID_THERM_CORE |
+                                     NV_RS_DEEP_VALID_THERM_HOTSPOT | NV_RS_DEEP_VALID_HOTSPOT_MAX;
+    mock_deep_telemetry.core_mc = 48000;
+    mock_deep_telemetry.hotspot_mc = 56000;
+    mock_deep_telemetry.hotspot_max_mc = 95000;
+    CHECK(thermals_show(&mock_dev, &dev_attr_thermals, buf) > 0 &&
+              strstr(buf, "core_mc=48000 hotspot_mc=56000 hotspot_max_mc=95000") != NULL &&
+              strstr(buf, "mem_mc=") == NULL &&
+              strstr(buf, "mem_max_mc=") == NULL,
+          "thermals omits unmeasured memory temperature fields");
+
+    /* Deep fan_pwm_pct: omit fan1 unless NV_RS_DEEP_VALID_FAN1_PWM is set, preserve valid 0%. */
+    memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_FAN_PWM;
+    mock_deep_telemetry.fan0_pwm_pct = 42;
+    mock_deep_telemetry.fan1_pwm_pct = 0;
+    CHECK(fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) > 0 &&
+              strcmp(buf, "42\n") == 0,
+          "fan_pwm_pct omits absent second fan");
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_FAN1_PWM;
+    CHECK(fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) > 0 &&
+              strcmp(buf, "42 0\n") == 0,
+          "fan_pwm_pct preserves valid 0% second fan when NV_RS_DEEP_VALID_FAN1_PWM is set");
+
+    /* Deep die_info: omit tpcs/sms/cuda_cores and video_mhz unless their valid bits are set. */
+    memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
     mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_DIE_INFO;
     mock_deep_telemetry.phys_gpc_mask = 0x3f;
     mock_deep_telemetry.gpc_count = 6;
     mock_deep_telemetry.rop_count = 96;
     CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
               strstr(buf, "gpcs=6 rops=96") != NULL &&
-              strstr(buf, "tpcs=") == NULL,
-          "die_info omits partial tpcs/sms/cuda_cores when NV_RS_DEEP_VALID_TPC is unset");
-    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_TPC;
+              strstr(buf, "tpcs=") == NULL &&
+              strstr(buf, "video_mhz=") == NULL,
+          "die_info omits partial tpcs/sms/cuda_cores and unmeasured video_mhz");
+    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_TPC | NV_RS_DEEP_VALID_VIDEO_CLK;
     mock_deep_telemetry.tpc_count = 35;
     mock_deep_telemetry.sm_count = 70;
+    mock_deep_telemetry.video_clock_mhz = 1650;
     CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
-              strstr(buf, "tpcs=35 sms=70 cuda_cores=8960") != NULL,
-          "die_info prints tpcs/sms/cuda_cores when NV_RS_DEEP_VALID_TPC is set");
+              strstr(buf, "tpcs=35 sms=70 cuda_cores=8960") != NULL &&
+              strstr(buf, "video_mhz=1650") != NULL,
+          "die_info prints tpcs/sms/cuda_cores and video_mhz when valid");
     mock_deep_telemetry_rc = -ENODEV;
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }

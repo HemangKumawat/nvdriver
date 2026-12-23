@@ -1214,3 +1214,32 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     p.0[2320 / 8] = (52 * 256 + 128) as u64;
     assert_eq!(read_r620_telemetry(&p).temp_mc, None);
 }
+
+#[test]
+fn read_r620_telemetry_fresh_requires_change_and_expires_stale_sections() {
+    let mut p = Pages::new();
+    let mut fresh = RusdExtFreshness::new();
+    let mut got = RusdTelemetry::default();
+    let max_age = 3_000_000_000u64; // 3 s
+
+    p.0[2584 / 8] = SEQ_START + 2;
+    p.0[2592 / 8] = (1400u64 << 32) | 1500u64;
+    // First read after session link only establishes baseline (unknown age) -> None.
+    read_r620_telemetry_fresh_into(&p, &mut fresh, 10_000_000_000, max_age, &mut got);
+    assert_eq!(got.fan_rpm_0, None);
+    // Unchanged timestamp remains baseline -> None.
+    read_r620_telemetry_fresh_into(&p, &mut fresh, 11_000_000_000, max_age, &mut got);
+    assert_eq!(got.fan_rpm_0, None);
+    // Background observer tick advances baseline -> slow scrape later sees fresh data.
+    p.0[2584 / 8] = SEQ_START + 4;
+    observe_r620_telemetry_freshness(&p, &mut fresh, 12_000_000_000);
+    read_r620_telemetry_fresh_into(&p, &mut fresh, 13_500_000_000, max_age, &mut got);
+    assert_eq!(got.fan_rpm_0, Some(1500));
+    // Stale section expires at 15s (age = 15s - 11s = 4s > 3s).
+    read_r620_telemetry_fresh_into(&p, &mut fresh, 15_000_000_000, max_age, &mut got);
+    assert_eq!(got.fan_rpm_0, None);
+    // In-place reset drops baseline cleanly.
+    fresh.reset();
+    read_r620_telemetry_fresh_into(&p, &mut fresh, 16_000_000_000, max_age, &mut got);
+    assert_eq!(got.fan_rpm_0, None);
+}

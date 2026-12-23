@@ -891,25 +891,55 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
 }
 
 /// Live client-VRAM free bytes for `gpu_id` over `[base, last]` without any GSP-RM RPC.
-/// Returns `None` when the RM node is unavailable or VRAM accounting fails, so callers never
-/// misreport the entire client range as free.
+/// Includes pinned scrub spans and caller-supplied dynamic BAR1 pinned ranges so pinned VRAM is
+/// counted as occupied until its pin retires.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_vram_free_bytes(gpu_id: u32, base: u64, last: u64) -> Option<u64> {
+pub(crate) unsafe fn ga10x_vram_free_bytes(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    has_bar1_pins: bool,
+    visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
+) -> Option<u64> {
     if base > last {
         return None;
     }
     let total = last.saturating_sub(base).saturating_add(1);
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing `RMAPI_NODE_PTR` lifetime and
+    // mutable access to `(*node_ptr).classes.memory`; the callback only reads `&g.dyn_bar1`.
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return None;
         }
         let region = nv_rs_core::rmapi::memory::Extent { base, last };
-        match (*node_ptr).classes.memory.video_heap_stats(gpu_id, region) {
+        match (*node_ptr)
+            .classes
+            .memory
+            .video_heap_stats_with_pins_no_retry(gpu_id, region, has_bar1_pins, visit_bar1_pins)
+        {
             Ok((used, _)) => Some(total.saturating_sub(used)),
             Err(_) => None,
         }
+    }
+}
+
+/// Reads freshness-checked extended R620 RUSD telemetry into `out` via the live RUSD mapping
+/// (`gsp_route::rusd_ext_telemetry`, zero RPCs). Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_ext_telemetry(
+    g: &mut crate::ga10x::Ga10xGpu,
+    out: &mut nv_rs_core::rmapi::rusd::RusdTelemetry,
+) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing `RMAPI_NODE_PTR` lifetime and
+    // mutable access to `(*node_ptr).classes.rusd` while `g` is exclusively borrowed.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        crate::gsp_route::rusd_ext_telemetry(&mut *node_ptr, &mut KernelOs, g, out)
     }
 }
 

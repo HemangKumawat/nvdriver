@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -158,7 +159,23 @@ struct device_attribute {
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
 
-#define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
+static inline int nv_rs_mock_scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list args;
+    int n;
+
+    if (size == 0)
+        return 0;
+    va_start(args, fmt);
+    n = vsnprintf(buf, size, fmt, args);
+    va_end(args);
+    if (n < 0)
+        return 0;
+    return (size_t)n >= size ? (int)(size - 1) : n;
+}
+#define sysfs_emit(buf, fmt, ...) nv_rs_mock_scnprintf((buf), 4096, fmt, ##__VA_ARGS__)
+#define sysfs_emit_at(buf, at, fmt, ...) \
+    ((size_t)(at) < 4096 ? nv_rs_mock_scnprintf((buf) + (at), 4096 - (size_t)(at), fmt, ##__VA_ARGS__) : 0)
 
 enum hwmon_sensor_types {
     hwmon_temp, hwmon_in, hwmon_curr, hwmon_power, hwmon_energy,

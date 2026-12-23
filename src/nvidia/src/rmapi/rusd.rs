@@ -356,8 +356,127 @@ pub struct RusdTelemetry {
     pub fan_rpm_1: Option<u32>,
 }
 
-/// Reads up to `N` 8-byte words starting at `base + 8` under RUSD's seqlock (`lastModifiedTimestamp` at `base`).
-fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option<[u64; N]> {
+/// Number of independent R620 RUSD telemetry sections tracked by [`RusdExtFreshness`].
+pub const RUSD_EXT_SECTIONS: usize = 12;
+
+/// Byte offsets of the 12 R620 `NV00DE_SHARED_DATA` sections tracked by [`RusdExtFreshness`].
+const RUSD_EXT_BASES: [usize; RUSD_EXT_SECTIONS] = [
+    72, 112, 1992, 2040, 2280, 2296, 2312, 2472, 2496, 2520, 2536, 2584,
+];
+
+/// Per-section RUSD timestamp freshness tracker shared by core hwmon (`N = 5`) and extended R620
+/// telemetry (`N = 12`). Uses all-zero-valid primitive fields (sound under `Heap::zeroed()`) and
+/// an in-place [`Self::reset`] loop to avoid large aggregate `memset` calls in kernel objects.
+///
+/// The first timestamp seen after [`Self::new`] / [`Self::reset`] establishes a baseline of
+/// unknown age (not served until it changes). A subsequent change is dated to the previous read,
+/// and served only while `now_ns - changed_ns <= max_age_ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionFreshness<const N: usize> {
+    seq: [u64; N],
+    changed_ns: [u64; N],
+    read_ns: [u64; N],
+    seen_mask: u16,
+    changed_mask: u16,
+}
+
+impl<const N: usize> Default for SectionFreshness<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> SectionFreshness<N> {
+    pub const fn new() -> Self {
+        Self {
+            seq: [0; N],
+            changed_ns: [0; N],
+            read_ns: [0; N],
+            seen_mask: 0,
+            changed_mask: 0,
+        }
+    }
+
+    /// Resets all section state in place without a bulk aggregate `memset`.
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        // black_box keeps LLVM from turning these stores into a memset call.
+        let mut i = 0usize;
+        while i < N {
+            self.seq[i] = core::hint::black_box(0);
+            self.changed_ns[i] = core::hint::black_box(0);
+            self.read_ns[i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.seen_mask = 0;
+        self.changed_mask = 0;
+    }
+
+    /// Records section `i`'s valid timestamp `seq` read at `now_ns` and returns the age of its
+    /// last observed change when that age is `<= max_age_ns`.
+    pub fn fresh_age(&mut self, i: usize, seq: u64, now_ns: u64, max_age_ns: u64) -> Option<u64> {
+        if i >= N || i >= 16 {
+            return None;
+        }
+        let bit = 1u16 << i;
+        if (self.seen_mask & bit) != 0 {
+            if self.seq[i] != seq {
+                self.seq[i] = seq;
+                self.changed_ns[i] = self.read_ns[i];
+                self.changed_mask |= bit;
+            }
+        } else {
+            self.seq[i] = seq;
+            self.seen_mask |= bit;
+        }
+        self.read_ns[i] = now_ns;
+        if (self.changed_mask & bit) != 0 {
+            let age = now_ns.saturating_sub(self.changed_ns[i]);
+            (age <= max_age_ns).then_some(age)
+        } else {
+            None
+        }
+    }
+
+    /// Advances section `i`'s baseline/change timestamp from a background observer tick.
+    pub fn observe(&mut self, i: usize, seq: u64, now_ns: u64) {
+        let _ = self.fresh_age(i, seq, now_ns, u64::MAX);
+    }
+}
+
+/// Per-section freshness tracker for [`read_r620_telemetry_fresh_into`].
+pub type RusdExtFreshness = SectionFreshness<RUSD_EXT_SECTIONS>;
+
+impl RusdTelemetry {
+    /// Clears all fields in place without emitting a 200-byte aggregate `memset`.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        self.temp_mc = None;
+        self.power_uw = None;
+        self.inst_power_uw = None;
+        self.power_cap_uw = None;
+        self.gpc_mhz = None;
+        self.mem_mhz = None;
+        self.video_mhz = None;
+        self.gpu_util_pct = None;
+        self.mem_util_pct = None;
+        self.nvenc_util_pct = None;
+        self.nvdec_util_pct = None;
+        self.pstate = None;
+        self.throttle_reasons = None;
+        self.ecc_corrected = None;
+        self.ecc_uncorrected = None;
+        self.pcie_gen = None;
+        self.pcie_corr_errors = None;
+        self.pcie_fatal_errors = None;
+        self.fan_rpm_0 = None;
+        self.fan_rpm_1 = None;
+    }
+}
+
+/// Reads up to `N` 8-byte words starting at `base + 8` under RUSD's seqlock (`lastModifiedTimestamp` at `base`),
+/// returning `(seq, words)` on a consistent snapshot.
+fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option<(u64, [u64; N])> {
     use core::sync::atomic::{fence, Ordering};
     for _ in 0..SHADOW_COPY_ATTEMPTS {
         let seq = io.load(base);
@@ -376,10 +495,28 @@ fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option
         }
         fence(Ordering::Acquire);
         if io.load(base) == seq {
-            return Some(words);
+            return Some((seq, words));
         }
     }
     None
+}
+
+/// Advances [`RusdExtFreshness`] across all 12 R620 RUSD sections on a background observer tick
+/// (12 volatile timestamp loads, zero payload copies, zero RPCs), so slow sysfs scrapes never starve.
+#[inline(never)]
+pub fn observe_r620_telemetry_freshness(
+    io: &impl ShadowIo,
+    fresh: &mut RusdExtFreshness,
+    now_ns: u64,
+) {
+    let mut i = 0usize;
+    while i < RUSD_EXT_SECTIONS {
+        let seq = io.load(RUSD_EXT_BASES[i]);
+        if seq_valid(seq) {
+            fresh.observe(i, seq, now_ns);
+        }
+        i += 1;
+    }
 }
 
 /// Lock-free seqlock decode of R620 `NV00DE_SHARED_DATA` (`cl00de.h` of 620.85.02).
@@ -387,10 +524,41 @@ fn read_seqlock_words<const N: usize>(io: &impl ShadowIo, base: usize) -> Option
 #[inline(never)]
 pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     let mut out = RusdTelemetry::default();
+    read_r620_telemetry_with_filter(io, &mut |_, _| true, &mut out);
+    out
+}
+
+/// Freshness-checked lock-free seqlock decode of R620 `NV00DE_SHARED_DATA` into `out` (in place,
+/// avoiding large aggregate by-value copies in kernel objects). Each section is served only after
+/// its timestamp changes from the new-session baseline and while its age is `<= max_age_ns`.
+#[inline(never)]
+pub fn read_r620_telemetry_fresh_into(
+    io: &impl ShadowIo,
+    fresh: &mut RusdExtFreshness,
+    now_ns: u64,
+    max_age_ns: u64,
+    out: &mut RusdTelemetry,
+) {
+    read_r620_telemetry_with_filter(
+        io,
+        &mut |idx, seq| fresh.fresh_age(idx, seq, now_ns, max_age_ns).is_some(),
+        out,
+    );
+}
+
+#[inline(never)]
+fn read_r620_telemetry_with_filter(
+    io: &impl ShadowIo,
+    allow: &mut dyn FnMut(usize, u64) -> bool,
+    out: &mut RusdTelemetry,
+) {
+    out.clear();
 
     // clkPublicDomainInfos @ 72: info[0]=GRAPHICS (+8), info[1]=MEMORY (+16), info[2]=VIDEO (+24).
     // Each entry: { u32 targetClkMHz, u32 actualClkKHz }.
-    if let Some([gfx, mem, vid]) = read_seqlock_words::<3>(io, 72) {
+    if let Some((seq, [gfx, mem, vid])) = read_seqlock_words::<3>(io, 72)
+        && allow(0, seq)
+    {
         let gpc_target = gfx as u32;
         let gpc_actual = (gfx >> 32) as u32;
         let gpc = if gpc_actual != 0 {
@@ -424,12 +592,16 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     }
 
     // clkThrottleInfo @ 112: reasonMask @ +8.
-    if let Some([w0]) = read_seqlock_words::<1>(io, 112) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 112)
+        && allow(1, seq)
+    {
         out.throttle_reasons = Some(w0 as u32);
     }
 
     // perfDevUtil @ 1992: { gpuPct, memPct } @ +8, engUtil[NVENC] @ +16, engUtil[NVDEC] @ +24.
-    if let Some([gm, enc, dec]) = read_seqlock_words::<3>(io, 1992) {
+    if let Some((seq, [gm, enc, dec])) = read_seqlock_words::<3>(io, 1992)
+        && allow(2, seq)
+    {
         out.gpu_util_pct = Some((gm as u32).min(100));
         out.mem_util_pct = Some(((gm >> 32) as u32).min(100));
         out.nvenc_util_pct = Some((enc as u32).min(100));
@@ -437,14 +609,18 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     }
 
     // memEcc @ 2040: count[TOTAL] = { corrVol @ +8, corrAgg @ +16, uncorrVol @ +24, uncorrAgg @ +32 }.
-    if let Some([corr_vol, _corr_agg, uncorr_vol, _uncorr_agg]) = read_seqlock_words::<4>(io, 2040)
+    if let Some((seq, [corr_vol, _corr_agg, uncorr_vol, _uncorr_agg])) =
+        read_seqlock_words::<4>(io, 2040)
+        && allow(3, seq)
     {
         out.ecc_corrected = Some(corr_vol);
         out.ecc_uncorrected = Some(uncorr_vol);
     }
 
     // perfCurrentPstate @ 2280: currentPstate bitmask @ +8 (0x1 = P0, 0x100 = P8).
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2280) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2280)
+        && allow(4, seq)
+    {
         let mask = w0 as u32;
         if mask != 0 {
             let idx = mask.trailing_zeros();
@@ -455,7 +631,9 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     }
 
     // powerLimitGpu @ 2296: { requestedmW, enforcedmW } @ +8.
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2296) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2296)
+        && allow(5, seq)
+    {
         let req_mw = w0 as u32;
         let enf_mw = (w0 >> 32) as u32;
         let mw = if enf_mw != 0 { enf_mw } else { req_mw };
@@ -465,7 +643,9 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     }
 
     // temperatures[GPU=0] @ 2312: NvTemp (24.8 fixed-point deg C) @ +8.
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2312) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2312)
+        && allow(6, seq)
+    {
         let raw = w0 as u32 as i32;
         let mc = (i64::from(raw) * 1000) >> 8;
         if (-40_000..=150_000).contains(&mc) {
@@ -475,12 +655,16 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
 
     // Power draw: prefer avgPowerUsage @ 2472, then powerPolicyStatus.tgpmW @ 2520, then instPowerUsage @ 2496.
     let mut pwr_mw = 0u32;
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2472) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2472)
+        && allow(7, seq)
+    {
         let avg_gpu = w0 as u32;
         let avg_mod = (w0 >> 32) as u32;
         pwr_mw = if avg_gpu != 0 { avg_gpu } else { avg_mod };
     }
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2496) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2496)
+        && allow(8, seq)
+    {
         let inst_gpu = w0 as u32;
         let inst_mod = (w0 >> 32) as u32;
         let inst = if inst_gpu != 0 { inst_gpu } else { inst_mod };
@@ -492,7 +676,8 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
         }
     }
     if pwr_mw == 0
-        && let Some([w0]) = read_seqlock_words::<1>(io, 2520)
+        && let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2520)
+        && allow(9, seq)
     {
         pwr_mw = w0 as u32;
     }
@@ -502,7 +687,9 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
 
     // pciBusData @ 2536: data[0..9] @ +8 (cl00de.h:322-330: 0=PCIE_GEN_INFO bits 19:16 = CURR_LEVEL
     // 0..5 -> Gen1..Gen6; 1..5=linecode/crc/nak/l0s/corr; 6=nonfatal, 7=fatal, 8=unsupported_req).
-    if let Some([w0, w1, w2, w3, _w4]) = read_seqlock_words::<5>(io, 2536) {
+    if let Some((seq, [w0, w1, w2, w3, _w4])) = read_seqlock_words::<5>(io, 2536)
+        && allow(10, seq)
+    {
         let raw_gen = w0 as u32;
         let link_gen = if raw_gen == 0 {
             0
@@ -521,12 +708,12 @@ pub fn read_r620_telemetry(io: &impl ShadowIo) -> RusdTelemetry {
     }
 
     // fanCoolerStatus @ 2584: rpmCurr[0..16] @ +8.
-    if let Some([w0]) = read_seqlock_words::<1>(io, 2584) {
+    if let Some((seq, [w0])) = read_seqlock_words::<1>(io, 2584)
+        && allow(11, seq)
+    {
         out.fan_rpm_0 = Some(w0 as u32);
         out.fan_rpm_1 = Some((w0 >> 32) as u32);
     }
-
-    out
 }
 
 /// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (Linux), `_TESLA` and `_MIN` (`nvrm_registry.h`; 500, 100, 100 in

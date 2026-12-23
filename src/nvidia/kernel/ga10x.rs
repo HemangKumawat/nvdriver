@@ -1134,10 +1134,10 @@ pub(crate) struct Ga10xGpu {
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
-    /// Kernel virtual address of the native R620 RUSD shared buffer (`0` when unlinked or 580 shadow mode).
-    pub rusd_kaddr: usize,
-    /// Cached VBIOS programmable clock offset bounds (`0x2080_9029`, effective MHz for memory).
-    pub clk_bounds_probed: bool,
+    /// Cached VBIOS programmable clock offset bounds (`0x2080_9029`, effective MHz for memory),
+    /// tracked per domain so unavailable domains are omitted from `gsp_health`.
+    pub clk_gpc_bounds_valid: bool,
+    pub clk_mem_bounds_valid: bool,
     pub clk_gpc_min_mhz: i32,
     pub clk_gpc_max_mhz: i32,
     pub clk_mem_min_mhz: i32,
@@ -1197,6 +1197,8 @@ pub(crate) struct Ga10xGpu {
     pub rusd_bytes: u64,
     /// `MemoryTable::video_epoch` when `pmaMemoryInfo` was last written.
     pub rusd_heap_epoch: u64,
+    /// Per-section freshness state for extended R620 RUSD telemetry (`deep_telemetry` / `llm_health`).
+    pub rusd_ext_fresh: nv_rs_core::rmapi::rusd::RusdExtFreshness,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -1640,12 +1642,12 @@ impl Ga10xGpu {
             if let Some(d) = domains.gpc {
                 self.clk_gpc_min_mhz = d.min_khz / 1000;
                 self.clk_gpc_max_mhz = d.max_khz / 1000;
-                self.clk_bounds_probed = true;
+                self.clk_gpc_bounds_valid = true;
             }
             if let Some(d) = domains.mclk {
                 self.clk_mem_min_mhz = d.min_khz / 500;
                 self.clk_mem_max_mhz = d.max_khz / 500;
-                self.clk_bounds_probed = true;
+                self.clk_mem_bounds_valid = true;
             }
             if !self.clk_overrides_initialized {
                 for (tag, d) in [
@@ -7200,6 +7202,22 @@ pub(crate) fn published(gpu_id: u32) -> bool {
     })
 }
 
+/// Returns `true` if any published GA10x GPU currently owes a retryable teardown CUDA-limit
+/// firmware decrement (`cuda_limit_pending_disables != 0`). Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn any_cuda_limit_pending_disables() -> bool {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE {
+            let p = s.gpu.load(Ordering::Relaxed);
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, under which published `ACTIVE`
+            // GPU slots are never freed or unmapped.
+            if !p.is_null() && unsafe { (*p).cuda_limit_pending_disables } != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
 /// Called under the RM API node's lock, as the hwmon poll that reads the buffer.
 pub(crate) fn rusd_session_begin(gpu_id: u32) {
@@ -7357,22 +7375,6 @@ pub(crate) fn hwmon_poll(
     0
 }
 
-/// Read-only view of a native R620 RUSD shared buffer in kernel virtual memory.
-struct RusdKernelPages(usize);
-
-impl nv_rs_core::rmapi::rusd::ShadowIo for RusdKernelPages {
-    fn load(&self, offset: usize) -> u64 {
-        if self.0 == 0
-            || offset > nv_rs_core::rmapi::rusd::SHARED_DATA_BYTES_620 - 8
-            || offset % 8 != 0
-        {
-            return 0;
-        }
-        unsafe { core::ptr::read_volatile((self.0 + offset) as *const u64) }
-    }
-    fn store(&mut self, _offset: usize, _value: u64) {}
-}
-
 /// Bitmask bits for [`LlmHealth::valid_mask`] (must match `NV_RS_LLM_VALID_*` in `hwmon_adapter.h`).
 const LLM_VALID_FAN: u32 = 1 << 0;
 const LLM_VALID_VID_UTIL: u32 = 1 << 1;
@@ -7382,6 +7384,8 @@ const LLM_VALID_PCIE: u32 = 1 << 4;
 const LLM_VALID_CLK_BOUNDS: u32 = 1 << 5;
 const LLM_VALID_VRAM_FREE: u32 = 1 << 6;
 const LLM_VALID_FAN1: u32 = 1 << 7;
+const LLM_VALID_GPC_BOUNDS: u32 = 1 << 8;
+const LLM_VALID_MEM_BOUNDS: u32 = 1 << 9;
 
 /// Layout-identical to `struct nv_rs_llm_health` in `hwmon_adapter.h` (128 bytes, explicit padding).
 #[repr(C)]
@@ -7428,6 +7432,18 @@ const DEEP_VALID_RUSD_EXTRA: u32 = 1 << 4;
 const DEEP_VALID_PEX12V: u32 = 1 << 5;
 const DEEP_VALID_EXT12V: u32 = 1 << 6;
 const DEEP_VALID_TPC: u32 = 1 << 7;
+const DEEP_VALID_TOTAL: u32 = 1 << 8;
+const DEEP_VALID_NVVDD: u32 = 1 << 9;
+const DEEP_VALID_MSVDD: u32 = 1 << 10;
+const DEEP_VALID_INST_PWR: u32 = 1 << 11;
+const DEEP_VALID_VIDEO_CLK: u32 = 1 << 12;
+const DEEP_VALID_THERM_CORE: u32 = 1 << 13;
+const DEEP_VALID_THERM_HOTSPOT: u32 = 1 << 14;
+const DEEP_VALID_THERM_MEM: u32 = 1 << 15;
+const DEEP_VALID_THERM_LIMITS: u32 = 1 << 16;
+const DEEP_VALID_HOTSPOT_MAX: u32 = 1 << 17;
+const DEEP_VALID_MEM_MAX: u32 = 1 << 18;
+const DEEP_VALID_FAN1_PWM: u32 = 1 << 19;
 
 /// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (144 bytes, zero padding).
 #[repr(C)]
@@ -7493,7 +7509,10 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
     if g.r620_probe_has_pending() {
         g.probe_r620_static_locked();
     }
-    let mut d = R620DeepTelemetry::default();
+    // SAFETY: `out` is non-null (checked above) and points to a caller-zeroed
+    // `R620DeepTelemetry` valid for mutable access for the duration of this synchronous FFI call.
+    let d = unsafe { &mut *out };
+    d.valid_mask = 0;
     if g.r620_gpc_state == ht::PROBE_READY
         || g.r620_rop_state == ht::PROBE_READY
         || g.r620_fb_state == ht::PROBE_READY
@@ -7511,15 +7530,19 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
         d.ram_type_vendor = (g.r620_ram_type & 0xffff) | ((g.r620_ram_vendor & 0xffff) << 16);
         d.valid_mask |= DEEP_VALID_DIE_INFO;
     }
-    if g.rusd_linked && g.rusd_kaddr != 0 {
-        let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(g.rusd_kaddr));
-        if let Some(inst_uw) = t.inst_power_uw {
-            d.inst_power_mw = (inst_uw / 1000).min(u64::from(u32::MAX)) as u32;
-            d.valid_mask |= DEEP_VALID_RUSD_EXTRA;
-        }
-        if let Some(vmhz) = t.video_mhz {
-            d.video_clock_mhz = vmhz;
-            d.valid_mask |= DEEP_VALID_RUSD_EXTRA;
+    if g.rusd_linked {
+        let mut t = nv_rs_core::rmapi::rusd::RusdTelemetry::default();
+        // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing RUSD buffer lifetime and
+        // `RMAPI_NODE_PTR` access while `g` is exclusively borrowed.
+        if unsafe { crate::rmapi_node::ga10x_rusd_ext_telemetry(g, &mut t) } {
+            if let Some(inst_uw) = t.inst_power_uw {
+                d.inst_power_mw = (inst_uw / 1000).min(u64::from(u32::MAX)) as u32;
+                d.valid_mask |= DEEP_VALID_RUSD_EXTRA | DEEP_VALID_INST_PWR;
+            }
+            if let Some(vmhz) = t.video_mhz {
+                d.video_clock_mhz = vmhz;
+                d.valid_mask |= DEEP_VALID_RUSD_EXTRA | DEEP_VALID_VIDEO_CLK;
+            }
         }
     }
     if (query_mask & DEEP_VALID_RAILS) != 0
@@ -7551,11 +7574,20 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
             d.msvdd_ma = r.msvdd_ma;
             d.msvdd_mv = r.msvdd_mv;
             d.valid_mask |= DEEP_VALID_RAILS;
+            if (r.rail_mask & ht::R620_RAIL_TOTAL) != 0 {
+                d.valid_mask |= DEEP_VALID_TOTAL;
+            }
             if (r.rail_mask & ht::R620_RAIL_PEX12V) != 0 {
                 d.valid_mask |= DEEP_VALID_PEX12V;
             }
             if (r.rail_mask & ht::R620_RAIL_EXT12V) != 0 {
                 d.valid_mask |= DEEP_VALID_EXT12V;
+            }
+            if (r.rail_mask & ht::R620_RAIL_NVVDD) != 0 {
+                d.valid_mask |= DEEP_VALID_NVVDD;
+            }
+            if (r.rail_mask & ht::R620_RAIL_MSVDD) != 0 {
+                d.valid_mask |= DEEP_VALID_MSVDD;
             }
         }
     }
@@ -7569,16 +7601,37 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
             },
         ) {
             let th = ht::decode_r620_thermal_policy_status(rsp, mask);
-            d.core_mc = th.core_mc.unwrap_or(0);
-            d.hotspot_mc = th.hotspot_mc.unwrap_or(0);
-            d.mem_mc = th.mem_mc.unwrap_or(0);
-            d.target_mc = g.r620_temp_target_mc;
-            d.slowdown_mc = g.r620_temp_max_mc;
-            d.shutdown_mc = g.r620_temp_crit_mc;
-            d.hotspot_max_mc = th.hotspot_max_mc.unwrap_or(0);
-            d.mem_max_mc = th.mem_max_mc.unwrap_or(0);
-            if d.core_mc != 0 || d.hotspot_mc != 0 || d.mem_mc != 0 {
-                d.valid_mask |= DEEP_VALID_THERMALS;
+            let mut th_bits = 0u32;
+            if let Some(v) = th.core_mc {
+                d.core_mc = v;
+                th_bits |= DEEP_VALID_THERM_CORE;
+            }
+            if let Some(v) = th.hotspot_mc {
+                d.hotspot_mc = v;
+                th_bits |= DEEP_VALID_THERM_HOTSPOT;
+            }
+            if let Some(v) = th.mem_mc {
+                d.mem_mc = v;
+                th_bits |= DEEP_VALID_THERM_MEM;
+            }
+            if g.r620_temp_max_mc != 0 {
+                d.target_mc = g.r620_temp_target_mc;
+                d.slowdown_mc = g.r620_temp_max_mc;
+                d.shutdown_mc = g.r620_temp_crit_mc;
+                th_bits |= DEEP_VALID_THERM_LIMITS;
+            }
+            if let Some(v) = th.hotspot_max_mc {
+                d.hotspot_max_mc = v;
+                th_bits |= DEEP_VALID_HOTSPOT_MAX;
+            }
+            if let Some(v) = th.mem_max_mc {
+                d.mem_max_mc = v;
+                th_bits |= DEEP_VALID_MEM_MAX;
+            }
+            if (th_bits & (DEEP_VALID_THERM_CORE | DEEP_VALID_THERM_HOTSPOT | DEEP_VALID_THERM_MEM))
+                != 0
+            {
+                d.valid_mask |= DEEP_VALID_THERMALS | th_bits;
             }
         }
     }
@@ -7590,23 +7643,28 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
             |buf| {
                 let _ = ht::encode_r620_boardobj_req(buf, mask);
             },
-        ) && let Some((f0, f1)) = ht::decode_r620_fan_cooler_pwm(rsp, mask)
+        ) && let Some((f0, f1_opt)) = ht::decode_r620_fan_cooler_pwm(rsp, mask)
         {
             d.fan0_pwm_pct = u32::from(f0);
-            d.fan1_pwm_pct = u32::from(f1);
             d.valid_mask |= DEEP_VALID_FAN_PWM;
+            if let Some(f1) = f1_opt {
+                d.fan1_pwm_pct = u32::from(f1);
+                d.valid_mask |= DEEP_VALID_FAN1_PWM;
+            }
         }
     }
-    unsafe { core::ptr::write(out, d) };
     0
 }
 
 /// Sets live GPU TGP power limit in milliwatts via `0x2080_e61e`
 /// (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`, 12 B), VBIOS-enforced by GSP-RM.
+/// On confirmed success, reads back firmware's arbitrated effective limit via `0x2080_a61f` and
+/// publishes it to hwmon while still holding `nv_rs_rmapi_node_lock`.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
 pub(crate) fn set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
-    if !(100_000..=600_000).contains(&limit_mw) {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    if !(1_000..=1_500_000).contains(&limit_mw) {
         return EINVAL;
     }
     let Some(g) = get(gpu_id) else {
@@ -7616,32 +7674,63 @@ pub(crate) fn set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
     if client == 0 || subdev == 0 {
         return ENODEV;
     }
-    let primary_idx = if g.hwmon_pwr_policy_idx != 0 {
+    let primary_idx = if g.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
         g.hwmon_pwr_policy_idx
     } else {
         1
     };
-    let mut try_idx = |policy_idx: u8| -> Result<u32, i32> {
+    let tgp_gen_before = g.laptop_tgp_override_gen();
+    let mut try_idx = |policy_idx: u8| -> Result<u32, (i32, bool)> {
         let mut p = [0u8; 12];
         p[0] = policy_idx;
         p[1] = 0xfe; // NV2080_CTRL_PMGR_PWR_POLICY_LIMIT_INPUT_CLIENT_IDX_RM
         nv_rs_core::le::idx::put_u32(&mut p, 4, limit_mw);
-        g.rm_control(client, subdev, 0x2080_e61e, &mut p)
+        g.rm_control_staged(client, subdev, 0x2080_e61e, &mut p)
     };
     let mut used_idx = primary_idx;
     let mut res = try_idx(primary_idx);
     if matches!(res, Ok(st) if st != 0) && primary_idx == 1 {
         let fallback = try_idx(0);
-        if matches!(fallback, Ok(0)) {
+        if matches!(fallback, Ok(0) | Err((_, true))) {
             used_idx = 0;
             res = fallback;
         }
     }
+    if matches!(res, Ok(0) | Err((_, true))) {
+        g.on_external_power_limit_set(
+            used_idx,
+            0xfe,
+            tgp_gen_before,
+            matches!(res, Ok(0)),
+            limit_mw,
+        );
+    }
     let (rc, st_log) = match res {
-        Ok(0) => (0, 0u64),
+        Ok(0) => {
+            if let Ok(rsp) = g.scratch_subdev_control_status(
+                ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
+                |buf| {
+                    let _ = ht::encode_pwr_policy_limit_req(buf, used_idx);
+                },
+            ) && let Some(eff_uw) = ht::decode_pwr_policy_limit(rsp)
+            {
+                let eff_mw = (eff_uw / 1000).min(u64::from(u32::MAX)) as u32;
+                if eff_mw != 0 {
+                    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`; `ga10x_publish_telemetry`
+                    // publishes to the C hwmon mirror without re-acquiring the node lock.
+                    unsafe {
+                        crate::rmapi_node::ga10x_publish_telemetry(
+                            gpu_id, None, None, None, None, None, None, eff_mw, 0, 0,
+                        );
+                    }
+                }
+            }
+            (0, 0u64)
+        }
         Ok(0x1f) => (EINVAL, 0x1fu64), // NV_ERR_INVALID_ARGUMENT (outside VBIOS [min, max])
         Ok(st) => (status_to_errno(st), u64::from(st)),
-        Err(e) => (e, e as u64),
+        Err((e, _)) => (e, e as u64),
     };
     ga10x_gsp::note(
         g.pci,
@@ -7664,10 +7753,14 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
     let Some(g) = get(gpu_id) else {
         return ENODEV;
     };
+    // SAFETY: `out` is non-null (checked above) and points to a caller-zeroed `LlmHealth`
+    // valid for mutable access for the duration of this synchronous FFI call.
     let h = unsafe { &mut *out };
     let mut valid_mask = 0u32;
     let (gsp_running, in_lockdown, gmc_mode, gsp_init_ms, xid_count, last_xid, rpc_ok, rpc_err) =
         if !g.gsp.is_null() {
+            // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, under which `g.gsp` remains valid
+            // until teardown clears it.
             let gsp = unsafe { &*g.gsp };
             (
                 u8::from(gsp.running),
@@ -7675,7 +7768,7 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
                 u8::from(gsp.gmc),
                 gsp.gsp_init_ms,
                 gsp.xid_count,
-                gsp.last_os_error,
+                gsp.last_xid,
                 gsp.rpc_ok_count,
                 gsp.rpc_err_count,
             )
@@ -7701,15 +7794,19 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
     h.pcie_fatal_errors = 0;
     h.ecc_corrected = 0;
     h.ecc_uncorrected = 0;
-    if g.clk_bounds_probed {
+    if g.clk_gpc_bounds_valid {
         h.clk_gpc_min_mhz = g.clk_gpc_min_mhz;
         h.clk_gpc_max_mhz = g.clk_gpc_max_mhz;
-        h.clk_mem_min_mhz = g.clk_mem_min_mhz;
-        h.clk_mem_max_mhz = g.clk_mem_max_mhz;
-        valid_mask |= LLM_VALID_CLK_BOUNDS;
+        valid_mask |= LLM_VALID_CLK_BOUNDS | LLM_VALID_GPC_BOUNDS;
     } else {
         h.clk_gpc_min_mhz = 0;
         h.clk_gpc_max_mhz = 0;
+    }
+    if g.clk_mem_bounds_valid {
+        h.clk_mem_min_mhz = g.clk_mem_min_mhz;
+        h.clk_mem_max_mhz = g.clk_mem_max_mhz;
+        valid_mask |= LLM_VALID_CLK_BOUNDS | LLM_VALID_MEM_BOUNDS;
+    } else {
         h.clk_mem_min_mhz = 0;
         h.clk_mem_max_mhz = 0;
     }
@@ -7723,8 +7820,16 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
         0
     };
     h.vram_total_bytes = client_total.max(g.mem.pma_total());
+    let has_bar1_pins = g.dyn_bar1.has_pinned_vram();
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing `RMAPI_NODE_PTR` and `g.dyn_bar1`.
     if let Some(free) = unsafe {
-        crate::rmapi_node::ga10x_vram_free_bytes(gpu_id, g.mem.client_base, g.mem.client_last)
+        crate::rmapi_node::ga10x_vram_free_bytes(
+            gpu_id,
+            g.mem.client_base,
+            g.mem.client_last,
+            has_bar1_pins,
+            &mut |visit| g.dyn_bar1.visit_pinned_vram(visit),
+        )
     } {
         h.vram_free_bytes = free;
         valid_mask |= LLM_VALID_VRAM_FREE;
@@ -7733,37 +7838,41 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
     }
     h.bar1_size_bytes = g.mem.bar1_size;
 
-    if g.gmc() && g.rusd_linked && g.rusd_kaddr != 0 {
-        let t = nv_rs_core::rmapi::rusd::read_r620_telemetry(&RusdKernelPages(g.rusd_kaddr));
-        if let (Some(f0), Some(f1)) = (t.fan_rpm_0, t.fan_rpm_1) {
-            h.fan_rpm_0 = f0;
-            h.fan_rpm_1 = f1;
-            valid_mask |= LLM_VALID_FAN;
-            if f1 > 0 || (g.r620_fan_mask & (1u32 << 1)) != 0 {
-                valid_mask |= LLM_VALID_FAN1;
+    if g.gmc() && g.rusd_linked {
+        let mut t = nv_rs_core::rmapi::rusd::RusdTelemetry::default();
+        // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing RUSD buffer lifetime and
+        // `RMAPI_NODE_PTR` access while `g` is exclusively borrowed.
+        if unsafe { crate::rmapi_node::ga10x_rusd_ext_telemetry(g, &mut t) } {
+            if let (Some(f0), Some(f1)) = (t.fan_rpm_0, t.fan_rpm_1) {
+                h.fan_rpm_0 = f0;
+                h.fan_rpm_1 = f1;
+                valid_mask |= LLM_VALID_FAN;
+                if f1 > 0 || (g.r620_fan_mask & (1u32 << 1)) != 0 {
+                    valid_mask |= LLM_VALID_FAN1;
+                }
             }
-        }
-        if let (Some(enc), Some(dec)) = (t.nvenc_util_pct, t.nvdec_util_pct) {
-            h.nvenc_util_pct = enc;
-            h.nvdec_util_pct = dec;
-            valid_mask |= LLM_VALID_VID_UTIL;
-        }
-        if let Some(tr) = t.throttle_reasons {
-            h.throttle_reasons = tr;
-            valid_mask |= LLM_VALID_THROTTLE;
-        }
-        if let (Some(corr), Some(uncorr)) = (t.ecc_corrected, t.ecc_uncorrected) {
-            h.ecc_corrected = corr;
-            h.ecc_uncorrected = uncorr;
-            valid_mask |= LLM_VALID_ECC;
-        }
-        if let (Some(link_gen), Some(corr), Some(fatal)) =
-            (t.pcie_gen, t.pcie_corr_errors, t.pcie_fatal_errors)
-        {
-            h.pcie_gen = link_gen;
-            h.pcie_corr_errors = corr;
-            h.pcie_fatal_errors = fatal;
-            valid_mask |= LLM_VALID_PCIE;
+            if let (Some(enc), Some(dec)) = (t.nvenc_util_pct, t.nvdec_util_pct) {
+                h.nvenc_util_pct = enc;
+                h.nvdec_util_pct = dec;
+                valid_mask |= LLM_VALID_VID_UTIL;
+            }
+            if let Some(tr) = t.throttle_reasons {
+                h.throttle_reasons = tr;
+                valid_mask |= LLM_VALID_THROTTLE;
+            }
+            if let (Some(corr), Some(uncorr)) = (t.ecc_corrected, t.ecc_uncorrected) {
+                h.ecc_corrected = corr;
+                h.ecc_uncorrected = uncorr;
+                valid_mask |= LLM_VALID_ECC;
+            }
+            if let (Some(link_gen), Some(corr), Some(fatal)) =
+                (t.pcie_gen, t.pcie_corr_errors, t.pcie_fatal_errors)
+            {
+                h.pcie_gen = link_gen;
+                h.pcie_corr_errors = corr;
+                h.pcie_fatal_errors = fatal;
+                valid_mask |= LLM_VALID_PCIE;
+            }
         }
     }
     h.valid_mask = valid_mask;

@@ -841,18 +841,22 @@ static bool unlock_nvenc_sessions = true;
 module_param(unlock_nvenc_sessions, bool, 0444);
 MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
 bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
-extern void nv_rs_rmapi_node_lock(void);
+extern int nv_rs_rmapi_node_trylock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern int nv_rs_gsp_cuda_p2_toggle_ok(void);
 static bool disable_cuda_p2;
 static int nv_rs_disable_cuda_p2_set(const char *val, const struct kernel_param *kp)
 {
     bool parsed = false;
-    int ret = kstrtobool(val, &parsed);
+    int ret;
     (void)kp;
+    if (!val)
+        val = "1";
+    ret = kstrtobool(val, &parsed);
     if (ret != 0)
         return ret;
-    nv_rs_rmapi_node_lock();
+    if (!nv_rs_rmapi_node_trylock())
+        return -EBUSY;
     if (parsed != READ_ONCE(disable_cuda_p2)) {
         ret = nv_rs_gsp_cuda_p2_toggle_ok();
         if (ret == 0)
@@ -862,6 +866,7 @@ static int nv_rs_disable_cuda_p2_set(const char *val, const struct kernel_param 
     return ret;
 }
 static const struct kernel_param_ops nv_rs_disable_cuda_p2_ops = {
+    .flags = KERNEL_PARAM_OPS_FL_NOARG,
     .set = nv_rs_disable_cuda_p2_set,
     .get = param_get_bool,
 };

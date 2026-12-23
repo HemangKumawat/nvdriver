@@ -136,6 +136,9 @@ struct nv_rs_llm_health {
 #define NV_RS_DEEP_VALID_HOTSPOT_MAX   (1u << 17)
 #define NV_RS_DEEP_VALID_MEM_MAX       (1u << 18)
 #define NV_RS_DEEP_VALID_FAN1_PWM      (1u << 19)
+#define NV_RS_DEEP_VALID_DIE_GPC       (1u << 20)
+#define NV_RS_DEEP_VALID_DIE_ROP       (1u << 21)
+#define NV_RS_DEEP_VALID_DIE_FB        (1u << 22)
 
 /* Layout-identical to Rust `kernel::ga10x::R620DeepTelemetry` (144 bytes, zero padding). */
 struct nv_rs_deep_telemetry {

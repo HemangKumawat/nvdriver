@@ -306,8 +306,19 @@ pub struct XidQueue {
     /// Empty error-log reports that printed before their RC came: the RC then adds no second line for the error
     /// ([`Self::push_rc_triggered`]).
     log_printed: PrintedRing,
+    /// Single-half RC reports that were already counted in [`Self::total`] before being dropped by a full ring or
+    /// popped while rate-limit-suppressed, decoupled from [`Self::rc_printed`] so print-retry semantics stay intact.
+    rc_counted: PrintedRing,
+    /// Single-half empty error-log reports that were already counted in [`Self::total`] before being dropped by a
+    /// full ring or popped while rate-limit-suppressed.
+    log_counted: PrintedRing,
     /// Reports lost to a full ring: more than one rate-limit burst waited for a print pass.
     pub dropped: u32,
+    /// Distinct logical Xid errors observed (paired `EVENT_OS_ERROR_LOG` + `EVENT_RC_TRIGGERED`
+    /// count once; `XID_FAST_PATH` acks are excluded).
+    pub total: u32,
+    /// Most recent distinct logical Xid error number observed (`0` if none yet).
+    pub last_xid: u32,
     /// [`Self::admit`]'s window: its start, the lines it printed and the lines it suppressed.
     limit_begin_ns: u64,
     limit_printed: u32,
@@ -333,7 +344,11 @@ impl XidQueue {
             texted_chid: 0,
             rc_printed: PrintedRing::NONE,
             log_printed: PrintedRing::NONE,
+            rc_counted: PrintedRing::NONE,
+            log_counted: PrintedRing::NONE,
             dropped: 0,
+            total: 0,
+            last_xid: 0,
             limit_begin_ns: 0,
             limit_printed: 0,
             limit_missed: 0,
@@ -371,10 +386,24 @@ impl XidQueue {
             self.ring[i].logged = true;
             return LogPush::Queued;
         }
+        let has_channel = e.chid != u32::MAX;
+        let new_error = queued.is_none() && !self.rc_counted.take(e.xid, e.chid);
+        if new_error {
+            self.total = self.total.saturating_add(1);
+            self.last_xid = e.xid;
+        }
         let Some(i) = queued.or_else(|| self.alloc()) else {
+            if new_error && has_channel {
+                if !e.text.is_empty() {
+                    self.texted = true;
+                    self.texted_xid = e.xid;
+                    self.texted_chid = e.chid;
+                } else {
+                    self.log_counted.remember(e.xid, e.chid);
+                }
+            }
             return LogPush::Full;
         };
-        let has_channel = e.chid != u32::MAX;
         let r = &mut self.ring[i];
         r.xid = e.xid;
         r.prev_xid = e.prev_xid;
@@ -388,7 +417,7 @@ impl XidQueue {
         if queued.is_none() {
             r.new_lifetime();
         }
-        if queued.is_none() && !e.text.is_empty() {
+        if new_error && !e.text.is_empty() {
             // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
             self.texted = has_channel;
             self.texted_xid = e.xid;
@@ -413,13 +442,24 @@ impl XidQueue {
     /// or last held the ChID, the RC is that error's and adds no line: the empty log's line is the one stock prints
     /// for the error. It holds back one RC; the next RC still prints.
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
+        if rc.xid == XID_FAST_PATH {
+            return false;
+        }
         let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
         self.texted = false;
-        if texted || rc.xid == XID_FAST_PATH || self.log_printed.take(rc.xid, rc.chid) {
+        if texted || self.log_printed.take(rc.xid, rc.chid) {
             return false;
         }
         let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0);
+        let new_error = empty_log.is_none() && !self.log_counted.take(rc.xid, rc.chid);
+        if new_error {
+            self.total = self.total.saturating_add(1);
+            self.last_xid = rc.xid;
+        }
         let Some(i) = empty_log.or_else(|| self.alloc()) else {
+            if new_error && rc.gfid == 0 {
+                self.rc_counted.remember(rc.xid, rc.chid);
+            }
             return false;
         };
         let r = &mut self.ring[i];
@@ -472,6 +512,8 @@ impl XidQueue {
         }
         self.rc_printed.channel_allocated(chid);
         self.log_printed.channel_allocated(chid);
+        self.rc_counted.channel_allocated(chid);
+        self.log_counted.channel_allocated(chid);
     }
 
     /// `___ratelimit` with the `printk` defaults, kept per GPU: whether a line at `now_ns` prints, and the number of
@@ -529,11 +571,17 @@ impl XidQueue {
     pub fn pop(&mut self) {
         if self.count != 0 {
             let r = &self.ring[usize::from(self.head)];
-            if r.printed && !r.reused {
-                if r.from_rc && !r.logged {
-                    self.rc_printed.remember(r.xid, r.chid);
+            if !r.reused {
+                if r.printed {
+                    if r.from_rc && !r.logged {
+                        self.rc_printed.remember(r.xid, r.chid);
+                    } else if !r.from_rc && r.text_len == 0 && r.has_channel {
+                        self.log_printed.remember(r.xid, r.chid);
+                    }
+                } else if r.from_rc && !r.logged {
+                    self.rc_counted.remember(r.xid, r.chid);
                 } else if !r.from_rc && r.text_len == 0 && r.has_channel {
-                    self.log_printed.remember(r.xid, r.chid);
+                    self.log_counted.remember(r.xid, r.chid);
                 }
             }
             self.head = ((usize::from(self.head) + 1) % RING) as u8;

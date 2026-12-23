@@ -2015,12 +2015,26 @@ static void test_power_cap_write_and_llm_health(void)
     CHECK(pcie_errors_show(&mock_dev, &dev_attr_pcie_errors, buf) > 0 &&
               strcmp(buf, "gen=5 corr=0 fatal=0\n") == 0,
           "pcie_errors prints gen and counters");
-    CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
-              strstr(buf, "running=1 gmc=1 rusd=1") != NULL &&
-              strstr(buf, "vram_free=") == NULL &&
-              strstr(buf, "gpc_min_mhz=") == NULL &&
-              strstr(buf, "mem_min_mhz=") == NULL,
-          "gsp_health omits vram_free and clock bounds when their valid bits are unset");
+    /* gsp_health_show must never invoke telemetry poll RPCs (zero-RPC diagnostic read),
+     * whereas live sensor attributes like fan_rpm_show still arm/refresh the observer. */
+    mock_jiffies += 1000;
+    {
+        int polls_before = mock_poll_calls;
+        CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
+                  strstr(buf, "running=1 gmc=1 rusd=1") != NULL &&
+                  strstr(buf, "vram_free=") == NULL &&
+                  strstr(buf, "gpc_min_mhz=") == NULL &&
+                  strstr(buf, "mem_min_mhz=") == NULL,
+              "gsp_health omits vram_free and clock bounds when their valid bits are unset");
+        CHECK(mock_poll_calls == polls_before,
+              "gsp_health does not trigger telemetry poll refresh");
+    }
+    {
+        int polls_before = mock_poll_calls;
+        CHECK(fan_rpm_show(&mock_dev, &dev_attr_fan_rpm, buf) > 0 &&
+                  mock_poll_calls == polls_before + 1,
+              "fan_rpm triggers telemetry poll refresh");
+    }
     mock_llm_health.valid_mask |= NV_RS_LLM_VALID_VRAM_FREE | NV_RS_LLM_VALID_GPC_BOUNDS;
     CHECK(gsp_health_show(&mock_dev, &dev_attr_gsp_health, buf) > 0 &&
               strstr(buf, "vram_free=") != NULL &&
@@ -2078,25 +2092,41 @@ static void test_power_cap_write_and_llm_health(void)
               strcmp(buf, "42 0\n") == 0,
           "fan_pwm_pct preserves valid 0% second fan when NV_RS_DEEP_VALID_FAN1_PWM is set");
 
-    /* Deep die_info: omit tpcs/sms/cuda_cores and video_mhz unless their valid bits are set. */
+    /* Deep die_info: track GPC, ROP, and FB validity independently without printing defaults. */
     memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
     mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_DIE_INFO;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) == -ENODATA,
+          "die_info returns -ENODATA when no die group valid bit is set");
+    mock_deep_telemetry.valid_mask =
+        NV_RS_DEEP_VALID_DIE_INFO | NV_RS_DEEP_VALID_DIE_GPC | NV_RS_DEEP_VALID_DIE_ROP;
     mock_deep_telemetry.phys_gpc_mask = 0x3f;
     mock_deep_telemetry.gpc_count = 6;
     mock_deep_telemetry.rop_count = 96;
     CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
-              strstr(buf, "gpcs=6 rops=96") != NULL &&
+              strstr(buf, "phys_gpc_mask=0x3f gpcs=6 rops=96") != NULL &&
               strstr(buf, "tpcs=") == NULL &&
+              strstr(buf, "l2_kib=") == NULL &&
+              strstr(buf, "bus_bits=") == NULL &&
+              strstr(buf, "ram_type=") == NULL &&
               strstr(buf, "video_mhz=") == NULL,
-          "die_info omits partial tpcs/sms/cuda_cores and unmeasured video_mhz");
-    mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_TPC | NV_RS_DEEP_VALID_VIDEO_CLK;
+          "die_info omits unmeasured FB, TPC, and video_mhz groups");
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_DIE_INFO | NV_RS_DEEP_VALID_DIE_FB;
+    mock_deep_telemetry.l2_kib = 49152;
+    mock_deep_telemetry.bus_bits = 256;
+    mock_deep_telemetry.ram_type_vendor = 0x00010014u;
+    CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
+              strcmp(buf, "l2_kib=49152 bus_bits=256 ram_type=20 ram_vendor=1\n") == 0,
+          "die_info prints FB-only group cleanly without fake GPC or ROP zeros");
+    mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_DIE_INFO | NV_RS_DEEP_VALID_DIE_GPC |
+                                     NV_RS_DEEP_VALID_DIE_ROP | NV_RS_DEEP_VALID_DIE_FB |
+                                     NV_RS_DEEP_VALID_TPC | NV_RS_DEEP_VALID_VIDEO_CLK;
     mock_deep_telemetry.tpc_count = 35;
     mock_deep_telemetry.sm_count = 70;
     mock_deep_telemetry.video_clock_mhz = 1650;
     CHECK(die_info_show(&mock_dev, &dev_attr_die_info, buf) > 0 &&
-              strstr(buf, "tpcs=35 sms=70 cuda_cores=8960") != NULL &&
-              strstr(buf, "video_mhz=1650") != NULL,
-          "die_info prints tpcs/sms/cuda_cores and video_mhz when valid");
+              strstr(buf, "phys_gpc_mask=0x3f gpcs=6 tpcs=35 sms=70 cuda_cores=8960 rops=96 ") != NULL &&
+              strstr(buf, "l2_kib=49152 bus_bits=256 ram_type=20 ram_vendor=1 video_mhz=1650\n") != NULL,
+          "die_info prints all valid die groups and video_mhz");
     mock_deep_telemetry_rc = -ENODEV;
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }

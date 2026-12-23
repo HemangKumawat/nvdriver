@@ -15546,15 +15546,14 @@ pub(crate) fn rusd_link(
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
-    let st = node.classes.rusd.link(gpu, |_, req| {
+    let _ = node.classes.rusd.link(gpu, |_, req| {
         let with_interval = core::mem::take(&mut first) || !shadow;
         rusd_send_on(g, req, with_interval)
     });
     // If GSP-RM refused any extended telemetry bit (e.g. fanless/vGPU/R615 firmware), Table::link
-    // cleared kernel_mask to 0; fall back to the profile-verified core hwmon mask so core RUSD
-    // hwmon channels stay live.
+    // cleared kernel_mask to 0 (and with no RUSD objects its final update() returns status::OK);
+    // fall back to the profile-verified core hwmon mask so core RUSD hwmon channels stay live.
     if g.gmc()
-        && st != nv_rs_core::rmapi::status::OK
         && node
             .classes
             .rusd

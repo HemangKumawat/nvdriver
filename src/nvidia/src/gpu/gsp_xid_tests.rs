@@ -963,3 +963,112 @@ fn freed_channel_line_names_the_process_its_allocation_captured() {
     let long = process(1, b"0123456789abcdef");
     assert_eq!(long.owner().unwrap().name, b"0123456789abcdef");
 }
+
+#[test]
+fn paired_xid_notifications_count_once_and_repeat_errors_count_separately() {
+    let rc31 = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let log31 = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let empty31 = log_payload(31, 0, 8, b"");
+    let fast141 = RcTriggered::parse(&rc_payload(XID_FAST_PATH, 8, 0)).unwrap();
+
+    // 1. Fast-path ack (Xid 141) is not a logical error.
+    let mut q = XidQueue::new();
+    assert!(!q.push_rc_triggered(&fast141));
+    assert_eq!((q.total, q.last_xid), (0, 0));
+
+    // 2. Texted OS_ERROR_LOG followed by paired RC_TRIGGERED counts once; a second error counts again.
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log31).unwrap()),
+        LogPush::Queued
+    );
+    assert!(!q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (1, 31));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log31).unwrap()),
+        LogPush::Queued
+    );
+    assert!(!q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (2, 31));
+
+    // 3. RC_TRIGGERED followed by OS_ERROR_LOG (both before print and after print) counts once.
+    let mut q = XidQueue::new();
+    assert!(q.push_rc_triggered(&rc31));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log31).unwrap()),
+        LogPush::Queued
+    );
+    assert_eq!((q.total, q.last_xid), (1, 31));
+    q.pop();
+    assert!(q.push_rc_triggered(&rc31));
+    let _ = q.format_front(GPU, None);
+    q.pop();
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty31).unwrap()),
+        LogPush::RcPrinted
+    );
+    assert_eq!((q.total, q.last_xid), (2, 31));
+
+    // 4. Empty OS_ERROR_LOG followed by RC_TRIGGERED (before and after print) counts once; next RC counts again.
+    let mut q = XidQueue::new();
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty31).unwrap()),
+        LogPush::Queued
+    );
+    assert!(q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (1, 31));
+    q.pop();
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&empty31).unwrap()),
+        LogPush::Queued
+    );
+    let _ = q.format_front(GPU, None);
+    q.pop();
+    assert!(!q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (2, 31));
+    assert!(q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (3, 31));
+
+    // 5. XID_FAST_PATH between a texted OS_ERROR_LOG and its paired RC must not clobber dedup.
+    let mut q = XidQueue::new();
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log31).unwrap()),
+        LogPush::Queued
+    );
+    assert!(!q.push_rc_triggered(&fast141));
+    assert!(!q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (1, 31));
+
+    // 6. Burst exceeding RING (10) does not double-count paired notifications (both orders).
+    let mut q = XidQueue::new();
+    for chid in 0..(RING as u32 + 3) {
+        let lp = log_payload(31, 0, chid, STOCK_MMU_TEXT);
+        let rc = RcTriggered::parse(&rc_payload(31, chid, 0)).unwrap();
+        let _ = q.push_os_error_log(&OsErrorLog::parse(&lp).unwrap());
+        assert!(!q.push_rc_triggered(&rc));
+    }
+    assert_eq!(q.total, RING as u32 + 3);
+    // Overflow in RC -> OS_ERROR_LOG order too.
+    let rc_extra = RcTriggered::parse(&rc_payload(45, 77, 0)).unwrap();
+    let log_extra = log_payload(45, 0, 77, b"preemptive");
+    assert!(!q.push_rc_triggered(&rc_extra));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log_extra).unwrap()),
+        LogPush::Full
+    );
+    assert_eq!((q.total, q.last_xid), (RING as u32 + 4, 45));
+
+    // 7. Rate-limit-suppressed pop() followed by paired partner does not double-count or regress last_xid.
+    let mut q = XidQueue::new();
+    let rc13 = RcTriggered::parse(&rc_payload(13, 5, 0)).unwrap();
+    let log13 = log_payload(13, 0, 5, b"Graphics Exception");
+    let rc69 = RcTriggered::parse(&rc_payload(69, 6, 0)).unwrap();
+    assert!(q.push_rc_triggered(&rc13));
+    q.pop(); // popped without format_front -> suppressed
+    assert!(q.push_rc_triggered(&rc69));
+    assert_eq!((q.total, q.last_xid), (2, 69));
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&log13).unwrap()),
+        LogPush::Queued
+    );
+    assert_eq!((q.total, q.last_xid), (2, 69));
+}

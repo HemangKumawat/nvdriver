@@ -1422,6 +1422,7 @@ static ssize_t pstate_show(struct device *dev,
 static DEVICE_ATTR_RO(pstate);
 
 static int nv_rs_hwmon_read_llm_health(struct nv_rs_hwmon_slot *slot,
+                                       bool refresh,
                                        struct nv_rs_llm_health *out)
 {
     int rc;
@@ -1429,7 +1430,8 @@ static int nv_rs_hwmon_read_llm_health(struct nv_rs_hwmon_slot *slot,
 
     if (!slot || !out || slot->poll_fn || READ_ONCE(slot->removing))
         return -ENODATA;
-    nv_rs_hwmon_maybe_refresh(slot);
+    if (refresh)
+        nv_rs_hwmon_maybe_refresh(slot);
     memset(out, 0, sizeof(*out));
     nv_rs_rmapi_node_lock();
     if (READ_ONCE(slot->removing)) {
@@ -1451,7 +1453,7 @@ static ssize_t fan_rpm_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_FAN))
         return -ENODATA;
     if (h.valid_mask & NV_RS_LLM_VALID_FAN1)
@@ -1469,7 +1471,7 @@ static ssize_t nvenc_util_pct_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_VID_UTIL))
         return -ENODATA;
     return sysfs_emit(buf, "%u\n", h.nvenc_util_pct);
@@ -1485,7 +1487,7 @@ static ssize_t nvdec_util_pct_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_VID_UTIL))
         return -ENODATA;
     return sysfs_emit(buf, "%u\n", h.nvdec_util_pct);
@@ -1501,7 +1503,7 @@ static ssize_t throttle_reasons_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_THROTTLE))
         return -ENODATA;
     return sysfs_emit(buf, "0x%x\n", h.throttle_reasons);
@@ -1517,7 +1519,7 @@ static ssize_t ecc_errors_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_ECC))
         return -ENODATA;
     return sysfs_emit(buf, "corrected=%llu uncorrected=%llu\n",
@@ -1535,7 +1537,7 @@ static ssize_t pcie_errors_show(struct device *dev,
     int rc;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
     if (rc || !(h.valid_mask & NV_RS_LLM_VALID_PCIE))
         return -ENODATA;
     return sysfs_emit(buf, "gen=%u corr=%u fatal=%u\n",
@@ -1553,7 +1555,7 @@ static ssize_t gsp_health_show(struct device *dev,
     int len;
     (void)attr;
 
-    rc = nv_rs_hwmon_read_llm_health(slot, &h);
+    rc = nv_rs_hwmon_read_llm_health(slot, false, &h);
     if (rc)
         return -ENODATA;
     len = sysfs_emit(
@@ -1704,22 +1706,30 @@ static ssize_t die_info_show(struct device *dev,
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     struct nv_rs_deep_telemetry d;
     int rc;
-    int len;
+    int len = 0;
     (void)attr;
 
     rc = nv_rs_hwmon_read_deep(slot, 0, &d);
-    if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_DIE_INFO))
+    if (rc || !(d.valid_mask & (NV_RS_DEEP_VALID_DIE_GPC |
+                                NV_RS_DEEP_VALID_DIE_ROP |
+                                NV_RS_DEEP_VALID_DIE_FB)))
         return -ENODATA;
-    len = sysfs_emit(buf, "phys_gpc_mask=0x%x gpcs=%u",
-                     d.phys_gpc_mask, d.gpc_count);
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_GPC)
+        len += sysfs_emit_at(buf, len, "%sphys_gpc_mask=0x%x gpcs=%u",
+                             len ? " " : "", d.phys_gpc_mask, d.gpc_count);
     if (d.valid_mask & NV_RS_DEEP_VALID_TPC)
-        len += sysfs_emit_at(buf, len, " tpcs=%u sms=%u cuda_cores=%u",
-                             d.tpc_count, d.sm_count, d.sm_count * 128u);
-    len += sysfs_emit_at(buf, len, " rops=%u l2_kib=%u bus_bits=%u ram_type=%u ram_vendor=%u",
-                         d.rop_count, d.l2_kib, d.bus_bits,
-                         d.ram_type_vendor & 0xffffu, (d.ram_type_vendor >> 16) & 0xffffu);
+        len += sysfs_emit_at(buf, len, "%stpcs=%u sms=%u cuda_cores=%u",
+                             len ? " " : "", d.tpc_count, d.sm_count, d.sm_count * 128u);
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_ROP)
+        len += sysfs_emit_at(buf, len, "%srops=%u",
+                             len ? " " : "", d.rop_count);
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_FB)
+        len += sysfs_emit_at(buf, len, "%sl2_kib=%u bus_bits=%u ram_type=%u ram_vendor=%u",
+                             len ? " " : "", d.l2_kib, d.bus_bits,
+                             d.ram_type_vendor & 0xffffu, (d.ram_type_vendor >> 16) & 0xffffu);
     if (d.valid_mask & NV_RS_DEEP_VALID_VIDEO_CLK)
-        len += sysfs_emit_at(buf, len, " video_mhz=%u", d.video_clock_mhz);
+        len += sysfs_emit_at(buf, len, "%svideo_mhz=%u",
+                             len ? " " : "", d.video_clock_mhz);
     len += sysfs_emit_at(buf, len, "\n");
     return len;
 }

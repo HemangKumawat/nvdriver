@@ -1080,8 +1080,6 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
-    pub last_xid: u32,
-    pub xid_count: u32,
     pub gsp_init_ms: u32,
     pub rpc_ok_count: u64,
     pub rpc_err_count: u64,
@@ -3062,8 +3060,6 @@ impl Ga10xGsp {
                     u64::from(report.xid),
                     report.fault_va,
                 );
-                self.xid_count = self.xid_count.saturating_add(1);
-                self.last_xid = report.xid;
                 if self.xid.push_rc_triggered(&report) {
                     self.xids_later();
                 }
@@ -3549,13 +3545,21 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Distinct logical Xid errors observed by this GSP instance (paired notifications counted once).
+    pub(crate) fn xid_count(&self) -> u32 {
+        self.xid.total
+    }
+
+    /// Most recent distinct logical Xid error number observed by this GSP instance (`0` if none).
+    pub(crate) fn last_xid(&self) -> u32 {
+        self.xid.last_xid
+    }
+
     /// Queues an `EVENT_OS_ERROR_LOG` for its `NVRM: Xid` line. A log that gets no such line keeps GSP-RM's text in a
     /// `ga10x:` line, which Xid parsers do not count: the log of an RC whose fallback line already printed (that line
     /// has none of the text), and a log a full ring drops.
     fn os_error_log(&mut self, e: &gsp_xid::OsErrorLog<'_>) {
-        self.xid_count = self.xid_count.saturating_add(1);
         self.last_os_error = e.xid;
-        self.last_xid = e.xid;
         let (what, b): (&[u8], u32) = match self.xid.push_os_error_log(e) {
             gsp_xid::LogPush::Queued => {
                 self.xids_later();
@@ -4003,7 +4007,7 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
-        if r.is_ok() {
+        if matches!(r, Ok((0, _))) {
             self.rpc_ok_count = self.rpc_ok_count.saturating_add(1);
         } else {
             self.rpc_err_count = self.rpc_err_count.saturating_add(1);

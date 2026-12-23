@@ -4053,6 +4053,43 @@ impl Ga10xGpu {
         }
     }
 
+    /// Discovers R620 fan presence (`FAN_COOLER_GET_INFO`, 1432 B) once so `fan_rpm` / `llm_health`
+    /// can distinguish an absent second fan from a present fan at 0 RPM without invoking RPCs on read.
+    /// Returns `Ok(progress)` or `Err(())` on a GSP transport failure.
+    #[inline(never)]
+    fn probe_r620_fan_info_locked(&mut self) -> Result<bool, ()> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if self.r620_fan_state != ht::PROBE_PENDING {
+            return Ok(false);
+        }
+        match self.scratch_subdev_control_status(
+            ht::CMD_FAN_COOLER_GET_INFO,
+            ht::LEN_FAN_COOLER_GET_INFO_R620,
+            |_| {},
+        ) {
+            Ok(rsp) => {
+                let fan_mask = fw::rd32(rsp, 0x04)
+                    .ok()
+                    .filter(|&m| m != 0)
+                    .or_else(|| fw::rd32(rsp, 0x08).ok())
+                    .unwrap_or(0);
+                if fan_mask != 0 {
+                    self.r620_fan_mask = fan_mask;
+                    self.r620_fan_state = ht::PROBE_READY;
+                } else {
+                    self.r620_fan_state = ht::PROBE_UNSUPPORTED;
+                }
+                Ok(true)
+            }
+            Err(SubdevCtrlErr::RmPermanent) => {
+                self.r620_fan_state = ht::PROBE_UNSUPPORTED;
+                Ok(true)
+            }
+            Err(SubdevCtrlErr::RmTransient) => Ok(false),
+            Err(SubdevCtrlErr::Transport) => Err(()),
+        }
+    }
+
     /// Per-group R620 static hardware discovery (PMGR power channels, thermal slowdown/shutdown
     /// limits, fan cooler mask, and physical die floorplan + GDDR7 vendor). Stops immediately on
     /// `SubdevCtrlErr::Transport` so an unresponsive GSP never serializes timeouts under the RM
@@ -4167,33 +4204,11 @@ impl Ga10xGpu {
         }
 
         // 3. FAN_COOLER_GET_INFO (1432 B): discover fan mask.
-        if self.r620_fan_state == ht::PROBE_PENDING {
-            match self.scratch_subdev_control_status(
-                ht::CMD_FAN_COOLER_GET_INFO,
-                ht::LEN_FAN_COOLER_GET_INFO_R620,
-                |_| {},
-            ) {
-                Ok(rsp) => {
-                    let fan_mask = fw::rd32(rsp, 0x04)
-                        .ok()
-                        .filter(|&m| m != 0)
-                        .or_else(|| fw::rd32(rsp, 0x08).ok())
-                        .unwrap_or(0);
-                    if fan_mask != 0 {
-                        self.r620_fan_mask = fan_mask;
-                        self.r620_fan_state = ht::PROBE_READY;
-                        progress = true;
-                    }
-                }
-                Err(SubdevCtrlErr::RmPermanent) => {
-                    self.r620_fan_state = ht::PROBE_UNSUPPORTED;
-                    progress = true;
-                }
-                Err(SubdevCtrlErr::RmTransient) => {}
-                Err(SubdevCtrlErr::Transport) => {
-                    self.finish_r620_probe(progress);
-                    return;
-                }
+        match self.probe_r620_fan_info_locked() {
+            Ok(p) => progress |= p,
+            Err(()) => {
+                self.finish_r620_probe(progress);
+                return;
             }
         }
 
@@ -7444,6 +7459,9 @@ const DEEP_VALID_THERM_LIMITS: u32 = 1 << 16;
 const DEEP_VALID_HOTSPOT_MAX: u32 = 1 << 17;
 const DEEP_VALID_MEM_MAX: u32 = 1 << 18;
 const DEEP_VALID_FAN1_PWM: u32 = 1 << 19;
+const DEEP_VALID_DIE_GPC: u32 = 1 << 20;
+const DEEP_VALID_DIE_ROP: u32 = 1 << 21;
+const DEEP_VALID_DIE_FB: u32 = 1 << 22;
 
 /// Layout-identical to `struct nv_rs_deep_telemetry` in `hwmon_adapter.h` (144 bytes, zero padding).
 #[repr(C)]
@@ -7513,22 +7531,25 @@ pub(crate) fn deep_telemetry(gpu_id: u32, query_mask: u32, out: *mut R620DeepTel
     // `R620DeepTelemetry` valid for mutable access for the duration of this synchronous FFI call.
     let d = unsafe { &mut *out };
     d.valid_mask = 0;
-    if g.r620_gpc_state == ht::PROBE_READY
-        || g.r620_rop_state == ht::PROBE_READY
-        || g.r620_fb_state == ht::PROBE_READY
-    {
+    if g.r620_gpc_state == ht::PROBE_READY {
         d.phys_gpc_mask = g.r620_phys_gpc_mask;
         d.gpc_count = g.r620_gpc_count;
+        d.valid_mask |= DEEP_VALID_DIE_INFO | DEEP_VALID_DIE_GPC;
         if g.r620_tpc_state == ht::PROBE_READY {
             d.tpc_count = g.r620_tpc_count;
             d.sm_count = g.r620_tpc_count.saturating_mul(2);
             d.valid_mask |= DEEP_VALID_TPC;
         }
+    }
+    if g.r620_rop_state == ht::PROBE_READY {
         d.rop_count = g.r620_rop_count;
+        d.valid_mask |= DEEP_VALID_DIE_INFO | DEEP_VALID_DIE_ROP;
+    }
+    if g.r620_fb_state == ht::PROBE_READY {
         d.l2_kib = g.r620_l2_kib;
         d.bus_bits = g.r620_bus_bits;
         d.ram_type_vendor = (g.r620_ram_type & 0xffff) | ((g.r620_ram_vendor & 0xffff) << 16);
-        d.valid_mask |= DEEP_VALID_DIE_INFO;
+        d.valid_mask |= DEEP_VALID_DIE_INFO | DEEP_VALID_DIE_FB;
     }
     if g.rusd_linked {
         let mut t = nv_rs_core::rmapi::rusd::RusdTelemetry::default();
@@ -7674,32 +7695,40 @@ pub(crate) fn set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
     if client == 0 || subdev == 0 {
         return ENODEV;
     }
-    let primary_idx = if g.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
+    let primary_probed = g.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY;
+    let primary_idx = if primary_probed {
         g.hwmon_pwr_policy_idx
     } else {
         1
     };
     let tgp_gen_before = g.laptop_tgp_override_gen();
+    let client_idx = nv_rs_core::gpu::nvpcf::PMGR_LIMIT_CLIENT_IDX_RM;
     let mut try_idx = |policy_idx: u8| -> Result<u32, (i32, bool)> {
         let mut p = [0u8; 12];
         p[0] = policy_idx;
-        p[1] = 0xfe; // NV2080_CTRL_PMGR_PWR_POLICY_LIMIT_INPUT_CLIENT_IDX_RM
+        p[1] = client_idx;
         nv_rs_core::le::idx::put_u32(&mut p, 4, limit_mw);
         g.rm_control_staged(client, subdev, 0x2080_e61e, &mut p)
     };
     let mut used_idx = primary_idx;
     let mut res = try_idx(primary_idx);
-    if matches!(res, Ok(st) if st != 0) && primary_idx == 1 {
+    // Only fall back from policy 1 to policy 0 when policy discovery did not confirm policy 1
+    // AND policy 1 returned a permanent unsupported/missing status (never on Ok(0x1f) out-of-range
+    // or ambiguous NV_ERR_TIMEOUT / post-publication transport errors).
+    if !primary_probed
+        && primary_idx == 1
+        && matches!(res, Ok(st) if ht::is_permanent_unsupported_rm_status(st))
+    {
         let fallback = try_idx(0);
-        if matches!(fallback, Ok(0) | Err((_, true))) {
+        if !matches!(fallback, Ok(st) if ht::is_permanent_unsupported_rm_status(st)) {
             used_idx = 0;
             res = fallback;
         }
     }
-    if matches!(res, Ok(0) | Err((_, true))) {
+    if matches!(res, Ok(0)) || is_ga10x_ambiguous_staged(res) {
         g.on_external_power_limit_set(
             used_idx,
-            0xfe,
+            client_idx,
             tgp_gen_before,
             matches!(res, Ok(0)),
             limit_mw,
@@ -7767,8 +7796,8 @@ pub(crate) fn llm_health(gpu_id: u32, out: *mut LlmHealth) -> i32 {
                 u8::from(gsp.in_lockdown),
                 u8::from(gsp.gmc),
                 gsp.gsp_init_ms,
-                gsp.xid_count,
-                gsp.last_xid,
+                gsp.xid_count(),
+                gsp.last_xid(),
                 gsp.rpc_ok_count,
                 gsp.rpc_err_count,
             )
@@ -8469,6 +8498,9 @@ fn publish_facts(gpu_id: u32, vbios: &crate::rmapi_node::Ga10xVbiosFacts) {
     let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        if g.gmc() {
+            let _ = g.probe_r620_fan_info_locked();
+        }
         crate::uvm_r620::link(g);
         clk_sync_ok = g.sync_clock_overrides_locked();
         tgp_outcome = g.sync_laptop_tgp_override_locked(None);

@@ -160,7 +160,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
 					u8 use_fd, s32 plane0_fd, u64 plane0_offset,
 					u32 plane0_pitch, u64 plane0_size, u32 width,
 					u32 height, u32 layout, u32 format,
-					u64 backing_token, u32 *out_surface_handle);
+					u64 backing_token, u8 r620, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
 					  u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -9219,8 +9219,10 @@ struct nv_rs_kms_free_device_req {
 
 struct nv_rs_kms_device_slot {
 	bool in_use;
+	bool reserving;
 	bool has_ownership;
 	bool conns_valid;
+	bool is_r620;
 	u32 handle;
 	u32 rm_device_id;
 	u32 gpu_id;
@@ -9247,12 +9249,16 @@ struct nv_rs_kms_surface_backing {
 	struct file *rm_filp;
 };
 
+#define NV_RS_KMS_WIRE_ABI_UNSET 0u
+#define NV_RS_KMS_WIRE_ABI_R580  1u
+#define NV_RS_KMS_WIRE_ABI_R620  2u
+
 struct nv_rs_modeset_file {
 	struct list_head open_link;
 	struct mutex lock;
 	wait_queue_head_t event_wq;
 	atomic_t fd_role;
-	bool is_r620;
+	u8 wire_abi;
 	u32 next_handle;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
@@ -9451,6 +9457,7 @@ static struct nv_rs_kms_device *nv_rs_modeset_revoke_one_locked(u32 gpu_id, stru
 			slot->gpu_id = 0;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
+			slot->is_r620 = false;
 			slot->handle = 0;
 			slot->rm_device_id = 0;
 			slot->mig_device = 0;
@@ -9598,18 +9605,32 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	    kms_dev && (kms_dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC))
 		client_r620 = true;
 
+	reply_len = p->size - NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET;
+	zeros = kzalloc(reply_len, GFP_KERNEL);
+	if (!zeros) {
+		kfree(conns);
+		if (kms_dev)
+			kms_close_device(kms_dev);
+		return -ENOMEM;
+	}
+
 	mutex_lock(&f->lock);
 	{
-		bool has_active = false;
+		u8 cur_abi = READ_ONCE(f->wire_abi);
+		bool abi_mismatch = cur_abi != NV_RS_KMS_WIRE_ABI_UNSET &&
+				    (cur_abi == NV_RS_KMS_WIRE_ABI_R620) != client_r620;
 
 		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-			if (f->devices[i].in_use)
-				has_active = true;
-			else if (!slot)
+			if (f->devices[i].in_use || f->devices[i].reserving) {
+				if (f->devices[i].is_r620 != client_r620)
+					abi_mismatch = true;
+			} else if (!slot) {
 				slot = &f->devices[i];
+			}
 		}
-		if (has_active && f->is_r620 != client_r620) {
+		if (abi_mismatch) {
 			mutex_unlock(&f->lock);
+			kfree(zeros);
 			kfree(conns);
 			if (kms_dev)
 				kms_close_device(kms_dev);
@@ -9618,13 +9639,13 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 	if (!slot) {
 		mutex_unlock(&f->lock);
+		kfree(zeros);
 		kfree(conns);
 		if (kms_dev)
 			kms_close_device(kms_dev);
 		return -ENOSPC;
 	}
-	/* The GPU's removal may have begun since the open: it marks the GPU before it walks the files under their
-	 * locks, so either it finds this slot below or this sees the mark and does not publish the device. */
+	/* The GPU's removal may have begun since the open: check before reserving or writing a reply. */
 	if (kms_dev && kms_dev->gpu_id != 0) {
 		bool removing;
 
@@ -9633,22 +9654,82 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_kms_lock);
 		if (removing) {
 			mutex_unlock(&f->lock);
+			kfree(zeros);
 			kfree(conns);
 			kms_close_device(kms_dev);
 			return -ENODEV;
 		}
 	}
-	WRITE_ONCE(f->is_r620, client_r620);
 
 	handle = f->next_handle++;
 	if (handle == 0)
 		handle = f->next_handle++;
+	/* Reserve the slot without publishing in_use or wire_abi until copy_to_user succeeds. */
+	slot->reserving = true;
+	slot->is_r620 = client_r620;
+	slot->handle = handle;
+	mutex_unlock(&f->lock);
+
+	if (client_r620) {
+		memset(&head620, 0, sizeof(head620));
+		head620.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
+		head620.device_handle = handle;
+		head620.num_heads = num_heads;
+		head620.num_disps = num_disps;
+		if (num_disps > 0)
+			head620.disp_handles[0] = 1u;
+		memcpy(zeros, &head620, sizeof(head620));
+	} else {
+		memset(&head, 0, sizeof(head));
+		head.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
+		head.device_handle = handle;
+		head.subdevice_mask = 1u;
+		head.num_heads = num_heads;
+		head.num_disps = num_disps;
+		if (num_disps > 0)
+			head.disp_handles[0] = 1u;
+		memcpy(zeros, &head, sizeof(head));
+	}
+
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
+			 zeros, reply_len)) {
+		kfree(zeros);
+		mutex_lock(&f->lock);
+		slot->reserving = false;
+		slot->is_r620 = false;
+		slot->handle = 0;
+		mutex_unlock(&f->lock);
+		kfree(conns);
+		if (kms_dev)
+			kms_close_device(kms_dev);
+		return -EFAULT;
+	}
+	kfree(zeros);
+
+	mutex_lock(&f->lock);
+	if (kms_dev && kms_dev->gpu_id != 0) {
+		bool removing;
+
+		mutex_lock(&nv_rs_kms_lock);
+		removing = kms_dev_removing_locked(kms_dev);
+		mutex_unlock(&nv_rs_kms_lock);
+		if (removing) {
+			slot->reserving = false;
+			slot->is_r620 = false;
+			slot->handle = 0;
+			mutex_unlock(&f->lock);
+			kfree(conns);
+			kms_close_device(kms_dev);
+			return -ENODEV;
+		}
+	}
 	{
 		unsigned long flags;
 
 		spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 		slot->has_ownership = false;
 		slot->conns_valid = conns_valid;
+		slot->is_r620 = client_r620;
 		slot->handle = handle;
 		slot->rm_device_id = req.rm_device_id;
 		slot->gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
@@ -9660,94 +9741,14 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		slot->kms_dev = kms_dev;
 		if (num_conns > 0)
 			memcpy(slot->conns, conns, num_conns * sizeof(*conns));
+		WRITE_ONCE(f->wire_abi,
+			   client_r620 ? NV_RS_KMS_WIRE_ABI_R620 : NV_RS_KMS_WIRE_ABI_R580);
 		slot->in_use = true;
+		slot->reserving = false;
 		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 	}
 	mutex_unlock(&f->lock);
 	kfree(conns);
-
-	if (client_r620) {
-		memset(&head620, 0, sizeof(head620));
-		head620.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
-		head620.device_handle = handle;
-		head620.num_heads = num_heads;
-		head620.num_disps = num_disps;
-		if (num_disps > 0)
-			head620.disp_handles[0] = 1u;
-	} else {
-		memset(&head, 0, sizeof(head));
-		head.status = NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS;
-		head.device_handle = handle;
-		head.subdevice_mask = 1u;
-		head.num_heads = num_heads;
-		head.num_disps = num_disps;
-		if (num_disps > 0)
-			head.disp_handles[0] = 1u;
-	}
-
-	reply_len = p->size - NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET;
-	zeros = kzalloc(reply_len, GFP_KERNEL);
-	if (!zeros) {
-		struct nv_rs_kms_device *drop_dev = NULL;
-
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		if (slot->in_use && slot->handle == handle) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
-			drop_dev = slot->kms_dev;
-			slot->kms_dev = NULL;
-			slot->in_use = false;
-			slot->has_ownership = false;
-			slot->conns_valid = false;
-			slot->handle = 0;
-			slot->rm_device_id = 0;
-			slot->gpu_id = 0;
-			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
-			nv_rs_modeset_release_owner_locked(f, handle, false);
-		}
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (drop_dev)
-			kms_close_device(drop_dev);
-		return -ENOMEM;
-	}
-	if (client_r620)
-		memcpy(zeros, &head620, sizeof(head620));
-	else
-		memcpy(zeros, &head, sizeof(head));
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
-			 zeros, reply_len)) {
-		struct nv_rs_kms_device *drop_dev = NULL;
-
-		kfree(zeros);
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		mutex_lock(&f->lock);
-		if (slot->in_use && slot->handle == handle) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
-			drop_dev = slot->kms_dev;
-			slot->kms_dev = NULL;
-			slot->in_use = false;
-			slot->has_ownership = false;
-			slot->conns_valid = false;
-			slot->handle = 0;
-			slot->rm_device_id = 0;
-			slot->gpu_id = 0;
-			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
-			nv_rs_modeset_release_owner_locked(f, handle, false);
-		}
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		if (drop_dev) {
-			kms_cancel_vblank_waiters(drop_dev, f, handle, false);
-			kms_close_device(drop_dev);
-		}
-		return -EFAULT;
-	}
-	kfree(zeros);
 	return 0;
 }
 
@@ -9782,6 +9783,7 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
 			f->devices[i].gpu_id = 0;
 			f->devices[i].has_ownership = false;
 			f->devices[i].conns_valid = false;
+			f->devices[i].is_r620 = false;
 			f->devices[i].handle = 0;
 			f->devices[i].rm_device_id = 0;
 			f->devices[i].gpu_id = 0;
@@ -9913,7 +9915,8 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_surface_register((u64)(uintptr_t)f, device_handle, rm_device_id,
 					  use_fd, plane0_fd, plane0_offset, plane0_pitch,
 					  plane0_size, width, height, layout, format,
-					  (u64)(uintptr_t)backing, &surface_handle);
+					  (u64)(uintptr_t)backing,
+					  dev->is_r620 ? 1u : 0u, &surface_handle);
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc) {
@@ -12279,7 +12282,8 @@ static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 }
 
 static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
-			       const struct nv_rs_kms_ioctl_params *p)
+			       const struct nv_rs_kms_ioctl_params *p,
+			       bool r620)
 {
 	struct {
 		u32 device_handle;
@@ -12292,8 +12296,6 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	struct nv_rs_kms_device_slot *dev;
 	bool authorized = false;
 	int rc;
-
-	bool r620 = READ_ONCE(f->is_r620);
 
 	if (!p->address || (p->size != 3112u && !(r620 && p->size == 3104u)))
 		return -EINVAL;
@@ -13223,9 +13225,9 @@ static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
 }
 
 static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f,
-						    const struct nv_rs_kms_ioctl_params *p)
+						    const struct nv_rs_kms_ioctl_params *p,
+						    bool r620)
 {
-	bool r620 = READ_ONCE(f->is_r620);
 	u32 req[3] = { 0, 0, 0 };
 	int rc;
 
@@ -13270,9 +13272,9 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 }
 
 static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *f,
-						     const struct nv_rs_kms_ioctl_params *p)
+						     const struct nv_rs_kms_ioctl_params *p,
+						     bool r620)
 {
-	bool r620 = READ_ONCE(f->is_r620);
 	u32 req[4] = { 0, 0, 0, 0 };
 	int rc;
 
@@ -13409,55 +13411,59 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
 		return -EFAULT;
 
-	if (READ_ONCE(f->is_r620)) {
-		/*
-		 * R620 removed NVKMS_IOCTL_CHECK_LUT_NOTIFIER (13) and R580 63/64
-		 * (ogkm-620.85.02 nvkms-api.h:207-272), shifting 13..61 by -1 and
-		 * FRAMEBUFFER_CONSOLE_DISABLED from 65 -> 62. Remap to canonical R580 IDs
-		 * and reject any R620 cmd > 62 so removed R580 IDs 63/64/65 cannot pass through.
-		 */
-		if (p.cmd >= 13u && p.cmd <= 61u)
-			p.cmd += 1u;
-		else if (p.cmd == 62u)
-			p.cmd = NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED;
-		else if (p.cmd > 62u)
-			return -EINVAL;
-	}
+	/* Snapshot wire ABI once per ioctl so command remapping and payload validation never disagree. */
+	{
+		bool r620 = READ_ONCE(f->wire_abi) == NV_RS_KMS_WIRE_ABI_R620;
 
-	pr_debug("nvidia_rs_modeset: nvkms ioctl cmd=%u size=%u\n", p.cmd, p.size);
-	switch (p.cmd) {
-	case NV_RS_KMS_CMD_ALLOC_DEVICE:
-		return nv_rs_modeset_alloc_device(f, &p);
-	case NV_RS_KMS_CMD_FREE_DEVICE:
-		return nv_rs_modeset_free_device(f, &p);
-	case NV_RS_KMS_CMD_QUERY_DISP:
-		return nv_rs_modeset_query_disp(f, &p);
-	case NV_RS_KMS_CMD_QUERY_CONNECTOR_STATIC_DATA:
-		return nv_rs_modeset_query_connector_static_data(f, &p);
-	case NV_RS_KMS_CMD_QUERY_CONNECTOR_DYNAMIC_DATA:
-		return nv_rs_modeset_query_connector_dynamic_data(f, &p);
-	case NV_RS_KMS_CMD_QUERY_DPY_STATIC_DATA:
-		return nv_rs_modeset_query_dpy_static_data(f, &p);
-	case NV_RS_KMS_CMD_QUERY_DPY_DYNAMIC_DATA:
-		return nv_rs_modeset_query_dpy_dynamic_data(f, &p);
-	case NV_RS_KMS_CMD_VALIDATE_MODE_INDEX:
-		return nv_rs_modeset_validate_mode_index(f, &p);
-	case NV_RS_KMS_CMD_VALIDATE_MODE:
-		return nv_rs_modeset_validate_mode(f, &p);
-	case NV_RS_KMS_CMD_SET_MODE:
-		return nv_rs_modeset_set_mode(f, &p);
-	case NV_RS_KMS_CMD_SET_CURSOR_IMAGE:
-		return nv_rs_modeset_set_cursor_image(f, &p);
-	case NV_RS_KMS_CMD_MOVE_CURSOR:
-		return nv_rs_modeset_move_cursor(f, &p);
-	case NV_RS_KMS_CMD_SET_LUT:
-		return nv_rs_modeset_set_lut(f, &p);
-	case NV_RS_KMS_CMD_CHECK_LUT_NOTIFIER:
-		return nv_rs_modeset_check_lut_notifier(f, &p);
-	case NV_RS_KMS_CMD_IDLE_BASE_CHANNEL:
-		return nv_rs_modeset_idle_base_channel(f, &p);
-	case NV_RS_KMS_CMD_FLIP:
-		return nv_rs_modeset_flip(f, &p);
+		if (r620) {
+			/*
+			 * R620 removed NVKMS_IOCTL_CHECK_LUT_NOTIFIER (13) and R580 63/64
+			 * (ogkm-620.85.02 nvkms-api.h:207-272), shifting 13..61 by -1 and
+			 * FRAMEBUFFER_CONSOLE_DISABLED from 65 -> 62. Remap to canonical R580 IDs
+			 * and reject any R620 cmd > 62 so removed R580 IDs 63/64/65 cannot pass through.
+			 */
+			if (p.cmd >= 13u && p.cmd <= 61u)
+				p.cmd += 1u;
+			else if (p.cmd == 62u)
+				p.cmd = NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED;
+			else if (p.cmd > 62u)
+				return -EINVAL;
+		}
+
+		pr_debug("nvidia_rs_modeset: nvkms ioctl cmd=%u size=%u\n", p.cmd, p.size);
+		switch (p.cmd) {
+		case NV_RS_KMS_CMD_ALLOC_DEVICE:
+			return nv_rs_modeset_alloc_device(f, &p);
+		case NV_RS_KMS_CMD_FREE_DEVICE:
+			return nv_rs_modeset_free_device(f, &p);
+		case NV_RS_KMS_CMD_QUERY_DISP:
+			return nv_rs_modeset_query_disp(f, &p);
+		case NV_RS_KMS_CMD_QUERY_CONNECTOR_STATIC_DATA:
+			return nv_rs_modeset_query_connector_static_data(f, &p);
+		case NV_RS_KMS_CMD_QUERY_CONNECTOR_DYNAMIC_DATA:
+			return nv_rs_modeset_query_connector_dynamic_data(f, &p);
+		case NV_RS_KMS_CMD_QUERY_DPY_STATIC_DATA:
+			return nv_rs_modeset_query_dpy_static_data(f, &p);
+		case NV_RS_KMS_CMD_QUERY_DPY_DYNAMIC_DATA:
+			return nv_rs_modeset_query_dpy_dynamic_data(f, &p);
+		case NV_RS_KMS_CMD_VALIDATE_MODE_INDEX:
+			return nv_rs_modeset_validate_mode_index(f, &p);
+		case NV_RS_KMS_CMD_VALIDATE_MODE:
+			return nv_rs_modeset_validate_mode(f, &p);
+		case NV_RS_KMS_CMD_SET_MODE:
+			return nv_rs_modeset_set_mode(f, &p);
+		case NV_RS_KMS_CMD_SET_CURSOR_IMAGE:
+			return nv_rs_modeset_set_cursor_image(f, &p);
+		case NV_RS_KMS_CMD_MOVE_CURSOR:
+			return nv_rs_modeset_move_cursor(f, &p);
+		case NV_RS_KMS_CMD_SET_LUT:
+			return nv_rs_modeset_set_lut(f, &p);
+		case NV_RS_KMS_CMD_CHECK_LUT_NOTIFIER:
+			return nv_rs_modeset_check_lut_notifier(f, &p);
+		case NV_RS_KMS_CMD_IDLE_BASE_CHANNEL:
+			return nv_rs_modeset_idle_base_channel(f, &p);
+		case NV_RS_KMS_CMD_FLIP:
+			return nv_rs_modeset_flip(f, &p, r620);
 	case NV_RS_KMS_CMD_DECLARE_DYNAMIC_DPY_INTEREST:
 		return nv_rs_modeset_declare_dynamic_dpy_interest(f, &p);
 	case NV_RS_KMS_CMD_REGISTER_SURFACE:
@@ -13549,9 +13555,9 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	case NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP:
 		return nv_rs_modeset_set_fliplock_group(f, &p);
 	case NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL:
-		return nv_rs_modeset_enable_vblank_sem_control(f, &p);
+		return nv_rs_modeset_enable_vblank_sem_control(f, &p, r620);
 	case NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL:
-		return nv_rs_modeset_disable_vblank_sem_control(f, &p);
+		return nv_rs_modeset_disable_vblank_sem_control(f, &p, r620);
 	case NV_RS_KMS_CMD_ACCEL_VBLANK_SEM_CONTROLS:
 		return nv_rs_modeset_accel_vblank_sem_controls(f, &p);
 	case NV_RS_KMS_CMD_580_CMD_63:
@@ -13560,6 +13566,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		return nv_rs_modeset_580_cmd_64(f, &p);
 	default:
 		return nv_rs_modeset_headless_disp_cmd(f, &p);
+	}
 	}
 }
 

@@ -30,10 +30,11 @@ def function_body(source: str, signature: str) -> str:
 
 
 def extract_r620_remap_block(ioctl_body: str) -> str:
-    marker = "if (READ_ONCE(f->is_r620)) {"
+    marker = "bool r620 = READ_ONCE(f->wire_abi) == NV_RS_KMS_WIRE_ABI_R620;"
     start = ioctl_body.index(marker)
+    if_start = ioctl_body.index("if (r620) {", start)
     depth = 0
-    for idx in range(start, len(ioctl_body)):
+    for idx in range(if_start, len(ioctl_body)):
         ch = ioctl_body[idx]
         if ch == "{":
             depth += 1
@@ -41,7 +42,7 @@ def extract_r620_remap_block(ioctl_body: str) -> str:
             depth -= 1
             if depth == 0:
                 return ioctl_body[start : idx + 1]
-    raise AssertionError("unterminated is_r620 remap block")
+    raise AssertionError("unterminated r620 remap block")
 
 
 HARNESS = r"""
@@ -51,16 +52,20 @@ HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 #define READ_ONCE(x) (x)
+#define NV_RS_KMS_WIRE_ABI_UNSET 0u
+#define NV_RS_KMS_WIRE_ABI_R580  1u
+#define NV_RS_KMS_WIRE_ABI_R620  2u
 #define NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED 65u
 
-struct fake_file { bool is_r620; };
+struct fake_file { u8 wire_abi; };
 struct fake_params { u32 cmd; };
 
 static long run_remap(bool is_r620, u32 cmd, u32 *out_cmd)
 {
-    struct fake_file file_obj = { .is_r620 = is_r620 };
+    struct fake_file file_obj = { .wire_abi = is_r620 ? NV_RS_KMS_WIRE_ABI_R620 : NV_RS_KMS_WIRE_ABI_R580 };
     struct fake_file *f = &file_obj;
     struct fake_params p = { .cmd = cmd };
     %s

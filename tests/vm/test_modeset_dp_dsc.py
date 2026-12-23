@@ -5250,7 +5250,9 @@ int main(void) {{
             ))
         ) + "\n" + extract_block(
             src, "struct nv_rs_kms_alloc_device_req_head {", "\tu32 disp_handles[8];\n};"
-        )
+        ) + "\n" + extract_block(
+            src, "struct nv_rs_kms_alloc_device_reply_head_620 {", "\tu32 disp_handles[8];\n};"
+        ) + "\n" + extract_function(src, "static bool nv_rs_version_is_r620(")
 
         harness = f"""
 #define _POSIX_C_SOURCE 200809L
@@ -5268,18 +5270,29 @@ typedef uint64_t u64;
 #define __user
 #define GFP_KERNEL 0
 #define U64_MAX (~0ULL)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define NV_RS_KMS_MAX_GPUS 32U
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
+#define NV_RS_KMS_WIRE_ABI_UNSET 0u
+#define NV_RS_KMS_WIRE_ABI_R580  1u
+#define NV_RS_KMS_WIRE_ABI_R620  2u
 {alloc_abi}
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
+static int mock_copy_to_user_rc = 0;
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    if (mock_copy_to_user_rc != 0) return mock_copy_to_user_rc;
+    memcpy(dst, src, n);
+    return 0;
+}}
+static int nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
@@ -5287,12 +5300,12 @@ static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
-struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
+struct nv_rs_kms_gpu_caps {{ u8 display_present; u32 rm_abi_flags; }};
 struct nv_rs_kms_device {{
     u32 gpu_id; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
 }};
 struct nv_rs_kms_device_slot {{
-    bool in_use; bool has_ownership; bool conns_valid;
+    bool in_use; bool reserving; bool has_ownership; bool conns_valid; bool is_r620;
     u32 handle; u32 rm_device_id; u32 gpu_id; u32 mig_device;
     u32 num_disps; u32 num_heads; u32 num_conns;
     u32 dynamic_dpy_interest_mask;
@@ -5301,6 +5314,7 @@ struct nv_rs_kms_device_slot {{
 }};
 struct nv_rs_modeset_file {{
     int lock;
+    u8 wire_abi;
     u32 next_handle;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
@@ -5334,12 +5348,6 @@ static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_con
 }}
 static int nv_rs_nvkms_validate_alloc_device(u64 a, u32 sz, u32 rm_id, u32 mig) {{
     (void)a; (void)sz; (void)rm_id; (void)mig; return 0;
-}}
-static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 h, bool b) {{
-    (void)f; (void)h; (void)b;
-}}
-static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_modeset_file *f, u32 h, bool a) {{
-    (void)d; (void)f; (void)h; (void)a;
 }}
 
 {open_for_rm}
@@ -5390,6 +5398,28 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+
+    /* 4. Failed copy_to_user on empty-version GMC allocation must NOT latch wire_abi or publish slot. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_dev_phys.caps.rm_abi_flags = NV_RS_KMS_ABI_FLAG_GMC;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    mock_copy_to_user_rc = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    assert(!f.devices[0].in_use && !f.devices[0].reserving);
+    assert(f.wire_abi == NV_RS_KMS_WIRE_ABI_UNSET);
+    mock_copy_to_user_rc = 0;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && !f.devices[0].reserving && f.wire_abi == NV_RS_KMS_WIRE_ABI_R620);
+    /* Write-once ABI: freeing the slot keeps wire_abi latched to R620 and rejects R580 allocs. */
+    f.devices[0].in_use = false;
+    f.devices[0].is_r620 = false;
+    mock_dev_phys.caps.rm_abi_flags = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+    assert(f.wire_abi == NV_RS_KMS_WIRE_ABI_R620);
     return 0;
 }}
 """

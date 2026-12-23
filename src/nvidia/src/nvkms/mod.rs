@@ -472,6 +472,7 @@ impl SurfaceRegistry {
         layout: u32,
         format: u32,
         backing_token: u64,
+        r620: bool,
     ) -> Result<u32, i32> {
         if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
             return Err(EINVAL);
@@ -481,7 +482,7 @@ impl SurfaceRegistry {
         }
         if (width == 0) != (height == 0)
             || height > MAX_SURFACE_DIM_PX
-            || ((height > 1 || layout != 1) && width > MAX_SURFACE_DIM_PX)
+            || (width > MAX_SURFACE_DIM_PX && !(r620 && height == 1 && layout == 1))
         {
             return Err(EINVAL);
         }
@@ -590,6 +591,7 @@ impl SurfaceRegistry {
             layout,
             format,
             0,
+            false,
         )
     }
 
@@ -1419,6 +1421,7 @@ pub const fn validate_flip_abi(
     };
     if address == 0
         || !size_ok
+        || address > u64::MAX - (size as u64)
         || device_handle == 0
         || p_flip_head == 0
         || num_flip_heads == 0
@@ -2014,24 +2017,37 @@ mod tests {
         let h3 = reg
             .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
             .expect("valid 0x0 notifier surface");
-        // Valid 1D linear NISO/noDisplayHardwareAccess surface > 32768 px wide
+        // R580 keeps the unconditional MAX_SURFACE_DIM_PX cap even for 1D linear surfaces.
+        assert_eq!(
+            reg.register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0),
+            Err(EINVAL)
+        );
+        // Valid R620 1D linear NISO/noDisplayHardwareAccess surface > 32768 px wide
         // (libnvidia-glcore registers 512 KiB I8 pitch buffers as 524288x1).
         let h4 = reg
-            .register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0)
-            .expect("valid 512 KiB 1D linear GL surface");
-        // Undersized backing for 524288x1 must still fail.
+            .register_with_backing(
+                1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0, 0, true,
+            )
+            .expect("valid R620 512 KiB 1D linear GL surface");
+        // Undersized backing for R620 524288x1 must still fail.
         assert_eq!(
-            reg.register(1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0),
+            reg.register_with_backing(
+                1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0, 0, true,
+            ),
             Err(EINVAL)
         );
-        // 2D surface exceeding MAX_SURFACE_DIM_PX must still fail.
+        // R620 2D surface exceeding MAX_SURFACE_DIM_PX must still fail.
         assert_eq!(
-            reg.register(1, 10, 0, true, 6, 0, 524_288, 1_048_576, 524_288, 2, 1, 0),
+            reg.register_with_backing(
+                1, 10, 0, true, 6, 0, 524_288, 1_048_576, 524_288, 2, 1, 0, 0, true,
+            ),
             Err(EINVAL)
         );
-        // Block-linear 1D surface exceeding MAX_SURFACE_DIM_PX must still fail.
+        // R620 block-linear 1D surface exceeding MAX_SURFACE_DIM_PX must still fail.
         assert_eq!(
-            reg.register(1, 10, 0, true, 6, 0, 8192, 524_288, 524_288, 1, 0, 0),
+            reg.register_with_backing(
+                1, 10, 0, true, 6, 0, 8192, 524_288, 524_288, 1, 0, 0, 0, true,
+            ),
             Err(EINVAL)
         );
         assert_eq!(
@@ -2095,7 +2111,22 @@ mod tests {
     fn test_release_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4, 0xdead_beef)
+            .register_with_backing(
+                1,
+                10,
+                0,
+                true,
+                3,
+                0,
+                256,
+                16384,
+                64,
+                64,
+                1,
+                4,
+                0xdead_beef,
+                false,
+            )
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         let ah = reg.acquire(2, 20, 0, 99).unwrap();
@@ -2384,9 +2415,13 @@ mod tests {
         assert_eq!(validate_flip(0x1000, 3_112, 1, 0), Err(EINVAL));
         assert_eq!(validate_flip(0x1000, 3_108, 1, 1), Err(EINVAL));
 
-        // R580 accepts only 3,112 bytes and rejects R620's 3,104-byte layout.
+        // R580 accepts only 3,112 bytes and rejects R620's 3,104-byte layout and address wrap.
         assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0x2000, 1), Ok(()));
         assert_eq!(validate_flip_580(0x1000, 3_104, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(
+            validate_flip_580(u64::MAX, 3_112, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
         assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0, 1), Err(EINVAL));
         assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0x2000, 0), Err(EINVAL));
 
@@ -2395,6 +2430,10 @@ mod tests {
         assert_eq!(validate_flip_620(0x1000, 3_112, 1, 0x2000, 1), Ok(()));
         assert_eq!(validate_flip_620(0x1000, 3_108, 1, 0x2000, 1), Err(EINVAL));
         assert_eq!(validate_flip_620(0, 3_104, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(
+            validate_flip_620(u64::MAX, 3_104, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
         assert_eq!(validate_flip_620(0x1000, 3_104, 0, 0x2000, 1), Err(EINVAL));
         assert_eq!(
             validate_flip_620(0x1000, 3_104, 1, 0x2000, MAX_HEADS_PER_DISP * 8 + 1),

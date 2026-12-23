@@ -2902,6 +2902,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     layout: u32,
     format: u32,
     backing_token: u64,
+    r620: u8,
     out_surface_handle: *mut u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
@@ -2919,6 +2920,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         layout,
         format,
         backing_token,
+        r620 != 0,
     ) {
         Ok(h) => {
             if !out_surface_handle.is_null() {

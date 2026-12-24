@@ -240,7 +240,7 @@ extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern u64 nv_rs_nvkms_surface_backing(u64 file_id, u32 device_handle, u32 surface_handle);
-extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, bool abi_620, u32 device_handle,
                                          u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,

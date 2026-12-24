@@ -5499,6 +5499,7 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 {alloc_abi}
 #define WRITE_ONCE(x, v) ((x) = (v))
 
@@ -5523,7 +5524,7 @@ static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
-struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
+struct nv_rs_kms_gpu_caps {{ u8 display_present; u32 rm_abi_flags; }};
 struct nv_rs_kms_device {{
     struct nv_rs_kms_device *link;
     u32 refcount; u32 gpu_id; u32 h_client; u32 num_heads;
@@ -6146,6 +6147,74 @@ int main(void) {{
     nv_rs_retained_session_list = NULL;
     mock_fail_root_free = false;
     mock_root_live = 0;
+
+    /* Reset RM instance mocks before unversioned GMC ABI checks. */
+    mock_gpu_count = 1U;
+    mock_rm_answer_mask = 0U;
+    mock_rm_inst[0] = 0U;
+    mock_rm_inst[1] = 1U;
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0U;
+    mock_dev_phys2.rm_open = false;
+    mock_dev_phys2.h_client = 0U;
+    virtual_display = false;
+
+    /* Unversioned (empty versionString) client on a GMC GPU defaults to 620 ABI, drops
+     * subDeviceMask in the reply, and honors SD-33 event suppression; explicit "580." on GMC
+     * stays 580; unversioned virtual/NULL device stays 580 even when GPU 0 is GMC. */
+    mock_dev_phys.caps.rm_abi_flags = NV_RS_KMS_ABI_FLAG_GMC;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    f.event_interest_mask = 1U;
+    f.ev_tail = 1U; /* leftover event before unversioned GMC alloc */
+    nv_rs_modeset_open_files = &f;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.abi_replies && !f.abi_committed && !f.abi_620);
+    f.ev_tail = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    assert(f.ev_head == f.ev_tail);
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head == f.ev_tail);
+    /* In 620 reply, subDeviceMask is dropped so num_heads shifts into offset +8 (subdevice_mask slot). */
+    assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS);
+    assert(rep->subdevice_mask == 2U && rep->num_heads == 1U && rep->num_disps == 1U);
+    /* Mixed ABI: explicit 580 on the same fd is refused after unversioned GMC latched 620. */
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "580.178.04", 10);
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+    /* Explicit 580 on a fresh fd against a GMC GPU stays 580 ABI. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "580.178.04", 10);
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && !f.abi_620);
+    assert(rep->subdevice_mask == 1U && rep->num_heads == 2U && rep->num_disps == 1U);
+    /* Unversioned virtual display (rm_abi_flags=0) and NULL kms_dev stay 580 while GPU 0 is GMC. */
+    mock_gpu_count = 0U;
+    virtual_display = true;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].kms_dev == &mock_dev_virt && f.abi_committed && !f.abi_620);
+    virtual_display = false;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 2U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].kms_dev == NULL && f.abi_committed && !f.abi_620);
+    mock_gpu_count = 1U;
+    mock_dev_phys.caps.rm_abi_flags = 0;
     return 0;
 }}
 """
@@ -7094,6 +7163,223 @@ int main(void) {{
                 check=True,
             )
             self._run_probe(probe, "cursor_off_invalidates_hw_cursor_cache", cwd=tmp)
+
+    def test_flip_620_and_580_per_head_layout(self):
+        """620 FLIP uses 3104-byte params and { u32 head; ... } (stride 5064 B, no sd), validates
+        every head in pFlipHead before taking the KMS reference, rejects duplicate/OOB heads, and
+        zeroes the 3080-byte reply on dry-run success after dropping the KMS reference."""
+        src = MODESET_SOURCE.read_text(encoding="utf-8")
+        flip_defs = "\n".join(
+            line for line in src.splitlines()
+            if line.startswith("#define NV_RS_KMS_FLIP_")
+        )
+        flip_fn = extract_function(src, "static long nv_rs_modeset_flip(")
+        harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __user
+#define GFP_KERNEL 0
+#define U64_MAX (~0ULL)
+#define READ_ONCE(x) (x)
+{flip_defs}
+
+static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+
+struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
+struct nv_rs_kms_device_slot {{ u32 handle; u32 rm_device_id; }};
+struct nv_rs_kms_core_pb {{ void *cpu_va; }};
+struct nv_rs_kms_device {{
+    void *disp_bar0;
+    bool hw_channels_ready;
+    struct nv_rs_kms_core_pb core_pb;
+}};
+struct nv_rs_modeset_file {{
+    int lock;
+    struct nv_rs_kms_device_slot slot;
+}};
+
+static u32 mock_fault_on_copy_from_call = 0;
+static u32 mock_copy_from_calls = 0;
+static int mock_clear_user_rc = 0;
+static u32 mock_get_info_calls = 0;
+static u32 mock_close_calls = 0;
+static u32 mock_num_heads = 2;
+static int mock_dummy_bar0 = 1;
+static struct nv_rs_kms_device mock_kms_dev = {{
+    .disp_bar0 = &mock_dummy_bar0,
+    .hw_channels_ready = true,
+    .core_pb = {{ .cpu_va = &mock_dummy_bar0 }},
+}};
+
+static int copy_from_user(void *dst, const void *src, size_t n) {{
+    mock_copy_from_calls++;
+    if (mock_fault_on_copy_from_call != 0 && mock_copy_from_calls == mock_fault_on_copy_from_call)
+        return 1;
+    memcpy(dst, src, n);
+    return 0;
+}}
+static unsigned long clear_user(void *dst, unsigned long n) {{
+    if (mock_clear_user_rc != 0) return (unsigned long)mock_clear_user_rc;
+    memset(dst, 0, n);
+    return 0;
+}}
+static int nv_rs_nvkms_validate_flip_580(u64 addr, u32 sz, bool abi_620,
+                                         u32 dev_h, u64 p_fh, u32 num_fh) {{
+    u32 expected = abi_620 ? 3104u : 3112u;
+    u64 span = abi_620 ? (u64)num_fh * 5064ULL : 8ULL;
+    if (!addr || sz != expected || addr > U64_MAX - sz ||
+        !dev_h || !p_fh || !num_fh || num_fh > 32u || p_fh > U64_MAX - span)
+        return -EINVAL;
+    return 0;
+}}
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{
+    return h == f->slot.handle ? &f->slot : NULL;
+}}
+static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *d) {{
+    (void)f; (void)d; return true;
+}}
+static bool nv_rs_nvkms_perm_has(u64 fid, u32 rm_id, u32 perm) {{
+    (void)fid; (void)rm_id; (void)perm; return false;
+}}
+static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, u32 *a, u32 *b,
+                                          u32 *out_heads, struct nv_rs_kms_device **out_dev) {{
+    (void)f; (void)h; (void)a; (void)b;
+    mock_get_info_calls++;
+    *out_heads = mock_num_heads;
+    *out_dev = &mock_kms_dev;
+    return true;
+}}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; mock_close_calls++; }}
+
+{flip_fn}
+
+struct flip_req_hdr {{
+    u32 device_handle;
+    u32 pad;
+    u64 p_flip_head;
+    u32 num_flip_heads;
+    u8  commit;
+    u8  pad2[3];
+}};
+
+int main(void) {{
+    struct nv_rs_modeset_file f = {{ .slot = {{ .handle = 1u, .rm_device_id = 0u }} }};
+    static u8 params_buf[3112];
+    static u8 heads_620[32 * 5064];
+    struct flip_req_hdr *req = (void *)params_buf;
+    struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)params_buf, .size = 3104u }};
+
+    /* 1. 620 rejects 580 size (3112), accepts 3104. */
+    p.size = 3112u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+    p.size = 3104u;
+
+    /* 2. 620 single head = 1 (which 580 would misread as sd = 1) succeeds on dry-run and zeroes reply. */
+    memset(params_buf, 0xaa, sizeof(params_buf));
+    memset(heads_620, 0, sizeof(heads_620));
+    *(u32 *)(heads_620 + 0) = 1u;
+    req->device_handle = 1u;
+    req->p_flip_head = (u64)(uintptr_t)heads_620;
+    req->num_flip_heads = 1u;
+    req->commit = 0u;
+    mock_get_info_calls = mock_close_calls = 0;
+    assert(nv_rs_modeset_flip(&f, &p, true) == 0);
+    assert(mock_get_info_calls == 1u && mock_close_calls == 1u);
+    assert(params_buf[24] == 0u && *(u32 *)(params_buf + 28) == 0u && params_buf[3103] == 0u);
+
+    /* 2b. Reply clear_user fault returns -EFAULT after KMS reference is already dropped. */
+    mock_clear_user_rc = 1;
+    mock_get_info_calls = mock_close_calls = 0;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EFAULT);
+    assert(mock_get_info_calls == 1u && mock_close_calls == 1u);
+    mock_clear_user_rc = 0;
+
+    /* 3. 620 multi-head (stride 5064 B): [0, 1] and [1, 0] succeed; [0, 0] dup & [0, 2] OOB fail. */
+    *(u32 *)(heads_620 + 0 * 5064) = 0u;
+    *(u32 *)(heads_620 + 1 * 5064) = 1u;
+    req->num_flip_heads = 2u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == 0);
+
+    *(u32 *)(heads_620 + 0 * 5064) = 1u;
+    *(u32 *)(heads_620 + 1 * 5064) = 0u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == 0);
+
+    *(u32 *)(heads_620 + 0 * 5064) = 0u;
+    *(u32 *)(heads_620 + 1 * 5064) = 0u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+
+    *(u32 *)(heads_620 + 1 * 5064) = 2u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+
+    /* 3b. Headless GPU (num_heads == 0) rejects head 0; num_flip_heads == 0 / 33 rejected. */
+    mock_num_heads = 0u;
+    req->num_flip_heads = 1u;
+    *(u32 *)(heads_620 + 0) = 0u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+    mock_num_heads = 2u;
+    req->num_flip_heads = 0u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+    req->num_flip_heads = 33u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EINVAL);
+
+    /* 4. 620 fault on tail byte of entry 0 (call 4 = +5063) or head of entry 1 (call 5) returns -EFAULT BEFORE KMS ref. */
+    *(u32 *)(heads_620 + 0 * 5064) = 0u;
+    *(u32 *)(heads_620 + 1 * 5064) = 1u;
+    req->num_flip_heads = 2u;
+    mock_copy_from_calls = 0;
+    mock_fault_on_copy_from_call = 4u; /* call 1 = req, 2 = head0, 3 = +4096, 4 = +5063 */
+    mock_get_info_calls = mock_close_calls = 0;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EFAULT);
+    assert(mock_get_info_calls == 0u && mock_close_calls == 0u);
+    mock_copy_from_calls = 0;
+    mock_fault_on_copy_from_call = 5u; /* head of entry 1 */
+    assert(nv_rs_modeset_flip(&f, &p, true) == -EFAULT);
+    assert(mock_get_info_calls == 0u && mock_close_calls == 0u);
+    mock_fault_on_copy_from_call = 0u;
+
+    /* 5. 620 commit != 0 returns -ENODEV and leaves reply untouched. */
+    memset(params_buf + 24, 0xbb, 3080);
+    req->num_flip_heads = 1u;
+    req->commit = 1u;
+    assert(nv_rs_modeset_flip(&f, &p, true) == -ENODEV);
+    assert(params_buf[24] == 0xbb);
+
+    /* 6. 580 ABI still requires 3112 B and {{ sd=0, head<num_heads }}. */
+    p.size = 3104u;
+    assert(nv_rs_modeset_flip(&f, &p, false) == -EINVAL);
+    p.size = 3112u;
+    {{
+        u32 hdr_580[2] = {{ 0u, 1u }};
+        req->p_flip_head = (u64)(uintptr_t)hdr_580;
+        req->num_flip_heads = 1u;
+        req->commit = 0u;
+        assert(nv_rs_modeset_flip(&f, &p, false) == 0);
+        hdr_580[0] = 1u;
+        assert(nv_rs_modeset_flip(&f, &p, false) == -EINVAL);
+    }}
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "flip_620_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
 
 
     def test_side_modeset_waits_for_boot_hardware(self):

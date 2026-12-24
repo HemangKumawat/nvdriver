@@ -40,8 +40,16 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
 
     def test_flip_reads_the_head_header_before_the_reference(self) -> None:
         body = function_body(self.source, "static long nv_rs_modeset_flip(")
-        header = body.index("copy_from_user(fh_hdr,")
-        self.assertLess(header, body.index("nv_rs_modeset_get_device_info("))
+        get_info = body.index("nv_rs_modeset_get_device_info(")
+        header_580 = body.index("copy_from_user(fh_hdr,")
+        header_620 = body.index("copy_from_user(&fh_heads_620[i],")
+        self.assertLess(header_580, get_info)
+        self.assertLess(header_620, get_info)
+        # Any reply clear_user must happen only after the KMS reference is dropped.
+        reply_clear = body.index("clear_user(")
+        last_close = body.rindex("kms_close_device(kms_dev);")
+        self.assertGreater(reply_clear, last_close)
+        self.assertEqual(body.count("copy_to_user("), 0)
 
     def test_enable_vblank_sem_copies_the_handle_outside_the_modeset_locks(self) -> None:
         body = function_body(self.source, "static long nv_rs_modeset_enable_vblank_sem_control(")

@@ -41,7 +41,7 @@ pub const fn param_size_580(cmd: u32) -> u32 {
 /// layout and enum values, so the 580 handler serves it unchanged. Taken by name from the
 /// `enum NvKmsIoctlCommand` of both `nvkms-api.h` releases. `NONE` marks a command with no
 /// 580 equivalent, or one whose layout or enums changed and that is not ported yet:
-/// VALIDATE_MODE, SET_MODE, FLIP, QUERY_DPY_STATIC_DATA, the three
+/// VALIDATE_MODE, SET_MODE, QUERY_DPY_STATIC_DATA, the three
 /// DPY_ATTRIBUTE commands (dpy attribute enum renumbered), GET_NEXT_EVENT, the three
 /// PERMISSIONS commands, ALLOC_SWAP_GROUP, SET_FLIPLOCK_GROUP and the two new
 /// VBLANK_INTR_CALLBACK commands. Also refused: DECLARE_DYNAMIC_DPY_INTEREST and
@@ -49,11 +49,11 @@ pub const fn param_size_580(cmd: u32) -> u32 {
 /// drained while GET_NEXT_EVENT is refused, so poll() would stay readable; stock divergence SD-33),
 /// and, until checked, the two 3DVISION commands (620 sizes not derived). 620 drops 580's
 /// EXPORT_VRR_SEMAPHORE_SURFACE (56) and VRR_SIGNAL_SEMAPHORE (64), so 620 numbers 55..57 are
-/// 580's 57..59. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA and VALIDATE_MODE_INDEX changed layout too;
-/// their handlers take the 620 layout from the fd's ABI.
+/// 580's 57..59. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA, VALIDATE_MODE_INDEX and FLIP changed layout
+/// too; their handlers take the 620 layout from the fd's ABI.
 const NONE: u8 = u8::MAX;
 const CMD_620_TO_580: [u8; 65] = [
-    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, NONE, NONE, 17, 18, 19, 20, 21, NONE,
+    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, 15, NONE, 17, 18, 19, 20, 21, NONE,
     NONE, NONE, 25, 26, 27, 28, 29, 30, 31, NONE, NONE, 34, NONE, NONE, 37, 38, 39, NONE, NONE,
     NONE, 43, 44, 45, NONE, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, NONE, 61, 62, 63, 65,
     NONE, NONE,
@@ -1420,20 +1420,36 @@ pub const fn validate_flip(
     Ok(())
 }
 
-/// Validates exact 580.178.04 `NVKMS_IOCTL_FLIP` (`cmd = 15`, 3,112 bytes, REA `_nv000399kms`):
+/// `NV_MAX_FLIP_REQUEST_HEADS` (`NV_MAX_SUBDEVICES * NV_MAX_HEADS = 8 * 4 = 32` in stock 580/620
+/// `nvkms-api.h:2408`, matching `NvKmsFlipReply::flipHead[32]`).
+pub const MAX_FLIP_REQUEST_HEADS: u32 = 32;
+
+/// `sizeof(struct NvKmsFlipRequestOneHead)` in 620.73.04 / 620.85.02 (`nvkms-api.h:2403`:
+/// `{ NvU32 head; struct NvKmsFlipCommonParams flip; }`, no `sd` field).
+pub const FLIP_ONE_HEAD_STRIDE_620: u64 = 5_064;
+
+/// Validates `NVKMS_IOCTL_FLIP` (`cmd = 15` in 580: 3,112 bytes; `cmd = 14` in 620: 3,104 bytes):
 /// `+0x00 deviceHandle`, `+0x08 pFlipHead`, `+0x10 numFlipHeads`, `+0x14 commit`.
 pub const fn validate_flip_580(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     p_flip_head: u64,
     num_flip_heads: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 3_112).is_err()
+    let expected = if abi_620 { 3_104 } else { 3_112 };
+    let head_span = if abi_620 {
+        (num_flip_heads as u64).saturating_mul(FLIP_ONE_HEAD_STRIDE_620)
+    } else {
+        8
+    };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || p_flip_head == 0
         || num_flip_heads == 0
-        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
+        || num_flip_heads > MAX_FLIP_REQUEST_HEADS
+        || p_flip_head > u64::MAX - head_span
     {
         return Err(EINVAL);
     }
@@ -2285,7 +2301,7 @@ mod tests {
                 continue;
             };
             // These handlers read the 620 layout themselves.
-            if matches!(cmd580, 0 | 6 | 7) {
+            if matches!(cmd580, 0 | 6 | 7 | 15) {
                 continue;
             }
             assert_eq!(
@@ -2295,6 +2311,7 @@ mod tests {
             );
         }
         assert_eq!(cmd_from_620(13), Ok(14)); // IDLE_BASE_CHANNEL
+        assert_eq!(cmd_from_620(14), Ok(15)); // FLIP
         assert_eq!(cmd_from_620(16), Ok(17)); // REGISTER_SURFACE
         assert_eq!(cmd_from_620(62), Ok(65)); // FRAMEBUFFER_CONSOLE_DISABLED
         assert_eq!(cmd_from_620(55), Ok(57)); // ENABLE_VBLANK_SYNC_OBJECT
@@ -2315,6 +2332,49 @@ mod tests {
         assert_eq!(
             validate_query_dpy_dynamic_data(0x1000, 37_160, true, 1, 1, 1),
             Err(EINVAL)
+        );
+        assert_eq!(validate_flip_580(0x1000, 3_104, true, 1, 0x2000, 2), Ok(()));
+        assert_eq!(
+            validate_flip_580(0x1000, 3_112, true, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_112, false, 1, 0x2000, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, false, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
+        // numFlipHeads bounds: stock NV_MAX_FLIP_REQUEST_HEADS = 32 (both 580 and 620).
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, true, 1, 0x2000, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, true, 1, 0x2000, 32),
+            Ok(())
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, true, 1, 0x2000, 33),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_112, false, 1, 0x2000, 32),
+            Ok(())
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_112, false, 1, 0x2000, 33),
+            Err(EINVAL)
+        );
+        // pFlipHead array wraparound guard for 620 (2 * 5064 = 10128 B).
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, true, 1, u64::MAX - 5_064, 2),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_flip_580(0x1000, 3_104, true, 1, u64::MAX - 2 * 5_064, 2),
+            Ok(())
         );
     }
 

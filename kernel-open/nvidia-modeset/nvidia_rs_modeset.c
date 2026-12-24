@@ -269,7 +269,7 @@ extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h,
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern u64 nv_rs_nvkms_surface_backing(u64 file_id, u32 device_handle, u32 surface_handle);
-extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, bool abi_620, u32 device_handle,
 					 u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
@@ -10321,7 +10321,11 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 	}
 
-	abi_620 = strncmp(req.version_string, "620.", 4) == 0;
+	/* Select 620 ABI on explicit "620." version strings, and default unversioned clients
+	 * (empty versionString) on GMC GPUs to 620 while honoring explicit non-620 strings. */
+	abi_620 = strncmp(req.version_string, "620.", 4) == 0 ||
+		  (req.version_string[0] == '\0' && kms_dev &&
+		   (kms_dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC) != 0);
 	new_gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
@@ -13162,9 +13166,19 @@ static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+#define NV_RS_KMS_FLIP_PARAMS_SIZE_580     3112u
+#define NV_RS_KMS_FLIP_PARAMS_SIZE_620     3104u
+#define NV_RS_KMS_FLIP_REPLY_OFFSET_620    24u
+#define NV_RS_KMS_FLIP_REPLY_SIZE_620      3080u
+#define NV_RS_KMS_FLIP_ONE_HEAD_STRIDE_620 5064u
+#define NV_RS_KMS_FLIP_MAX_REQUEST_HEADS   32u
+
 static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
-			       const struct nv_rs_kms_ioctl_params *p)
+			       const struct nv_rs_kms_ioctl_params *p,
+			       bool abi_620)
 {
+	const u32 expected_size = abi_620 ? NV_RS_KMS_FLIP_PARAMS_SIZE_620
+					  : NV_RS_KMS_FLIP_PARAMS_SIZE_580;
 	struct {
 		u32 device_handle;
 		u32 pad;
@@ -13177,11 +13191,11 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	bool authorized = false;
 	int rc;
 
-	if (!p->address || p->size != 3112u)
+	if (!p->address || p->size != expected_size)
 		return -EINVAL;
 	if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_flip_580(p->address, p->size, req.device_handle,
+	rc = nv_rs_nvkms_validate_flip_580(p->address, p->size, abi_620, req.device_handle,
 					   req.p_flip_head, req.num_flip_heads);
 	if (rc)
 		return rc;
@@ -13208,18 +13222,59 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	{
 		struct nv_rs_kms_device *kms_dev = NULL;
 		u32 num_heads = 0;
-		u32 fh_hdr[2] = { 0, 0 }; /* NvKmsFlipRequestOneHead: sd, head */
+		u32 fh_hdr[2] = { 0, 0 }; /* 580 NvKmsFlipRequestOneHead: sd, head */
+		u32 fh_heads_620[NV_RS_KMS_FLIP_MAX_REQUEST_HEADS];
 
 		/* Read before the KMS reference: the GPU's removal waits for every one of them, and
 		 * a user page that faults or never resolves must not hold it. */
-		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
-				   sizeof(fh_hdr)))
-			return -EFAULT;
+		if (abi_620) {
+			u32 i;
+
+			if (req.num_flip_heads > NV_RS_KMS_FLIP_MAX_REQUEST_HEADS)
+				return -EINVAL;
+			/* 620 NvKmsFlipRequestOneHead dropped sd: { u32 head; NvKmsFlipCommonParams flip; } (5064 B).
+			 * Also probe every spanned 4 KiB page + tail byte so truncated pFlipHead buffers fail -EFAULT. */
+			for (i = 0; i < req.num_flip_heads; i++) {
+				u64 entry_addr = req.p_flip_head +
+						 (u64)i * NV_RS_KMS_FLIP_ONE_HEAD_STRIDE_620;
+				u8 probe_byte;
+
+				if (copy_from_user(&fh_heads_620[i],
+						   (const void __user *)(uintptr_t)entry_addr,
+						   sizeof(fh_heads_620[i])) ||
+				    copy_from_user(&probe_byte,
+						   (const void __user *)(uintptr_t)(entry_addr + 4096u),
+						   sizeof(probe_byte)) ||
+				    copy_from_user(&probe_byte,
+						   (const void __user *)(uintptr_t)(entry_addr +
+							NV_RS_KMS_FLIP_ONE_HEAD_STRIDE_620 - 1u),
+						   sizeof(probe_byte)))
+					return -EFAULT;
+			}
+		} else {
+			if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
+					   sizeof(fh_hdr)))
+				return -EFAULT;
+		}
 		if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, &num_heads,
 						   &kms_dev) ||
 		    !kms_dev)
 			return -ENODEV;
-		if (fh_hdr[0] != 0 || fh_hdr[1] >= num_heads) {
+		if (abi_620) {
+			u32 seen_mask = 0;
+			u32 i;
+
+			for (i = 0; i < req.num_flip_heads; i++) {
+				u32 head = fh_heads_620[i];
+
+				if (head >= num_heads || head >= 32u ||
+				    (seen_mask & (1u << head)) != 0) {
+					kms_close_device(kms_dev);
+					return -EINVAL;
+				}
+				seen_mask |= (1u << head);
+			}
+		} else if (fh_hdr[0] != 0 || fh_hdr[1] >= num_heads) {
 			kms_close_device(kms_dev);
 			return -EINVAL;
 		}
@@ -13239,6 +13294,13 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
+	}
+	if (abi_620) {
+		/* Zero NvKmsFlipReply (+24, 3080 B: vrrFlip=0, flipResult=NV_KMS_FLIP_RESULT_SUCCESS=0)
+		 * after dropping the KMS reference so dry-run callers never read stack garbage. */
+		if (clear_user((u8 __user *)(uintptr_t)p->address + NV_RS_KMS_FLIP_REPLY_OFFSET_620,
+			       NV_RS_KMS_FLIP_REPLY_SIZE_620))
+			return -EFAULT;
 	}
 	return 0;
 }
@@ -14458,6 +14520,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 {
 	struct nv_rs_modeset_file *f = file->private_data;
 	struct nv_rs_kms_ioctl_params p;
+	bool abi_620;
 	int role;
 
 	if (!f)
@@ -14472,7 +14535,8 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		return -EFAULT;
 
 	pr_debug("nvidia_rs_modeset: nvkms ioctl cmd=%u size=%u\n", p.cmd, p.size);
-	if (p.cmd != NV_RS_KMS_CMD_ALLOC_DEVICE && READ_ONCE(f->abi_620)) {
+	abi_620 = READ_ONCE(f->abi_620);
+	if (p.cmd != NV_RS_KMS_CMD_ALLOC_DEVICE && abi_620) {
 		int cmd580 = nv_rs_nvkms_cmd_from_620(p.cmd);
 
 		if (cmd580 < 0) {
@@ -14525,7 +14589,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	case NV_RS_KMS_CMD_IDLE_BASE_CHANNEL:
 		return nv_rs_modeset_idle_base_channel(f, &p);
 	case NV_RS_KMS_CMD_FLIP:
-		return nv_rs_modeset_flip(f, &p);
+		return nv_rs_modeset_flip(f, &p, abi_620);
 	case NV_RS_KMS_CMD_DECLARE_DYNAMIC_DPY_INTEREST:
 		return nv_rs_modeset_declare_dynamic_dpy_interest(f, &p);
 	case NV_RS_KMS_CMD_REGISTER_SURFACE:

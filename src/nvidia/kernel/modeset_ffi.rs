@@ -3467,6 +3467,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
 pub extern "C" fn nv_rs_nvkms_validate_flip_580(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     p_flip_head: u64,
     num_flip_heads: u32,
@@ -3474,6 +3475,7 @@ pub extern "C" fn nv_rs_nvkms_validate_flip_580(
     match nv_rs_core::nvkms::validate_flip_580(
         address,
         size,
+        abi_620,
         device_handle,
         p_flip_head,
         num_flip_heads,

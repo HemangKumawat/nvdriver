@@ -45,7 +45,8 @@ def _c_compiler() -> list[str]:
 
 def _extract_worker() -> str:
     owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
-    return "\n".join(
+    waits = [section(owner, f"#define NV_RS_RUNTIME_{name}_MS", "\n") for name in ("TICK", "FAST_TICK")]
+    return "\n".join(waits + [
         section(owner, signature)
         for signature in (
             "static int runtime_kthread_fn(",
@@ -56,6 +57,7 @@ def _extract_worker() -> str:
             "void nv_rs_runtime_hshub_complete(",
             "static void nv_rs_runtime_refuse_requests(",
             "int nv_rs_runtime_park_wait(",
+            "void nv_rs_runtime_set_short_wait(",
             "void nv_rs_runtime_wait_stop(",
             "int nv_rs_runtime_request_hshub_update(",
             "int nv_rs_runtime_request_gr_reset(",
@@ -64,7 +66,7 @@ def _extract_worker() -> str:
             "static bool nv_rs_runtime_stop_pending(",
             "static int open_gpu_locked(",
         )
-    )
+    ])
 
 
 def _render_rust() -> str:

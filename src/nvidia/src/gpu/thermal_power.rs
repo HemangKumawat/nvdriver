@@ -551,7 +551,8 @@ impl PowerPolicyState {
 /// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
 /// power-cap loop:
 /// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
-///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
+///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per tick, and a
+///   tick each 50 ms until the power is at the limit: [`Self::wants_fast_tick`])
 ///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
 ///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
 /// - A tick without a reading (`hw_power_mw: None`) keeps the last cap once a tick has had one, or goes lower if the
@@ -582,6 +583,8 @@ pub struct PowerCapGovernor {
     /// The time of the last tick at which the power cap alone held the clock below the rated
     /// clock, and the cap of that tick ([`Self::count_capped_ns`]).
     capped: Option<(u64, u16)>,
+    /// The power of this tick is above the limit, and the cap can go lower.
+    stepping_down: bool,
 }
 
 /// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
@@ -605,6 +608,7 @@ impl PowerCapGovernor {
             measured: false,
             limit_cap: u16::MAX,
             capped: None,
+            stepping_down: false,
         }
     }
 
@@ -654,7 +658,7 @@ impl PowerCapGovernor {
         total_at_limit.clamp(1, u64::from(limit_mw)) as u32
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
+    /// Computes the effective GPC NAFLL NDIV cap for this tick ([`TickPace`]).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         // A missing answer must not raise the clock of a board that had a reading (SD-186).
         if hw_power_mw.is_none() && self.measured {
@@ -669,8 +673,9 @@ impl PowerCapGovernor {
                 self.late_raise = false;
             }
             self.limiting &= cap < target_ndiv;
-            // Without a reading the cap does not rise.
+            // Without a reading the cap does not rise, and fast ticks end.
             self.holding = cap < target_ndiv;
+            self.stepping_down = false;
             return cap;
         }
         if hw_power_mw.is_some() {
@@ -685,7 +690,15 @@ impl PowerCapGovernor {
         self.limiting = (self.limiting || over_limit) && cap < target_ndiv;
         self.holding = cap < target_ndiv
             && hw_power_mw.is_some_and(|mw| mw.saturating_add(Self::HOLD_BAND_MW) >= limit_mw);
+        self.stepping_down =
+            limit_mw != 0 && cap > self.floor_ndiv && hw_power_mw.is_some_and(|mw| mw > limit_mw);
         cap
+    }
+
+    /// Whether the next tick should come after 50 ms (stock divergence SD-186): the last reading
+    /// was above the limit. Not at the floor, where a tick changes nothing.
+    pub const fn wants_fast_tick(&self) -> bool {
+        self.stepping_down && self.closed_loop_cap > self.floor_ndiv
     }
 
     /// The cap for a tick without a power reading on a board that has limits on its power inputs
@@ -699,6 +712,7 @@ impl PowerCapGovernor {
         self.closed_loop_cap = self.floor_ndiv;
         self.limiting = self.floor_ndiv < target_ndiv;
         self.holding = false;
+        self.stepping_down = false;
         self.floor_ndiv.min(target_ndiv)
     }
 
@@ -817,6 +831,7 @@ impl PowerCapGovernor {
         if self.closed_loop_cap > max_ndiv {
             self.lowered = true;
             self.closed_loop_cap = max_ndiv;
+            self.stepping_down &= max_ndiv > self.floor_ndiv;
         }
     }
 }
@@ -888,6 +903,49 @@ impl ThermalPowerLimit {
             }
         }
         limit_mw.min(self.request_mw)
+    }
+}
+
+/// The pace of the runtime worker's ticks: one each 200 ms, or each 50 ms while the power governor
+/// steps the clock down (stock divergence SD-186). The work that belongs to one tick a second keeps
+/// its rate through such a phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickPace {
+    /// Time since the last tick with the slow work, in fast ticks.
+    elapsed: u8,
+    fast: bool,
+}
+
+impl Default for TickPace {
+    /// The first tick has the slow work.
+    fn default() -> Self {
+        Self {
+            elapsed: Self::SLOW_WORK - Self::FAST_TICKS,
+            fast: false,
+        }
+    }
+}
+
+impl TickPace {
+    /// Fast ticks in the time of a normal one.
+    const FAST_TICKS: u8 = 4;
+    const SLOW_WORK: u8 = 5 * Self::FAST_TICKS;
+
+    /// Starts a tick. Returns whether it is the one of this second that does the slow work.
+    pub const fn start(&mut self) -> bool {
+        self.elapsed += if self.fast { 1 } else { Self::FAST_TICKS };
+        let slow_work = self.elapsed >= Self::SLOW_WORK;
+        if slow_work {
+            self.elapsed -= Self::SLOW_WORK;
+        }
+        slow_work
+    }
+
+    /// Sets the wait before the next tick. Returns whether that is a change.
+    pub const fn set_fast(&mut self, fast: bool) -> bool {
+        let changed = self.fast != fast;
+        self.fast = fast;
+        changed
     }
 }
 
@@ -1647,6 +1705,76 @@ mod tests {
             ],
             [148; 2]
         );
+    }
+
+    #[test]
+    fn the_fast_ticks_end_at_the_limit_at_the_floor_and_without_a_reading() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        let mut fast = |limit, mw| {
+            let cap = gov.tick(limit, 172, mw);
+            (cap, gov.wants_fast_tick())
+        };
+        assert_eq!(fast(200_000, Some(200_000)), (172, false));
+        assert_eq!(fast(200_000, Some(200_001)), (170, true));
+        assert_eq!(fast(200_000, Some(260_000)), (155, true));
+        assert_eq!(fast(200_000, Some(200_000)), (155, false));
+        // No limit.
+        assert_eq!(fast(0, Some(260_000)), (172, false));
+        // The floor is reached: more ticks would not lower the clock.
+        let to_floor = [(); 6].map(|()| fast(100_000, Some(200_000)));
+        assert_eq!(
+            to_floor,
+            [
+                (148, true),
+                (124, true),
+                (100, true),
+                (76, true),
+                (74, false),
+                (74, false)
+            ]
+        );
+        assert_eq!(fast(300_000, None), (74, false));
+        // A failed reading ends the phase, both without input limits and with them.
+        assert_eq!(fast(0, Some(260_000)), (172, false));
+        assert_eq!(fast(200_000, Some(260_000)), (157, true));
+        assert_eq!(fast(250_000, None), (157, false));
+        assert_eq!(fast(200_000, Some(260_000)), (142, true));
+        gov.tick_without_reading(172);
+        assert!(!gov.wants_fast_tick());
+        // An external clamp to the floor ends fast ticks across skipped reads; above it keeps them.
+        assert_eq!(gov.tick(0, 172, Some(260_000)), 172);
+        assert_eq!(gov.tick(200_000, 172, Some(260_000)), 157);
+        gov.clamp_closed_loop_cap(100);
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (100, true)
+        );
+        gov.clamp_closed_loop_cap(74);
+        assert!(!gov.wants_fast_tick());
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (74, false)
+        );
+    }
+
+    #[test]
+    fn the_slow_work_keeps_its_rate_through_fast_ticks() {
+        let mut pace = TickPace::default();
+        // In ms. 7 of the first 50 ticks are followed by a fast one, then all of 40, then none.
+        let (mut now, mut fast, mut next_second) = (0, false, 0);
+        for tick in 0..130 {
+            // Once a second, at the first tick of it.
+            let slow_work = pace.start();
+            assert_eq!(slow_work, now >= next_second, "tick {tick}, {now} ms");
+            if slow_work {
+                next_second += 1_000;
+            }
+            let next = (tick < 50 && tick % 7 == 3) || (50..90).contains(&tick);
+            assert_eq!(pace.set_fast(next), next != fast);
+            fast = next;
+            now += if fast { 50 } else { 200 };
+        }
+        assert!(next_second > 15_000);
     }
 
     #[test]

@@ -3087,8 +3087,13 @@ a new entry starts at SD-26.
   ROMs read that is the 1,001 W row. A Quadro has 66 W for input 0 and 175 W for inputs 1 and 2, a Tesla V100 PCIe 66
   W and 240 W. A balance row, which only the Quadro has, moves a PWM duty toward the input with more room (`0x143a1`).
   On two Quadros under load, input 0 had 27.4 % of the total with stock and 21.6 % with nvdriver; that this row is the
-  reason is inferred.
-- **nvdriver:** the 200 ms tick reads the inputs from the power copy-out and turns each limit into the total at which
+  reason is inferred. Its nominal period on the ROMs read is 20 ms: the base period of the table header times the count
+  of the row (`0x123d3`-`0x123f1`). A row that is late runs once, and the missed periods are skipped
+  (`0x15de5`-`0x15e1b`). A new limit of the core goes a set part of the way to the request (`0x13fa4`-`0x13fea`), with
+  the rows that stock sends down the whole way and up half of the rest. With an estimate of the power at a lower clock
+  (`0x14f3b`) the PMU then searches down for the clock that fits (`0x13c2c`), and sends RM a message only if a limit
+  has changed (`0x16d08`).
+- **nvdriver:** the runtime tick reads the inputs from the power copy-out and turns each limit into the total at which
   the input would reach it: limit * total / measured. `PowerCapGovernor` holds the total to the lowest of these and
   the power limit. There is no filter like stock's and no balancing, so a Quadro is held at up to about 223 W under
   heavy load, where stock was seen at up to 241 W. A row counts only if it requests a limit and is in mW, its limits
@@ -3098,9 +3103,12 @@ a new entry starts at SD-26.
   If the runtime has no VBIOS image or cannot open its BIT P v2 data, and found no CPU-side INA3221, it caps the
   requested graphics clock at 555 MHz. When BIT P opens, the driver proceeds to power-table parsing.
 - **Start of a load:** the cap acts after the first reading over a limit. Until the clock is low enough, a load can be
-  above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
-  to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
-  to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
+  above a limit for a short time. While a reading is over a limit and the clock can go lower, the next tick comes after
+  50 ms, not 200 ms, with the same step for each tick (`TickPace`, `wants_fast_tick`). No start with a lowered clock was
+  found in stock; it reacts sooner and goes down in one step. Before the ticks of 50 ms, in two card runs one of two
+  Quadros read up to 192 W on inputs 1 and 2 and needed up to 1.7 s to get below 175 W. With a limit of 200 W on the
+  total, the total of both cards stayed above 200 W for 1.5 to 1.9 s. A warm card started higher. The PMU was read about
+  five times a second, so a shorter peak would not be seen.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
   it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
@@ -3212,10 +3220,10 @@ a new entry starts at SD-26.
   clear). It holds a PMU mutex (`0x24`, waits up to 50 ms for it) and does the accesses in a critical section. A stack
   that does not answer halts the PMU (`0x86f3`, `0x8baf`). A stack without an enabled partition counts as 0 C. In the
   first 300 ms after its start the PMU can report 0 C without asking (`0x8641`, `0x8737`).
-- **nvdriver:** the runtime worker does the same accesses every 200 ms, takes no mutex and can be interrupted between
-  them. When a stack does not answer there is no reading until the next tick. A stack without an enabled partition is
-  left out. Without a reading the reply of `0x2080853b` leaves the memory channel out of its mask, and NVML reports the
-  temperature as not supported.
+- **nvdriver:** the runtime worker does the same accesses once per tick (normally 200 ms, and 50 ms during a power
+  downstep), takes no mutex and can be interrupted between them. When a stack does not answer there is no reading
+  until the next tick. A stack without an enabled partition is left out. Without a reading the reply of `0x2080853b`
+  leaves the memory channel out of its mask, and NVML reports the temperature as not supported.
 - **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
 - **Stock's likely reason:** guess: the PMU's thermal and fan policies can use the value too.
 - **Suspect it when:** the memory temperature jumps or disappears after the PMU has been given a thermal device for the
@@ -3223,7 +3231,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/hbm_temperature.rs`, `runtime_hbm_temperature` in
   `src/nvidia/kernel/pmu_bringup.rs`. **Status:** open.
 
-### SD-231: the worker holds the memory of a GV100 at its temperature limit, five times a second
+### SD-231: the worker holds the memory of a GV100 at its temperature limit, once per tick
 
 - **Stock:** 580.178.04 parses the VBIOS thermal policy table (`_nv013046rm` `0x2a1070`, `_nv013096rm` `0x2a0ea0`) and
   sends its rows to the PMU (`_nv014583rm` `0x8dc0a0`). Every 100 ms the PMU reads the hottest HBM2 stack and evaluates
@@ -3234,9 +3242,10 @@ a new entry starts at SD-26.
   remembers the memory row's own request (`0x8575`–`0x85d0`). Stock reports `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
   The enforced limit query (`0x2080a61f`, semantic row, `_nv051506rm` `0x9979fe`–`0x997a42`) reports the PMU's
   arbitrated output, including reductions from the memory row.
-- **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
-  `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
-  The enforced limit query reports the user or board-default limit. The memory cap is applied inside the governor.
+- **nvdriver:** while active with temperature and power readings, the worker applies the memory row once per tick
+  (normally 200 ms, and 50 ms during a power downstep) through `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP`
+  `0x4`). The GPU die keeps its fixed thermal steps. The enforced limit query reports the user or board-default limit.
+  The memory cap is applied inside the governor.
 - **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
 - **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
 - **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.

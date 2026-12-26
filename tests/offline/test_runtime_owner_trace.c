@@ -27,7 +27,7 @@ struct nv_rs_gpu_owner {
     int runtime_starting;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
-    bool runtime_hshub_req, runtime_lock, runtime_pm_parked;
+    bool runtime_hshub_req, runtime_lock, runtime_pm_parked, runtime_short_wait;
     int runtime_wq;
     unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
@@ -281,21 +281,28 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
         assert(owner == active && wq == &owner->runtime_wq && pending && owner->runtime_stop_req);
         return;
     }
-    assert(owner == active && wq == &owner->runtime_wq && !api && !runtime_owner_lock && !access && ms == 200);
+    assert(owner == active && wq == &owner->runtime_wq && !api && !runtime_owner_lock && !access);
+    assert(ms == ((waits == 1 || waits == 3) ? 50U : 200U));
     assert(owner->runtime_ready && owner->runtime_parked);
     assert(owner->runtime_pm_parked && !pm_refs);
     switch (++waits) {
     case 1: // timeout
         assert(!pending);
         check_reuse(owner);
+        nv_rs_runtime_set_short_wait(owner->pci, true);
+        { struct task_struct other = {0}; current = &other; nv_rs_runtime_set_short_wait(owner->pci, false); }
+        current = owner->runtime_task;
+        assert(owner->runtime_short_wait);
         break;
-    case 2: // competing requests
+    case 2: // competing requests, after a fast tick
+        nv_rs_runtime_set_short_wait(owner->pci, false);
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_req = true;
         break;
     case 3:
         assert(pending && owner->runtime_hshub_req);
         assert(owner->runtime_gr_reset_done == 1 && !owner->runtime_gr_reset_spin);
+        nv_rs_runtime_set_short_wait(owner->pci, true);
         break;
     case 4: // model the stop caller while the worker is asleep
         owner->runtime_gr_reset_state = 1;

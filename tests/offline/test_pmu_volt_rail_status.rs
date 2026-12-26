@@ -301,6 +301,7 @@ fn nv_rs_pci_gpu_id(_: u32) -> u32 {
 }
 
 thread_local! {
+    static SHORT_WAIT: Cell<bool> = const { Cell::new(false) };
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FLOOR_LOGS: RefCell<Vec<(u32, bool, bool)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -455,6 +456,9 @@ fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool, input_limits_unknow
     FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held, input_limits_unknown)));
 }
 
+fn nv_rs_runtime_set_short_wait(_: u32, fast: bool) {
+    assert_ne!(SHORT_WAIT.replace(fast), fast);
+}
 fn nv_rs_pmu_power_log(_: u32, stage: u32, a: u32, b: u32, c: u32) {
     POWER_LOGS.with(|v| v.borrow_mut().push((stage, a, b, c)));
 }
@@ -3679,8 +3683,9 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
     let regs = &mut io.registers;
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
+    SHORT_WAIT.set(false);
     let mut tick_aux = TickAux {
-        slow_tick_div: 0,
+        tick_pace: Default::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -3702,9 +3707,9 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap, ina3221_loc }
 }
 
-/// One tick, 200 ms after the last one. Returns how long it takes.
+/// One tick, after the wait that the last one asked for. Returns how long it takes.
 fn tick_once(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u64 {
-    let start = clock::NS.get() + S / 5;
+    let start = clock::NS.get() + if SHORT_WAIT.get() { S / 20 } else { S / 5 };
     clock::NS.set(start);
     tick(io, run);
     assert_eq!(*io.state.budget.borrow(), None);
@@ -3712,7 +3717,13 @@ fn tick_once(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u64 {
 }
 
 fn seconds(io: &mut PmuIo<'_, '_>, run: &mut Runtime, seconds: u64) {
-    for _ in 0..5 * seconds {
+    let mut waited_ms = 0;
+    loop {
+        let wait_ms = if SHORT_WAIT.get() { 50 } else { 200 };
+        if waited_ms + wait_ms > seconds * 1_000 {
+            break;
+        }
+        waited_ms += wait_ms;
         tick_once(io, run);
     }
 }
@@ -4046,6 +4057,8 @@ fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
         watch_an_input(io);
         // Above the limit: the ceiling goes down.
         io.copy_out_power = vec![(0, 320_000)];
+        tick_once(io, &mut run);
+        io.copy_out_power = vec![(0, 300_000)];
         seconds(io, &mut run, 1);
         let ceiling = run.tick_aux.power_cap_gov.ceiling(300_000);
         assert!(74 < ceiling && ceiling < 148);
@@ -4070,6 +4083,21 @@ fn watch_an_input(io: &PmuIo<'_, '_>) {
     *io.state.input_limits.borrow_mut() = [limit; 4];
     *io.state.status_shape.borrow_mut() = Some((0x9, 1));
     io.state.power_pacing.borrow_mut().ask();
+}
+
+/// Over a power limit the next tick comes after 50 ms, and after 200 ms again once the reading is within the limit.
+#[test]
+fn a_tick_over_the_power_limit_asks_for_a_short_wait() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        let mut cap = 172;
+        for (mw, short) in [(300_000, false), (309_000, true), (309_000, true), (300_000, false), (295_000, false)] {
+            io.copy_out_power = vec![(0, mw)];
+            tick_once(io, &mut run);
+            cap -= if short { 2 } else { 0 };
+            assert_eq!((SHORT_WAIT.get(), io.registers.gpc_ndiv()), (short, cap), "{mw}");
+        }
+    });
 }
 
 /// A voltage request gets no answer. Until the late reply the real tick keeps the clock at the floor.
@@ -4518,8 +4546,12 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         run.p0_state.start_volt_missed = true;
-        io.copy_out_power = vec![(0, 320_000)];
+        // 1 s of waits (200 ms + 16*50 ms) plus 3 fast ticks lands right before the next 1 Hz tick.
+        io.copy_out_power = vec![(0, 305_000)];
         seconds(io, &mut run, 1);
+        for _ in 0..3 {
+            tick_once(io, &mut run);
+        }
         let ceiling = run.tick_aux.power_cap_gov.ceiling(300_000);
         assert!(74 < ceiling && ceiling < 148);
         // The next 1 Hz tick has to measure the rail, and its two answers leave too little time for the read.
@@ -4538,9 +4570,9 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
     });
 }
 
-/// Lets the reading of 320 W lower the cap for a second, then fails every read. Returns the clock of that moment.
+/// Lets the reading of 305 W lower the cap for a second, then fails every read. Returns the clock of that moment.
 fn lose_the_reading_under_a_lowered_cap(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u16 {
-    io.copy_out_power = vec![(0, 320_000)];
+    io.copy_out_power = vec![(0, 305_000)];
     seconds(io, run, 1);
     let held = io.registers.gpc_ndiv();
     assert!(74 < held && held < 148);
@@ -4579,7 +4611,9 @@ fn a_power_limit_without_a_reading_lowers_but_never_raises_a_kept_ceiling() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         io.copy_out_power = vec![(0, 320_000)];
-        seconds(io, &mut run, 2);
+        for _ in 0..10 {
+            tick_once(io, &mut run);
+        }
         // Ten readings 20 W over the limit, 5 steps down each.
         assert_eq!(io.registers.gpc_ndiv(), 122);
         io.copy_out_read_fails = Some(0);
@@ -4639,7 +4673,7 @@ fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
             if !pmu_tables {
                 *io.state.status_shape.borrow_mut() = None;
             }
-            ask(|asked| asked.ina3221_mw = Some(320_000));
+            ask(|asked| asked.ina3221_mw = Some(305_000));
             seconds(io, &mut run, 1);
             let held = io.registers.gpc_ndiv();
             assert!(74 < held && held < 148);
@@ -4698,7 +4732,7 @@ fn a_skipped_read_after_a_failed_one_follows_the_current_limit() {
         for (limit_mw, ndiv) in [(300_000, held), (150_000, 98)] {
             ask(|asked| asked.power_limit_mw = limit_mw);
             // The two answers of a rail measurement leave too little time for the read.
-            (run.tick_aux.slow_tick_div, run.p0_state.start_volt_tries) = (0, 0);
+            (run.tick_aux.tick_pace, run.p0_state.start_volt_tries) = (Default::default(), 0);
             (run.tick_aux.wake_fallback_cap, run.tick_aux.live_volt_uv) = (148, None);
             io.reply_ns = Some(6 * S / 5);
             let posts = io.posts.len();

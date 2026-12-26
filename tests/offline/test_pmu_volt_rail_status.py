@@ -318,6 +318,13 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
             source,
         )
+        # The governor sets the pace, and a change of it reaches the wait of the worker.
+        self.assertIn(
+            "let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick(); "
+            "if tick_aux.tick_pace.set_fast(fast) {",
+            source,
+        )
+        self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

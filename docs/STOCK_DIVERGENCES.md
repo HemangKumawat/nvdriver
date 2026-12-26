@@ -1699,6 +1699,16 @@ a new entry starts at SD-26.
 - **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
   open, and a V100 PCIe or SXM2 on stock.
 
+### SD-235: GV100 NVLink queries read direct bridge sense inputs and the VBIOS disable mask
+
+- **Stock:** `_nv047699rm` (`0x7dbba5`) removes both VBIOS and registry masks from the discovered links. `_nv030091rm` (`0x9e7ff1`) selects the GPIO backend. A failed sense read stops the sweep with earlier results intact. The `0xcd` input applies separately, then `0xc3` and `0xc4` apply to the enabled mask together (`_nv041969rm` and `_nv041968rm`).
+- **nvdriver:** no registry strip mask. A bridge sense pin with a nonzero input mux is treated as a failed read. Direct input reads use bit 14, including for a successful all-ones word. A failed read or PRI fault during GPIO lookup or sampling stops the sweep before committing the current group. An absent pin still permits the group to commit. Unreadable discovery returns zeroed capabilities and masks.
+- **Why:** the other GPIO input backends and the stock registry override are not implemented for these queries.
+- **Stock's likely reason:** guess: other board layouts and administrator overrides can change which links should be enabled.
+- **Suspect it when:** a bridge plugged into a board with a non-direct sense input, or a link disabled by a stock registry setting, gives a different NVLink capability.
+- **Code:** `read_gv100_nvlink_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs` (both comments name SD-235).
+- **Status:** open.
+
 ## Channel preemption
 
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s

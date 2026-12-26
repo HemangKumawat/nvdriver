@@ -178,6 +178,69 @@ fn word_le(buf: &[u8], byte_off: usize) -> u32 {
     crate::le::idx::u32(buf, byte_off)
 }
 
+/// Board-specific masks for the two GV100 NVLink reporting controls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gv100NvlinkCaps {
+    pub discovered: u8,
+    pub enabled: u8,
+    pub bridge_sensable: u8,
+    pub bridged: u8,
+}
+
+/// First PTOP IOCTRL address, with type before address (`_nv047218rm`, `0x7ddb69`).
+fn first_ioctrl_base(read: &mut impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    let mut base = None;
+    for index in 0..64 {
+        let word = read(super::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE + 4 * index)?;
+        let chain = word >> 31 != 0;
+        match (word & 3, &mut base) {
+            (3, slot) => *slot = (chain && ((word >> 2) & 0x1fff_ffff) == 0x12).then_some(0),
+            (tag @ (1 | 2), Some(base)) => {
+                if tag == 1 {
+                    *base = word & 0x00ff_f000;
+                }
+                if !chain {
+                    return (*base != 0).then_some(*base);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reads GV100 IOCTRL link instances before board filtering (`_nv047224rm`, `0x7e81a0`).
+pub fn gv100_ioctrl_link_mask(mut read: impl FnMut(u32) -> Option<u32>) -> Option<u8> {
+    let base = first_ioctrl_base(&mut read)?;
+    // Reading the HBM multicast window can hang the PRI ring.
+    if super::hbm_clock::is_forbidden_read(base) || (read(base)? >> 2) & 0x3f != 1 {
+        return None;
+    }
+    let count = (read(base + 4)? >> 24) & 0x3f;
+    let mut link = None;
+    let mut mask = 0;
+    for index in 0..count {
+        let word = read(base + 4 * index)?;
+        let chain = word >> 31 != 0;
+        match word & 3 {
+            1 if !chain => return None,
+            1 => {
+                let instance = ((word >> 8) & 0xff) as usize;
+                // GP100 counts type 3. The GV100 HAL counts type 11.
+                link =
+                    (((word >> 2) & 0x3f) == 11 && instance < GV100_MAX_LINKS).then_some(instance);
+            }
+            2 | 3 if !chain => {
+                if let Some(instance) = link.take() {
+                    mask |= 1u8 << instance;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(mask)
+}
+
 /// Returns `true` if GV100 NVLink IOCTRL (`0x00a0_0000`) is present and out of reset.
 pub fn has_nvlink_ioctrl<R: RegisterIo>(regs: &mut R) -> bool {
     let disc0 = rd(regs, IOCTRL_BASE);

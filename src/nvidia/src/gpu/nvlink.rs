@@ -2,6 +2,7 @@
 //! (Pascal GP100 through Blackwell GB100/GB202), plus exact `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS`
 //! (`0x20803001`, 48 bytes) encoding verified against stock Tesla V100-SXM2 (`0000:1a:00.0`).
 use super::chip_arch::ArchFamily;
+use super::nvlink_gv100::Gv100NvlinkCaps;
 use nv_rs_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` parameter block size (48 bytes).
@@ -154,6 +155,35 @@ pub fn encode_caps(
         crate::le::idx::put_u64(out, 0x28, enabled_mask);
     }
     NvStatus::OK
+}
+
+fn bridge_caps(caps: Gv100NvlinkCaps, bits: u8) -> u16 {
+    let sensable = u16::from(caps.bridge_sensable & bits != 0);
+    let present = u16::from(caps.bridged & bits != 0);
+    (sensable * CAPS_SLI_BRIDGE_SENSABLE as u16) | (present * 0x40)
+}
+
+pub(crate) fn encode_caps_gv100(caps: Option<Gv100NvlinkCaps>, out: &mut [u8]) -> NvStatus {
+    let Some(out) = out.get_mut(..CAPS_PARAMS_BYTES) else {
+        return NvStatus(0x3a);
+    };
+    let Some(caps) = caps else {
+        // Stock divergence SD-235: unreadable discovery must leave no stale capability fields.
+        zero(out);
+        return NvStatus::OK;
+    };
+    if caps.discovered == 0 {
+        return encode_caps_without_kernel_nvlink(out);
+    }
+    let padding = idx::u16(out, 2);
+    let mut profile = NvlinkProfile::for_family(ArchFamily::Volta);
+    profile.caps_tbl |= u32::from(bridge_caps(caps, u8::MAX));
+    let [discovered, enabled] = [caps.discovered, caps.enabled].map(u64::from);
+    let st = encode_caps(profile, discovered, enabled, out);
+    idx::put_u16(out, 2, padding);
+    out[0x10] = 1;
+    out[0x20] = 1;
+    st
 }
 
 /// Encodes `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)

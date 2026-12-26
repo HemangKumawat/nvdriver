@@ -3152,6 +3152,7 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    pub gv100_nvlink_caps: Option<crate::gpu::nvlink_gv100::Gv100NvlinkCaps>,
     /// Cached Tesla P40/P4 clocks or GV100 P-state rows.
     pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
@@ -3596,6 +3597,7 @@ impl GpuFacts {
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             bios_version_read: false,
+            gv100_nvlink_caps: None,
             vbios_clocks: None,
             vbios_tesla_clocks: None,
             thermal_event_regs: None,
@@ -16699,6 +16701,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if is_tu102(gpu) && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
             {
                 crate::gpu::nvlink::encode_status_tu102(entry.gpu_id, gpu.pci_device_id, params)
+            }
+            CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;

@@ -9,6 +9,7 @@ pub struct DcbGpioEntry {
     pub skip: bool,
     pub func: u8,
     pub out_hw_enum: u8,
+    pub input_mux: u8,
     pub off_enable: u8,
     pub on_enable: u8,
     /// `true` when `on_data == 0` (`_nv030016rm` `gpioIsActiveLow`).
@@ -24,6 +25,7 @@ pub const fn decode_dcb41_gpio_entry(word0: u32, byte4: u8) -> DcbGpioEntry {
         skip,
         func: entry.function,
         out_hw_enum: entry.mode,
+        input_mux: ((word0 >> 24) & 0x1f) as u8,
         off_enable: entry.off_enable,
         on_enable: entry.on_enable,
         active_low: entry.on_data == 0,

@@ -17302,15 +17302,37 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
         assert!(status.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
     }
 
-    // GV100 keeps its KernelNvlink child: the existing reply (6-link mask 0x3f) is unchanged.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(word(&caps, 0x00), 0x111f);
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
     assert_eq!(word(&status, 0x00), 0x3f);
+}
+
+#[test]
+fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    sub.facts().gv100_nvlink_caps = Some(Default::default());
+    let mut caps = std::vec![0xa5; crate::gpu::nvlink::CAPS_PARAMS_BYTES];
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!(&caps[..8], &[0xa5; 8]);
+    assert!(caps[8..].iter().all(|&byte| byte == 0));
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 0,
+        bridge_sensable: 0x3,
+        bridged: 0x1,
+    });
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!((word(&caps, 8), word(&caps, 12)), (0xf, 0));
+    assert_eq!([0x10, 0x20].map(|at| word(&caps, at)), [1, 1]);
+    assert_eq!(crate::le::idx::u64(&caps, 0x18), 0xf);
+    assert_eq!(crate::le::idx::u64(&caps, 0x28), 0);
+    assert_eq!(&caps[2..4], &[0xa5, 0xa5]);
+    assert_eq!(caps[0] & 0xc0, 0xc0);
+    sub.facts().gv100_nvlink_caps = None;
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert!(caps.iter().all(|&byte| byte == 0));
 }
 
 /// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
@@ -37351,14 +37373,6 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     complete_nvlink_status(&tu104, 0xb300, &mut other);
     assert!(other.iter().all(|&b| b == 0));
 
-    // GV100 keeps its six NVLink 2.0 links.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(
-        [word(&caps, 0x00), word(&caps, 0x04)],
-        [0x111f, 0x0202_0202]
-    );
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);

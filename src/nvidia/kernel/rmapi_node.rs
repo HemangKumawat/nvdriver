@@ -7246,6 +7246,7 @@ unsafe fn read_vbios_facts(
         };
         if facts.is_gv100() {
             facts.read_vbios_nvenc_flags(try_rd);
+            facts.gv100_nvlink_caps = nv_rs_core::rmapi::nvml_ctrl::read_gv100_nvlink_caps(try_rd);
         }
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)

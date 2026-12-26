@@ -1052,7 +1052,7 @@ pub enum HbmOutcome {
     /// Request ignored because an earlier failure left the session write-inhibited.
     WriteInhibited = 7,
     /// PLL did not lock or read back at the target and the rollback was verified, but the
-    /// survey after it failed; live clock unknown.
+    /// survey after it failed (at a start: two of them); live clock unknown.
     RolledBackSurveyLost = 8,
     /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
     /// clock untouched. Says nothing about the PLL coefficient.
@@ -1091,7 +1091,7 @@ impl HbmSession {
         };
         let mut backoff = HbmAutoBackoff::new(base.ndiv());
         backoff.user_ndiv = target_ndiv;
-        let (st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
+        let (mut st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
                 backoff.active_ndiv = to.ndiv();
@@ -1136,14 +1136,27 @@ impl HbmSession {
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let after = survey_gv100_hbm_checked(io);
+                let mut after = survey_gv100_hbm_checked(io);
+                if fault.is_none() && after.is_err() {
+                    // The unlock read the rollback back. A single bad read after it must not
+                    // refuse the start, so look once more before the clock counts as unknown.
+                    delay_us(LOCK_POLL_US);
+                    after = survey_gv100_hbm_with_fallback(io, Some(enabled_mask)).or(after);
+                }
                 let (state, khz, survey_fault) = match (fault, after) {
                     // Refused before the target write: not a rollback, whatever the survey after says.
                     (Some(refused), Ok(cur)) => {
                         (HbmSessionState::SurveyFailed, cur.khz(), Some(refused))
                     }
                     (Some(refused), Err(_)) => (HbmSessionState::SurveyFailed, 0, Some(refused)),
-                    (None, Ok(cur)) => (HbmSessionState::RolledBack, cur.khz(), None),
+                    (None, Ok(cur)) if cur == base => {
+                        (HbmSessionState::RolledBack, cur.khz(), None)
+                    }
+                    // The rollback did not last: the partitions now agree on another clock.
+                    (None, Ok(_)) => {
+                        st = HbmUnlockStatus::FailedUnverified { from: base };
+                        (HbmSessionState::ClockUnknown, 0, None)
+                    }
                     // Rollback verified by the unlock, then lost sight of the clock.
                     (None, Err(lost)) => (HbmSessionState::ClockUnknown, 0, Some(lost)),
                 };
@@ -1214,7 +1227,7 @@ impl HbmSession {
             Ok((cur, enabled_mask)) => {
                 if !precharge_unconfirmed {
                     self.state = HbmSessionState::RolledBack;
-                    self.baseline = Some(cur);
+                    self.baseline.get_or_insert(cur);
                 }
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
@@ -3909,6 +3922,8 @@ pub(crate) mod tests {
         bad_from: usize,
         bad_until: usize,
         bad_value: u32,
+        /// The coefficient that every partition has from the first bad read on.
+        coeff_after: Option<u32>,
     }
 
     impl MockGlitchGv100 {
@@ -3920,6 +3935,7 @@ pub(crate) mod tests {
                 bad_from,
                 bad_until,
                 bad_value,
+                coeff_after: None,
             }
         }
     }
@@ -3929,6 +3945,9 @@ pub(crate) mod tests {
             if offset == self.watch {
                 self.watch_reads += 1;
                 if (self.bad_from..self.bad_until).contains(&self.watch_reads) {
+                    if let Some(coeff) = self.coeff_after {
+                        self.gpu.gpu.coeff = [coeff; FBPA_COUNT];
+                    }
                     return Ok(self.bad_value);
                 }
             }
@@ -3969,6 +3988,32 @@ pub(crate) mod tests {
             (sess.state, sess.current_khz),
             (HbmSessionState::ClockUnknown, 0)
         );
+
+        // The start waits once and looks again. It goes on if the clock is the one from before
+        // (read 7 alone was bad, or the fuses stay unreadable from the first look on), and not
+        // if the partitions have relocked at another one.
+        const MOVED: Option<u32> = Some(0x0001_5202);
+        for (watch, bad_from, bad_until, bad_value, coeff_after) in [
+            (fbpa_cfg(5), 7, 8, 0x0000_0009, None),
+            (FUSE_OPT_FBIO, 5, usize::MAX, 0xbadf_1100, None),
+            (fbpa_cfg(5), 7, 8, 0x0000_0009, MOVED),
+        ] {
+            let mut gpu = MockGlitchGv100::new(watch, bad_from, bad_until, bad_value);
+            (gpu.gpu.refuse_ndiv, gpu.coeff_after) = (Some(82), coeff_after);
+            let mut waited = 0;
+            let (sess, st) = HbmSession::begin(&mut gpu, 82, |us| waited += us);
+            assert_eq!((gpu.gpu.gpu.writes, waited), (2, LOCK_POLL_US));
+            let (outcome, state, khz) = if coeff_after == MOVED {
+                (HbmOutcome::ClockUnknown, HbmSessionState::ClockUnknown, 0)
+            } else {
+                (HbmOutcome::RolledBack, HbmSessionState::RolledBack, 877_500)
+            };
+            assert_eq!(sess.outcome(st), outcome);
+            assert_eq!((sess.state, sess.current_khz), (state, khz));
+            assert_eq!(sess.baseline, Some(HbmCoeff(0x0001_4102)));
+            assert_eq!(sess.survey_fault, None);
+            assert_eq!(sess.is_clock_verified(false), khz != 0);
+        }
 
         // A live step whose rollback is verified but whose survey after it fails.
         // FBPA 5 cfg reads: 1 start, 2 step survey, 3-4 NDIV 80 refused, 5-6 rollback, 7 after.

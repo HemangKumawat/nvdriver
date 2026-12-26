@@ -20,6 +20,15 @@ class HbmFailedFanStartTests(unittest.TestCase):
     def test_memory_clock_writes(self):
         bringup = BRINGUP_RS.read_text(encoding="utf-8")
         chunks = [item(bringup, f"fn {name}(") for name in FUNCTIONS]
+        admission = item(bringup, "fn runtime_prepare_ce_and_video(")
+        admission = admission.split(") -> bool {", 1)[1].split("\n    if nvlink_ready", 1)[0]
+        chunks.append(
+            "#[allow(unused_variables)]\n"
+            "fn hbm_work_allowed(hbm_session: &HbmSession, regs: &LockedGpuRegisters, "
+            "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {"
+            + "\n    let hbm_verified = hbm_session.is_clock_verified(UNKNOWN.get())"
+            " && regs.retained_gv100_hbm().is_none();" + admission + "\n    true\n}"
+        )
         # Reuse the core's model of the memory clock registers.
         core = (ROOT / "src/nvidia/src/gpu/hbm_clock.rs").read_text(encoding="utf-8")
         core = "\n".join(line.removeprefix("    ") for line in core[core.index("mod tests {"):].splitlines())
@@ -38,6 +47,13 @@ class HbmFailedFanStartTests(unittest.TestCase):
         indent = runtime[runtime.rindex("\n", 0, start):start]
         after = runtime[runtime.index(indent + "}", start):]
         self.assertIn(indent + "crate::rmapi_node::end_live_state(", after)
+        # The runtime, and with it the first client, starts only if the clock check of this start passed.
+        check = runtime.index("let ce_ready = runtime_prepare_ce_and_video(")
+        self.assertIn("hbm_verified,", runtime[check:start])
+        self.assertLess(runtime.index("let hbm_verified = tick_aux.hbm_session.is_clock_verified("), check)
+        self.assertIn("&& io.registers.retained_gv100_hbm().is_none();", runtime)
+        self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));", BRINGUP_RS.read_text(encoding="utf-8"))
+        self.assertLess(start, runtime.index("crate::bar1_bringup::run_runtime_hold("))
 
 
 if __name__ == "__main__":

@@ -374,6 +374,8 @@ pub struct KernelGpu {
     // This binding observed a valid Devinit word proving a cold reset; keep the
     // fact until removal so a later UUID read cannot import superseded state.
     gv100_verified_cold_reset_seen: Cell<bool>,
+    // Runtime close/reopen on this PCI binding can retry a failed HBM restore.
+    retained_gv100_hbm: Cell<Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>>,
     // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
@@ -1176,6 +1178,10 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn device_id(&self) -> Result<u16, i32> {
+        self.registers.gpu.device()
+    }
     pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
     }
@@ -1684,6 +1690,21 @@ impl LockedGpuRegisters {
             }
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retained_gv100_hbm(&self) -> Option<nv_rs_core::gpu::hbm_clock::HbmCoeff> {
+        // SAFETY: the register guard holds a live GPU lease and serializes access to the cell.
+        unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_hbm.get() }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn set_retained_gv100_hbm(
+        &mut self,
+        coeff: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
+    ) {
+        // SAFETY: the register guard holds a live GPU lease and serializes access to the cell.
+        unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_hbm.set(coeff) };
+    }
+
     pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
         unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_p0.get() }
     }
@@ -1894,6 +1915,9 @@ impl KernelGpu {
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        // SAFETY: `pci` is checked non-null before `LinuxDma::from_owned_pci` and
+        // `NonNull::new_unchecked`, and the caller guarantees an owning `nv_rs_pci` lease
+        // with serialized probe/remove and no active engine DMA or IRQs.
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -1949,6 +1973,7 @@ impl KernelGpu {
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
                 gv100_verified_cold_reset_seen: Cell::new(false),
+                retained_gv100_hbm: Cell::new(None),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
@@ -2074,6 +2099,8 @@ impl KernelGpu {
     /// Writes `self` field-by-field into uninitialized `storage` so LLVM never
     /// synthesizes a bulk `memcpy` call (forbidden by the kernel module gate).
     unsafe fn write_into(self, storage: *mut Self) {
+        // SAFETY: the caller supplies a valid, properly aligned, exclusively owned pointer
+        // to uninitialized `Self` storage, so field-wise `ptr::write` initializes it in place.
         unsafe {
             ptr::write(ptr::addr_of_mut!((*storage).lifetime), self.lifetime);
             ptr::write(ptr::addr_of_mut!((*storage).pm), self.pm);
@@ -2148,6 +2175,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_verified_cold_reset_seen),
                 self.gv100_verified_cold_reset_seen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gv100_hbm),
+                self.retained_gv100_hbm,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_p0),

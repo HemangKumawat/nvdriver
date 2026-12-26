@@ -110,6 +110,7 @@ mod gp100_vbios_rom_tests;
 pub mod gp100_vbios_tables;
 pub mod gp100_voltage;
 pub mod gp102_nonstall;
+pub mod gp104_framebuffer;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
 pub mod gp106_early;

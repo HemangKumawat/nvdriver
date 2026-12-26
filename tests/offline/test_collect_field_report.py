@@ -61,12 +61,16 @@ def _make_fake_lib(root: Path) -> Path:
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True)
     env = collector._isolated_git_env(repo_root=repo)
-    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=env, check=True)
+
+    def run_git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=30)
+
+    run_git("init", "-q")
+    run_git("config", "user.name", "Test")
+    run_git("config", "user.email", "t@example.com")
     (repo / "README.md").write_text("ok\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=repo, env=env, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, env=env, check=True)
+    run_git("add", "README.md")
+    run_git("commit", "-q", "-m", "base")
 
 
 class FieldReportCollectorTests(unittest.TestCase):

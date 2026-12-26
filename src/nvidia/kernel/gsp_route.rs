@@ -12725,6 +12725,14 @@ fn lower_fast_semsurf_threshold(
     ST_BUSY_RETRY
 }
 
+/// Generation counter that orders threshold writes for a surface's monitored words. It is picked by `semsurf_id`, not
+/// by handle slot: handles duplicated from one surface have their own slots but write the same words. Two surfaces that
+/// share a counter only cost each other an extra scan or, at the retry limit, an event-service pass.
+#[inline]
+fn fast_semsurf_threshold_gen(semsurf_id: u32) -> &'static core::sync::atomic::AtomicU64 {
+    &FAST_SEMSURF_THRESHOLD_GEN[semsurf_id as usize % MAX_FAST_SEMSURFS]
+}
+
 #[inline(never)]
 fn update_fast_semsurf_threshold(
     surf_slot: usize,
@@ -12744,15 +12752,16 @@ fn update_fast_semsurf_threshold(
     if off.checked_add(8).is_none_or(|end| end > rec.sem_size) {
         return;
     }
-    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-slot
+    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-surface
     // `FAST_SEMSURF_THRESHOLD_GEN` so a stale `u64::MAX` write can never stick over a newly
     // inserted waiter's lower threshold.
+    let generation = fast_semsurf_threshold_gen(rec.semsurf_id);
     let mut attempt = 0u32;
     let mut saw_race = false;
     while attempt < 8 {
         let (gen_before, min_fast) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            let g = FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+            let g = generation.load(core::sync::atomic::Ordering::Acquire);
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             let mut min_w: Option<u64> = None;
             let mut i = 0usize;
@@ -12798,8 +12807,7 @@ fn update_fast_semsurf_threshold(
                 let _ = lower_fast_semsurf_threshold(rec, index, m, os);
             }
         }
-        let gen_after =
-            FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+        let gen_after = generation.load(core::sync::atomic::Ordering::Acquire);
         if gen_after == gen_before {
             if saw_race {
                 if let Some(m) = min_fast {
@@ -13575,7 +13583,7 @@ fn fast_semsurf_control_with(
                             w.callback_fn = callback_fn;
                             w.callback_arg = callback_arg;
                             w.order = my_order;
-                            FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
+                            fast_semsurf_threshold_gen(pin.rec.semsurf_id)
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                             FAST_SEMSURF_WAITER_COUNT
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -20065,7 +20073,7 @@ mod tests {
         mem: [u8; 256],
         max_mem: [u8; 256],
         on_read_once: Option<fn()>,
-        on_write_once: Option<fn()>,
+        on_write_once: Option<fn(&mut Self)>,
         on_cmpxchg_mut_once: Option<fn(&mut [u8], &mut [u8])>,
         fail_next_write: bool,
         fail_next_cmpxchg: Option<nv_rs_abi::NvStatus>,
@@ -20156,7 +20164,7 @@ mod tests {
             bytes: &[u8],
         ) -> nv_rs_abi::NvStatus {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if self.fail_next_write {
                 self.fail_next_write = false;
@@ -20181,7 +20189,7 @@ mod tests {
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -20215,7 +20223,7 @@ mod tests {
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -20950,7 +20958,7 @@ mod tests {
             Some(0)
         );
         os.wr64(0x1001, 0, 10);
-        fn assert_firing_set() {
+        fn assert_firing_set(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             if waiters
@@ -21206,7 +21214,7 @@ mod tests {
         unreg[0..8].copy_from_slice(&0u64.to_le_bytes());
         unreg[8..16].copy_from_slice(&50u64.to_le_bytes());
         unreg[16..24].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        fn insert_racing_waiter_30() {
+        fn insert_racing_waiter_30(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
             let mut slot = 0usize;
@@ -21223,7 +21231,7 @@ mod tests {
             waiters[slot].index = 0;
             waiters[slot].wait_val = 30;
             waiters[slot].order = nv_rs_core::rmapi::gpu::next_semsurf_waiter_order();
-            FAST_SEMSURF_THRESHOLD_GEN[0].fetch_add(1, Ordering::AcqRel);
+            fast_semsurf_threshold_gen(904).fetch_add(1, Ordering::AcqRel);
             FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
         }
         os.on_write_once = Some(insert_racing_waiter_30);
@@ -21239,6 +21247,71 @@ mod tests {
             Some(0)
         );
         assert_eq!(os.rd64(0x1001, 16), 30);
+    }
+
+    #[test]
+    fn fast_semsurf_threshold_survives_unregister_through_a_duplicate_handle() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        const CLIENT: u32 = 0xc1d4_0003;
+        const ORIGINAL: u32 = 0x000b_0403;
+        const DUPLICATE: u32 = 0x000b_0404;
+
+        // Two handles of one surface, as after `NV_ESC_RM_DUP_OBJECT`: two table slots, one `semsurf_id` and one
+        // monitored word.
+        let original = FastSemSurf {
+            active: true,
+            same_as_sem: false,
+            is_64bit: true,
+            monitored_fence: true,
+            atomic_pinned: false,
+            client: CLIENT,
+            handle: ORIGINAL,
+            parent: 0x80002,
+            device: 0x80001,
+            semsurf_id: 906,
+            gpu: 0x204,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            max_pages: 0,
+            max_size: 0,
+            slots: 8,
+        };
+        let duplicate = FastSemSurf {
+            handle: DUPLICATE,
+            ..original
+        };
+        assert!(publish_fast_semsurf_entry(&original));
+        assert!(publish_fast_semsurf_entry(&duplicate));
+
+        // `REGISTER_WAITER` for value 30 through the original handle.
+        let mut os = MockSemOs::new();
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0003, &mut reg, true, &mut os),
+            Some(0)
+        );
+        assert_eq!(os.rd64(0x1001, 16), 30);
+
+        // `UNREGISTER_WAITER` through the original handle finds no waiter left and is about to store `u64::MAX`. Before
+        // it does, the duplicate handle registers a waiter for 25.
+        os.on_write_once = Some(|os| {
+            let mut reg = [0u8; 32];
+            reg[8..16].copy_from_slice(&25u64.to_le_bytes());
+            assert_eq!(
+                fast_semsurf_control_with(CLIENT, DUPLICATE, 0x00da_0003, &mut reg, true, os),
+                Some(0)
+            );
+            assert_eq!(os.rd64(0x1001, 16), 25);
+        });
+        let mut unreg = [0u8; 24];
+        unreg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0005, &mut unreg, true, &mut os),
+            Some(0)
+        );
+        assert!(os.on_write_once.is_none());
+        assert_eq!(os.rd64(0x1001, 16), 25);
     }
 
     #[test]

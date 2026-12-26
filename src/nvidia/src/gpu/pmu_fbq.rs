@@ -1241,7 +1241,9 @@ impl Transport {
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
                 let key = (self.message[5], self.message[6]);
-                if key == pmu_events::DETACHED {
+                // Stock divergence SD-240: the event must include the checksum
+                // at +0xe and pass both checksum and sequence-number validation.
+                if key == pmu_events::DETACHED && declared >= 0x10 && !frame_irregular {
                     self.detach_pending = false;
                 }
                 io.event(pmu_events::handler(key.0, key.1), &self.message)?;

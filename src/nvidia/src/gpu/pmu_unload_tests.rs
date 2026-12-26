@@ -1,6 +1,6 @@
 extern crate std;
 use super::*;
-use crate::gpu::pmu_fbq::{MSGQ_HEAD, MSGQ_TAIL};
+use crate::gpu::pmu_fbq::{tests::message_element, MSGQ_HEAD, MSGQ_TAIL};
 use crate::gpu::pmu_irq_service::tests::{deliveries, field, number, oracle, Model};
 use std::{format, vec::Vec};
 
@@ -107,6 +107,108 @@ fn pre_armed_reset_pending_defers_unmaps_until_pmu_stop_confirmed() {
             && tail[1].starts_with("vu:4000000:")
             && tail[2].starts_with("vu:5000000:")
     );
+}
+
+#[test]
+fn unload_requires_a_full_clean_detach_reply() {
+    for (flags, bad_checksum, firmware_status, detached) in [
+        (0, 0, 0, true),
+        (2, 0, 1, false),
+        (0, 1, 0, false),
+        (0, 0, 1, false),
+    ] {
+        let (mut model, mut transport) = Model::started(1, 1);
+        let msg = message_element(0x0f, 0x18, 0x14, 0x0f, 4, 1, flags, 1, bad_checksum);
+        let slot = (pmu_fbq::MSGQ_OFFSET + pmu_fbq::MESSAGE_ELEMENT) as usize;
+        let command = (pmu_fbq::HPQ_OFFSET + pmu_fbq::REQUEST_OFFSET) as usize;
+        let mut reply = detach_request();
+        reply[5] = firmware_status;
+        model.deliveries = std::vec![(
+            1,
+            2,
+            std::vec![(slot, msg.to_vec()), (command, reply.to_vec())]
+        )];
+        let inputs = Inputs {
+            kernel_state: STATE_INIT_DONE,
+            pmu_9a2: false,
+            buffer_mapped: true,
+        };
+        let out = unload(&mut model, &mut transport, &inputs).unwrap();
+        assert_eq!(
+            (out.detached, out.reset),
+            (detached, !detached),
+            "flags {flags}, checksum {bad_checksum}, firmware status {firmware_status}"
+        );
+        assert_eq!(model.register(MSGQ_TAIL), 2);
+        assert_eq!(
+            model.trace.iter().any(|line| line == "w:10a014:40"),
+            detached
+        );
+    }
+}
+
+#[test]
+fn unload_requires_a_clean_detached_event_after_wait_reply() {
+    // The PMU sends DETACHED with length 0x10, which becomes 0x14 in the size field.
+    for (length, event_number, bad_checksum, detached) in [
+        (0x10, 2, 0, true),
+        (0x10, 2, 1, false),
+        (0x10, 3, 0, false),
+        (8, 2, 0, false),
+    ] {
+        let (mut model, mut transport) = Model::started(1, 1);
+        let msg = message_element(0x0f, 0x18, 0x14, 0x0f, 4, 1, 0, 1, 0);
+        let mut event = message_element(
+            0x0f,
+            0x14,
+            length,
+            0x0f,
+            1,
+            0,
+            0,
+            event_number,
+            bad_checksum,
+        );
+        if length == 8 {
+            // Make the first 12 bytes sum to zero even though the declared frame omits the checksum.
+            let [lo, hi] = [event[0xe], event[0xf]];
+            event[8..10].copy_from_slice(&[lo, hi]);
+            assert!(pmu_fbq::MessageElement::parse(&event).checksum_ok);
+        }
+        let slot = (pmu_fbq::MSGQ_OFFSET + pmu_fbq::MESSAGE_ELEMENT) as usize;
+        let command = (pmu_fbq::HPQ_OFFSET + pmu_fbq::REQUEST_OFFSET) as usize;
+        let mut reply = detach_request();
+        reply[DETACH_WAIT_OFFSET] = 1;
+        model.deliveries = std::vec![
+            (
+                1,
+                2,
+                std::vec![(slot, msg.to_vec()), (command, reply.to_vec())]
+            ),
+            (
+                2,
+                3,
+                std::vec![(slot + pmu_fbq::MESSAGE_ELEMENT as usize, event.to_vec())]
+            ),
+        ];
+        model.checks = std::vec![pmu_fbq::TIMEOUT.0];
+        let inputs = Inputs {
+            kernel_state: STATE_INIT_DONE,
+            pmu_9a2: false,
+            buffer_mapped: true,
+        };
+        let out = unload(&mut model, &mut transport, &inputs).unwrap();
+        assert_eq!(
+            (out.detached, out.reset),
+            (detached, !detached),
+            "event length {length}, number {event_number}, checksum {bad_checksum}"
+        );
+        assert_eq!(model.register(MSGQ_TAIL), 3);
+        assert_eq!(
+            model.trace.iter().any(|line| line == "w:10a014:40"),
+            detached
+        );
+    }
 }
 
 /// Kind U of the service oracle: _nv052517rm executed.

@@ -1,5 +1,6 @@
 """Offline checks for tools/verify_desktop_acceptance.sh."""
 
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +32,73 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
         self.assertIn("EXPECTED_MODE_PATTERN", text)
         self.assertIn("vaapi_nvdec_profiles", text)
         self.assertIn("hda_hdmi_dp_eld_valid", text)
+
+    def test_hyprland_uses_active_layout_and_successful_ipc(self) -> None:
+        desktop = SCRIPT.read_text().split('echo "=== 3.', 1)[1].split('echo "=== 4.', 1)[0].split("\n", 1)[1]
+        # Run only the session section, with the real dispatcher and a fake compositor.
+        helpers = 'set -euo pipefail\nPASS=0\n' + SCRIPT.read_text().split('echo "=== 0.', 1)[0].split('PASS=0\n', 1)[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = Path(tmp) / "baseline.json"
+            screen = dict(name="DP-1", width=1280, height=720, refreshRate=119.98,
+                          x=-720, y=0, transform=1, scale=1, disabled=False, dpmsStatus=True)
+            other = dict(screen, name="HDMI-A-1", x=0, transform=0, scale=1.25)
+            sample = [screen, other]
+            layout.write_text(json.dumps(sample))
+
+            def run(reply, status=0, session="hyprland", expected=layout, missing=""):
+                proc = subprocess.run(
+                    ["bash", "-c", helpers + """
+REPO_ROOT=$1
+DESKTOP_COMPOSITOR=$2
+EXPECTED_HYPRLAND_LAYOUT=$3
+reply=$4
+code=$5
+timeout() { [[ "$*" == "-k 2 5 hyprctl -j monitors" ]] || return 9; echo "$reply"; return "$code"; }
+missing=$6
+pgrep() { [[ "$2" != "$missing" && ( "$*" == "-x Xwayland" || "$*" == "-x gnome-shell" ) ]]; }
+journalctl() { [[ "$*" == "-b -t gnome-shell --no-pager" ]]; }
+dmesg() { return 0; }
+ps() { return 0; }
+""" + desktop + '\nexit "$FAIL"', str(SCRIPT), str(ROOT), session, str(expected), json.dumps(reply),
+                     str(status), missing],
+                    text=True, capture_output=True, timeout=10,
+                )
+                return proc.returncode, proc.stdout + proc.stderr
+
+            shifted = [dict(other, x=720), dict(screen, x=0)]
+            rc, log = run(shifted)
+            self.assertEqual(rc, 0, log)
+            self.assertIn("PASS: hyprland_outputs", log)
+            self.assertNotIn("gnome_shell_running", log)
+            with self.subTest(case="inclusive refresh boundary"):
+                self.assertEqual(run([dict(screen, refreshRate=119.97), other])[0], 0)
+                self.assertNotEqual(run([dict(screen, refreshRate=119.96999), other])[0], 0)
+            for process, label in (("gnome-shell", "gnome_shell_running"), ("Xwayland", "xwayland_running")):
+                with self.subTest(missing=process):
+                    rc, log = run([], session="gnome", expected="", missing=process)
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn(f"FAIL: {label}", log)
+
+            for reply in ([], [screen], [screen, screen], [other, screen, dict(other, name="DP-3")],
+                          [dict(screen, transform=0), other], [dict(screen, width=720), other],
+                          [dict(screen, dpmsStatus=False), other], [dict(screen, disabled=True), other],
+                          [dict(screen, refreshRate=60), other], [dict(screen, scale=2), other],
+                          [dict(screen, x=-400), other], [dict(screen, refreshRate=float("nan")), other],
+                          [dict(screen, width=True), other], {"error": "compositor not running"}):
+                with self.subTest(reply=reply):
+                    self.assertNotEqual(run(reply)[0], 0)
+            self.assertNotEqual(run(sample, 124)[0], 0)
+            self.assertNotEqual(run(sample, session="unknown")[0], 0)
+            rc, log = run([], session="", expected="")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("PASS: zero_lock_front_buffer_err", log)
+            self.assertNotIn("hyprland_outputs", log)
+            self.assertNotEqual(run([], session="gnome")[0], 0)
+            self.assertEqual(run([screen], expected="")[0], 0)
+            layout.write_text("{")
+            self.assertNotEqual(run(sample)[0], 0)
+            layout.write_text("[]")
+            self.assertNotEqual(run(sample)[0], 0)
 
     def test_vulkan_probe_matches_devices_section_only(self) -> None:
         helpers = _source_helpers_snippet()

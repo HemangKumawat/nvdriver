@@ -133,6 +133,22 @@ check_one_card() {
     fi
     check "$@"
 }
+# GNOME is the default. For Hyprland run from the logged-in session and optionally
+# supply a known-good layout. See tools/check_hyprland_outputs.py --help.
+desktop_process_running() {
+    pgrep -x "$1" >/dev/null
+}
+
+run_hyprland_outputs() {
+    local monitors
+    local args=()
+    if [ -n "${EXPECTED_HYPRLAND_LAYOUT:-}" ]; then
+        args=(--expect "${EXPECTED_HYPRLAND_LAYOUT}")
+    fi
+    monitors="$(timeout -k 2 5 hyprctl -j monitors)" || return $?
+    python3 "${REPO_ROOT}/tools/check_hyprland_outputs.py" "${args[@]}" <<<"${monitors}"
+}
+
 run_connected_mode_probe() {
     local card
     card="$(find_nvidia_drm_card)" || return 1
@@ -255,11 +271,26 @@ else
 fi
 check "connected_mode_present" run_connected_mode_probe
 
-echo "=== 3. GDM / GNOME Shell / Wayland health ==="
-ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
-check "gnome_shell_running" pgrep -x gnome-shell >/dev/null
-check "xwayland_running" pgrep -x Xwayland >/dev/null
-check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
+echo "=== 3. Compositor and Xwayland health ==="
+ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Hyprland|Xwayland' || true
+case "${DESKTOP_COMPOSITOR:-gnome}" in
+    gnome)
+        if [ -n "${EXPECTED_HYPRLAND_LAYOUT:-}" ]; then
+            echo "error: EXPECTED_HYPRLAND_LAYOUT requires DESKTOP_COMPOSITOR=hyprland" >&2
+            exit 2
+        fi
+        check "gnome_shell_running" desktop_process_running gnome-shell
+        check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
+        ;;
+    hyprland)
+        check "hyprland_outputs" run_hyprland_outputs
+        ;;
+    *)
+        echo "error: DESKTOP_COMPOSITOR must be gnome or hyprland" >&2
+        exit 2
+        ;;
+esac
+check "xwayland_running" desktop_process_running Xwayland
 check "zero_flip_timeouts" check_log_absent 'Flip event timeout' dmesg
 check "zero_rm_3d06_0x3b" check_log_absent 'cmd=0x3d06 status=0x3b' dmesg
 
@@ -471,7 +502,7 @@ else
     echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 to require)"
 fi
 
-echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
+echo "=== 6. CUDA coexistence while the desktop is active ==="
 check_one_card --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")

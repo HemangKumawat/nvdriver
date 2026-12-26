@@ -2404,11 +2404,10 @@ pub fn encode_rpc_message(
     put_u32(out, 0x14, rpc_result_private);
     put_u32(out, 0x18, sequence);
     put_u32(out, 0x1c, spare);
-    let mut i = 0;
-    while i < payload.len() {
-        out[RPC_HEADER_BYTES + i] = core::hint::black_box(payload[i]);
-        i += 1;
-    }
+    crate::le::idx::copy(
+        &mut out[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
+        payload,
+    );
     Ok(total)
 }
 

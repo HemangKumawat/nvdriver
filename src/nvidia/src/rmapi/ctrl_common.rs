@@ -15,9 +15,7 @@ pub(crate) fn fill_slice(buf: &mut [u8], val: u8) {
 
 #[inline(never)]
 pub(crate) fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(buf);
 }
 
 #[inline(never)]

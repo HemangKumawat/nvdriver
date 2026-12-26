@@ -630,24 +630,21 @@ impl<'a> NvkvWriter<'a> {
         Ok(())
     }
 
+    fn push_padded_bytes(&mut self, hdr: u64, src: &[u8], needed: usize) -> Result<(), NvStatus> {
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
+        crate::le::idx::copy(&mut self.buf[self.byte_pos..self.byte_pos + src.len()], src);
+        crate::le::idx::zero(&mut self.buf[self.byte_pos + src.len()..self.byte_pos + needed]);
+        self.byte_pos += needed;
+        Ok(())
+    }
+
     pub fn set_array8(&mut self, idx: u16, key: u16, bytes: &[u8]) -> Result<(), NvStatus> {
         let count = u32::try_from(bytes.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = bytes.len().div_ceil(8);
         let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
-        self.require_capacity(needed)?;
-        self.push_u64(hdr)?;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            self.buf[self.byte_pos + i] = core::hint::black_box(bytes[i]);
-            i += 1;
-        }
-        while i < needed {
-            self.buf[self.byte_pos + i] = core::hint::black_box(0);
-            i += 1;
-        }
-        self.byte_pos += needed;
-        Ok(())
+        self.push_padded_bytes(hdr, bytes, needed)
     }
 
     /// Encodes a NUL-terminated ASCII string (`NVKV_SET_STRING8` includes trailing NUL in count).
@@ -658,19 +655,7 @@ impl<'a> NvkvWriter<'a> {
         let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = total.div_ceil(8);
         let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
-        self.require_capacity(needed)?;
-        self.push_u64(hdr)?;
-        let mut i = 0usize;
-        while i < str_len {
-            self.buf[self.byte_pos + i] = core::hint::black_box(s[i]);
-            i += 1;
-        }
-        while i < needed {
-            self.buf[self.byte_pos + i] = core::hint::black_box(0);
-            i += 1;
-        }
-        self.byte_pos += needed;
-        Ok(())
+        self.push_padded_bytes(hdr, &s[..str_len], needed)
     }
 
     pub fn set_array32(&mut self, idx: u16, key: u16, vals: &[u32]) -> Result<(), NvStatus> {
@@ -1186,17 +1171,9 @@ impl R620GspStaticConfig {
     }
 
     pub fn decode_into(bytes: &[u8], out: &mut Self) -> Result<(), NvStatus> {
-        let mut i = 0usize;
-        while i < 16 {
-            out.gpu_uuid[i] = core::hint::black_box(0);
-            i += 1;
-        }
-        i = 0;
-        while i < 64 {
-            out.gpu_name[i] = core::hint::black_box(0);
-            out.gpu_short_name[i] = core::hint::black_box(0);
-            i += 1;
-        }
+        crate::le::idx::zero(&mut out.gpu_uuid);
+        crate::le::idx::zero(&mut out.gpu_name);
+        crate::le::idx::zero(&mut out.gpu_short_name);
         out.chip_sub_rev = 0;
         out.fb_length = 0;
         out.non_wpr_heap_offset = 0;
@@ -1216,11 +1193,7 @@ impl R620GspStaticConfig {
         for r in out.fb_regions.iter_mut() {
             *r = NvgmcFbRegion::empty();
         }
-        i = 0;
-        while i < MAX_NVGMC_FB_REGIONS {
-            out.fb_region_present[i] = 0;
-            i += 1;
-        }
+        crate::le::idx::zero(&mut out.fb_region_present);
 
         let mut shape_err: Option<NvStatus> = None;
         let mut seen_fb_region_count = false;
@@ -1498,19 +1471,12 @@ fn copy_cstr_novec(dst: &mut [u8], src: &[u8]) -> bool {
         return false;
     }
     let max_copy = dst.len() - 1;
-    let mut i = 0usize;
-    while i < src.len() && i < max_copy {
-        let b = src[i];
-        if b == 0 {
-            break;
-        }
-        dst[i] = core::hint::black_box(b);
-        i += 1;
+    let mut len = 0usize;
+    while len < src.len() && len < max_copy && src[len] != 0 {
+        len += 1;
     }
-    while i < dst.len() {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut dst[..len], &src[..len]);
+    crate::le::idx::zero(&mut dst[len..]);
     true
 }
 

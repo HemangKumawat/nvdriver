@@ -317,9 +317,7 @@ impl FabricMemoryDescribe {
         if out.len() < NV00F8_DESCRIBE_PARAMS_BYTES {
             return NvStatus(0x3a);
         }
-        for b in out[..NV00F8_DESCRIBE_PARAMS_BYTES].iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(&mut out[..NV00F8_DESCRIBE_PARAMS_BYTES]);
         crate::le::idx::put_u64(out, 0x00, self.size);
         crate::le::idx::put_u64(out, 0x08, self.page_size);
         crate::le::idx::put_u32(out, 0x10, self.alloc_flags);
@@ -582,9 +580,7 @@ impl MulticastFabricGroup {
         if out.len() < NV00FD_GET_INFO_PARAMS_BYTES {
             return NvStatus(0x3a);
         }
-        for b in out[..NV00FD_GET_INFO_PARAMS_BYTES].iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(&mut out[..NV00FD_GET_INFO_PARAMS_BYTES]);
         crate::le::idx::put_u64(out, 0x00, self.size);
         crate::le::idx::put_u64(out, 0x08, self.alignment);
         crate::le::idx::put_u32(out, 0x10, self.alloc_flags);

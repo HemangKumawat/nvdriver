@@ -168,12 +168,8 @@ impl<'a> GspBootPack<'a> {
         if bytes.len() < BOOT_PACK_HEADER_BYTES {
             return Err(NvStatus(0x25));
         }
-        let mut i = 0;
-        while i < 8 {
-            if core::hint::black_box(bytes[i]) != BOOT_PACK_MAGIC[i] {
-                return Err(NvStatus(0x25));
-            }
-            i += 1;
+        if !crate::le::idx::eq(&bytes[..8], &BOOT_PACK_MAGIC) {
+            return Err(NvStatus(0x25));
         }
         let version = idx::u32(bytes, 0x08);
         let chip_id = idx::u32(bytes, 0x0c);

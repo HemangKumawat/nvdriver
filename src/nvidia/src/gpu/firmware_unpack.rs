@@ -399,9 +399,7 @@ pub fn unpack(
         let source = storage
             .get(..expected)
             .ok_or_else(|| fail(Kind::InputBounds))?;
-        for (destination, value) in output[..expected].iter_mut().zip(source) {
-            *destination = core::hint::black_box(*value);
-        }
+        crate::le::idx::copy(&mut output[..expected], source);
         return Ok(Decoded {
             bytes: expected,
             consumed: expected,

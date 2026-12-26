@@ -73,9 +73,7 @@ pub fn heap_bytes(wpr_meta: &[u8], kernel_end: u64) -> Option<u64> {
 
 /// Writes `GspFwSRMeta`: `radix3` is the table of the save area, `flags` those of `GspFwWprMeta`.
 pub fn write_sr_meta(out: &mut [u8; SR_META_BYTES], radix3: u64, bytes: u64, flags: u8) {
-    for byte in out.iter_mut() {
-        *byte = core::hint::black_box(0); // no `memset` call in the kernel object
-    }
+    le::idx::zero(out);
     le::set::u64(out, 0x00, SR_META_MAGIC);
     le::set::u64(out, 0x08, SR_META_REVISION);
     le::set::u64(out, 0x10, radix3);

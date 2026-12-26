@@ -50,11 +50,7 @@ fn payload_is_zero(p: &[u8; PERM_PAYLOAD_BYTES]) -> bool {
 }
 
 fn copy_payload(dst: &mut [u8; PERM_PAYLOAD_BYTES], src: &[u8; PERM_PAYLOAD_BYTES]) {
-    let mut i = 0;
-    while i < PERM_PAYLOAD_BYTES {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
+    crate::le::idx::copy(dst, src);
 }
 
 fn subtract_payload_with_change(

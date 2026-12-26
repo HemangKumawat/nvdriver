@@ -5,9 +5,7 @@ use nv_rs_abi::NvStatus;
 pub const BYTES: usize = 0x384;
 pub const MAX_GPUS: usize = 32;
 pub fn initialize(image: &mut [u8; BYTES]) {
-    for byte in image.iter_mut() {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(image);
     image[0] = 1;
     for offset in [4, 8, 12] {
         crate::le::idx::put_u32(image, offset, 0x811c9dc5);

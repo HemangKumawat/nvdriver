@@ -25,12 +25,7 @@ impl CardInventory for EmptyInventory {
 /// for required capacity but omit them from returned valid entries.
 pub fn card_info<I: CardInventory>(bytes: &mut [u8], inventory: &I) -> i32 {
     let capacity = bytes.len() / CardInfo::SIZE;
-    // LLVM's freestanding x86_64 target lowers a variable-sized fill into a
-    // GOT-indirect memset, which Linux's module loader cannot relocate. Keep
-    // this bounded control-path zeroing inline; verify the generated object.
-    for byte in &mut bytes[..capacity * CardInfo::SIZE] {
-        *byte = core::hint::black_box(0);
-    }
+    crate::le::idx::zero(&mut bytes[..capacity * CardInfo::SIZE]);
     let registered = inventory.registered_count();
     if capacity < registered {
         return EINVAL;

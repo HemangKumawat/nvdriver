@@ -80,11 +80,7 @@ pub fn apply(
     let destination = image
         .get_mut(destination_start..destination_end)
         .ok_or(Error::DestinationBounds)?;
-    // Bytewise through an opaque value: a kernel build cannot call the
-    // compiler's copy routine, which a slice copy of unknown length becomes.
-    for (destination, source) in destination.iter_mut().zip(bytes) {
-        *destination = core::hint::black_box(*source);
-    }
+    crate::le::idx::copy(destination, bytes);
     Ok(Applied {
         words: words as usize,
         version_above_maximum: above,

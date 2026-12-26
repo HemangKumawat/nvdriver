@@ -67,6 +67,7 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                unsigned long user_data,
                                                bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
+extern int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
 extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
                                       u32 extra_unplug_mask);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
@@ -1057,6 +1058,7 @@ EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
+EXPORT_SYMBOL(nv_rs_modeset_rearm_vblank_intr);
 EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_vram_free);

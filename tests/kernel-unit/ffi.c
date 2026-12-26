@@ -55,8 +55,24 @@ struct nv_rs_irq_ops {
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t disp_irq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t vbios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+unsigned long nv_rs_pci_disp_irq_lock(void *pci)
+{
+    (void)pci;
+    if (pthread_mutex_lock(&disp_irq_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_pci_disp_irq_unlock(void *pci, unsigned long flags)
+{
+    (void)pci;
+    if (flags || pthread_mutex_unlock(&disp_irq_lock))
+        abort();
+}
 
 void nv_rs_vbios_pool_lock(void)
 {

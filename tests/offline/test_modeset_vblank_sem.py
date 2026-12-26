@@ -93,6 +93,7 @@ int main(void)
                 "kms_vblank_sem_free",
                 "nv_rs_modeset_find_device_locked",
                 "kms_vblank_sem_disp_locked",
+                "kms_rearm_head_vblank_irq",
                 "kms_vblank_sem_physical_irq_ok",
                 "kms_vblank_sem_find_locked",
                 "kms_vblank_sem_request",
@@ -125,6 +126,7 @@ typedef uint64_t u64;
 #define NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL 62u
 #define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define mb() do {} while (0)
 static inline void ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define pr_warn_ratelimited(...) ignore_warn(__VA_ARGS__)
@@ -211,6 +213,7 @@ struct nv_rs_kms_head_state {
     u64 virt_vblank_seq;
     u8 active;
     int vblank_work;
+    int vblank_irq_slot;
     bool vblank_irq_armed;
     int vblank_work_lock;
     int mode;
@@ -223,7 +226,8 @@ struct nv_rs_kms_device {
     struct list_head vblank_sem_list;
     atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
-    u32 num_heads, h_client;
+    u32 num_heads, h_client, gpu_id;
+    bool rm_open;
     bool has_physical_connectors;
     struct mutex commit_lock;
 };
@@ -361,6 +365,20 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 {
     (void)dev;
 }
+
+#ifdef __KERNEL__
+static int mock_rearm_rc;
+static u32 mock_rearm_calls;
+static u32 mock_rearm_last_gpu;
+static u32 mock_rearm_last_head;
+static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head)
+{
+    mock_rearm_calls++;
+    mock_rearm_last_gpu = gpu_id;
+    mock_rearm_last_head = head;
+    return mock_rearm_rc;
+}
+#endif
 
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
                                           u32 device_handle,
@@ -606,20 +624,269 @@ int main(void)
     commit_head0(&kdev, 1);
     assert(kdev.heads[0].vblank_work);
     assert(disable_one(&file_a, 1, 1) == 0 && live_allocs == 0);
+
+#ifdef __KERNEL__
+    /* Idle-head recovery & active storm refusal under __KERNEL__. */
+    kdev.has_physical_connectors = true;
+    kdev.rm_open = true;
+    kdev.gpu_id = 5u;
+    kdev.heads[0].vblank_irq_slot = 0;
+    kdev.heads[0].vblank_irq_armed = true;
+    kdev.heads[1].vblank_irq_slot = 1;
+    kdev.heads[1].vblank_irq_armed = false;
+
+    /* 1. Transient unarmed idle head recovers when rearm returns 0 -> ENABLE succeeds;
+     * ENABLE calls kms_vblank_sem_physical_irq_ok twice and revalidates both heads each time. */
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = 0;
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(mock_rearm_calls == 4u && mock_rearm_last_gpu == 5u && mock_rearm_last_head == 1u);
+    assert(kdev.heads[1].vblank_irq_armed);
+    assert(disable_one(&file_a, 1, h1) == 0);
+    assert(live_allocs == 0);
+
+    /* 2. Active storm refusal (-EBUSY) keeps vblank_irq_armed false -> ENABLE returns -EOPNOTSUPP. */
+    kdev.heads[1].vblank_irq_armed = false;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = -EBUSY;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed && !kdev.heads[1].vblank_irq_armed);
+    assert(live_allocs == 0);
+
+    /* 3. Stale vblank_irq_armed == true is cleared to false on -EBUSY and -ENODEV. */
+    kdev.heads[0].vblank_irq_armed = true;
+    kdev.heads[1].vblank_irq_slot = 1;
+    kdev.heads[1].vblank_irq_armed = true;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = -EBUSY;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+    kdev.heads[0].vblank_irq_armed = true;
+    kdev.heads[1].vblank_irq_armed = true;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = -ENODEV;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+
+    /* 4. Unregistered slot skips rearm and still refuses with -EOPNOTSUPP. */
+    kdev.heads[0].vblank_irq_slot = -1;
+    kdev.heads[0].vblank_irq_armed = false;
+    kdev.heads[1].vblank_irq_slot = -1;
+    kdev.heads[1].vblank_irq_armed = false;
+    mock_rearm_calls = 0u;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 0u && !kdev.heads[1].vblank_irq_armed);
+    assert(live_allocs == 0);
+#endif
     return 0;
 }
 """
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "test_vblank_sem"
+            for extra_flags, probe_name in (
+                ((), "vblank_sem_lifecycle"),
+                (("-D__KERNEL__",), "vblank_sem_lifecycle_kernel"),
+            ):
+                with self.subTest(kernel=bool(extra_flags)):
+                    exe = Path(tmp) / probe_name
+                    subprocess.run(
+                        [*cc_cmd(), *extra_flags, "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                        input=harness,
+                        text=True,
+                        check=True,
+                    )
+                    run_probe(exe, probe_name, cwd=tmp)
+
+    def test_notify_vblank_revalidates_head_irq(self) -> None:
+        source = MODESET_C.read_text(encoding="utf-8")
+        fns = "\n\n".join(
+            extract_function(source, name)
+            for name in (
+                "kms_rearm_head_vblank_irq",
+                "nv_rs_modeset_notify_vblank",
+            )
+        )
+        harness = (
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+#define __user
+#define GFP_KERNEL 0
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_FD_ROLE_FRESH 0
+#define NV_RS_FD_ROLE_UNICAST_EVENT 1
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+struct mutex { int dummy; };
+static struct mutex nv_rs_kms_lock;
+static void mutex_lock(struct mutex *m) { (void)m; }
+static void mutex_unlock(struct mutex *m) { (void)m; }
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+typedef struct { int v; } atomic_t;
+typedef struct { long long v; } atomic64_t;
+static inline int atomic_read(const atomic_t *a) { return a->v; }
+static inline int atomic_cmpxchg(atomic_t *a, int oldv, int newv) {
+    int cur = a->v;
+    if (cur == oldv) a->v = newv;
+    return cur;
+}
+static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
+static inline void atomic_inc(atomic_t *a) { a->v++; }
+static void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
+static void kfree(void *p) { free(p); }
+static unsigned long copy_from_user(void *to, const void *from, unsigned long n) {
+    memcpy(to, from, n); return 0;
+}
+static unsigned long copy_to_user(void *to, const void *from, unsigned long n) {
+    memcpy(to, from, n); return 0;
+}
+struct nv_rs_kms_ioctl_params { u32 cmd; u32 size; u64 address; };
+struct file_operations { int dummy; };
+static const struct file_operations nv_rs_modeset_fops;
+struct file { const struct file_operations *f_op; void *private_data; };
+struct nv_rs_kms_head_state {
+    int vblank_work_lock;
+    int vblank_work;
+    int vblank_irq_slot;
+    bool vblank_irq_armed;
+    atomic64_t hw_vblank_seq;
+    atomic_t vblank_waiters_count;
+    struct list_head vblank_waiters;
+};
+struct nv_rs_kms_device {
+    u32 num_heads, gpu_id;
+    bool rm_open, has_physical_connectors;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+};
+struct nv_rs_kms_device_slot {
+    u32 num_disps;
+    u32 num_heads;
+    struct nv_rs_kms_device *kms_dev;
+};
+struct nv_rs_modeset_file {
+    struct mutex lock;
+    atomic_t fd_role;
+    int event_wq;
+};
+struct nv_rs_vblank_waiter {
+    struct list_head link;
+    struct nv_rs_modeset_file *owner_file;
+    u32 owner_device_handle;
+    struct file *ev_filp;
+    bool is_hw;
+    u64 arm_seq;
+};
+static struct file g_ev_filp;
+static struct nv_rs_modeset_file g_ev_file;
+static struct nv_rs_kms_device_slot g_slot;
+static int mock_rearm_rc;
+static u32 mock_rearm_calls;
+static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head) {
+    (void)gpu_id; (void)head;
+    mock_rearm_calls++;
+    return mock_rearm_rc;
+}
+static int nv_rs_nvkms_validate_notify_vblank(u64 a, u32 s, u32 d, u32 disp, u32 h) {
+    (void)a; (void)s; (void)d; (void)disp; (void)h; return 0;
+}
+static bool nv_rs_modeset_has_disp_head(struct nv_rs_modeset_file *f, u32 d, u32 disp, u32 h) {
+    (void)f; (void)d; (void)disp; (void)h; return true;
+}
+static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 d, u32 *r, u32 *nd, u32 *nh, struct nv_rs_kms_device **out) {
+    (void)f; (void)d; (void)r; (void)nd; (void)nh;
+    *out = g_slot.kms_dev; return true;
+}
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 d) {
+    (void)f; (void)d; return &g_slot;
+}
+static struct file *fget(int fd) { return fd == 9 ? &g_ev_filp : NULL; }
+static void fput(struct file *filp) { (void)filp; }
+static int g_wq_dummy;
+static void *nv_rs_kms_wq = &g_wq_dummy;
+static inline void smp_mb__after_atomic(void) {}
+static inline void queue_delayed_work(void *wq, int *w, unsigned long d) {
+    (void)wq; (void)d; *w = 1;
+}
+static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; }
+static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs) { (void)hs; }
+"""
+            + fns
+            + r"""
+static long notify_head0(struct nv_rs_modeset_file *f, struct nv_rs_kms_device *kdev) {
+    u32 req[5] = { 1u, 1u, 0u, 9u, 0u };
+    struct nv_rs_kms_ioctl_params p = { .size = 20u, .address = (u64)(uintptr_t)req };
+    (void)kdev;
+    return nv_rs_modeset_notify_vblank(f, &p);
+}
+int main(void) {
+    struct nv_rs_modeset_file f;
+    struct nv_rs_kms_device kdev;
+    memset(&f, 0, sizeof(f));
+    memset(&g_ev_file, 0, sizeof(g_ev_file));
+    memset(&kdev, 0, sizeof(kdev));
+    INIT_LIST_HEAD(&kdev.heads[0].vblank_waiters);
+    g_ev_filp.f_op = &nv_rs_modeset_fops;
+    g_ev_filp.private_data = &g_ev_file;
+    kdev.num_heads = 1u;
+    kdev.gpu_id = 3u;
+    kdev.rm_open = true;
+    kdev.has_physical_connectors = true;
+    kdev.heads[0].vblank_irq_slot = 0;
+    g_slot.num_disps = 1u;
+    g_slot.num_heads = 1u;
+    g_slot.kms_dev = &kdev;
+
+    /* 1. Transient false -> true recovers and succeeds. */
+    kdev.heads[0].vblank_irq_armed = false;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = 0;
+    assert(notify_head0(&f, &kdev) == 0);
+    assert(mock_rearm_calls == 1u && kdev.heads[0].vblank_irq_armed);
+
+    /* 2. Stale true -> false on -EBUSY rejects with -EOPNOTSUPP and clears armed state. */
+    kdev.heads[0].vblank_irq_armed = true;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = -EBUSY;
+    assert(notify_head0(&f, &kdev) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+
+    /* 3. Stale true -> false on -ENODEV rejects with -EOPNOTSUPP and clears armed state. */
+    kdev.heads[0].vblank_irq_armed = true;
+    mock_rearm_calls = 0u;
+    mock_rearm_rc = -ENODEV;
+    assert(notify_head0(&f, &kdev) == -EOPNOTSUPP);
+    assert(mock_rearm_calls == 1u && !kdev.heads[0].vblank_irq_armed);
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "notify_vblank_rearm"
             subprocess.run(
-                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-D__KERNEL__", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            run_probe(exe, "vblank_sem_lifecycle", cwd=tmp)
+            run_probe(exe, "notify_vblank_rearm", cwd=tmp)
 
 
 if __name__ == "__main__":

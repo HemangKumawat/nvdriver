@@ -72,6 +72,9 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       unsigned long user_data,
 					       bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
+#ifdef __KERNEL__
+extern int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
+#endif
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
@@ -8201,6 +8204,24 @@ static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
 	       !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
 }
 
+/* Verifies/re-arms a physical head's HW vblank IRQ and publishes the result to
+ * hs->vblank_irq_armed so callers never trust stale armed state or stay wedged
+ * after a transient re-arm failure. */
+static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+		return false;
+	hs = &dev->heads[head];
+#ifdef __KERNEL__
+	if (dev->rm_open && hs->vblank_irq_slot >= 0)
+		WRITE_ONCE(hs->vblank_irq_armed,
+			   nv_rs_modeset_rearm_vblank_intr(dev->gpu_id, head) == 0);
+#endif
+	return READ_ONCE(hs->vblank_irq_armed);
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -8683,6 +8704,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 		}
 		kms_audio_enable_head(dev, head, hs, commit);
+		(void)kms_rearm_head_vblank_irq(dev, head);
 	} else {
 		if (cursor_changed) {
 			/* Fast Core update for cursor image/enable change without modeset or link retrain. */
@@ -8897,6 +8919,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		kms_start_vblank_locked(hs);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	(void)kms_rearm_head_vblank_irq(dev, head);
 	return 0;
 }
 
@@ -12440,7 +12463,8 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head's HW IRQ is not armed so the
 	 * caller never blocks forever waiting on an IRQ that is never raised. */
-	if (kms_dev->has_physical_connectors && !kms_dev->heads[req[2]].vblank_irq_armed) {
+	if (kms_dev->has_physical_connectors &&
+	    !kms_rearm_head_vblank_irq(kms_dev, req[2])) {
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
@@ -14166,14 +14190,14 @@ static struct nv_rs_kms_device_slot *kms_vblank_sem_disp_locked(struct nv_rs_mod
 }
 
 /* Physical heads need an armed vblank IRQ before ENABLE can succeed. */
-static bool kms_vblank_sem_physical_irq_ok(const struct nv_rs_kms_device *kdev)
+static bool kms_vblank_sem_physical_irq_ok(struct nv_rs_kms_device *kdev)
 {
 	u32 h;
 
 	if (!kdev->has_physical_connectors)
 		return true;
 	for (h = 0; h < kdev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
-		if (!kdev->heads[h].vblank_irq_armed)
+		if (!kms_rearm_head_vblank_irq(kdev, h))
 			return false;
 	}
 	return true;

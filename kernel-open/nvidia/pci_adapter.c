@@ -240,6 +240,7 @@ struct nv_rs_pci {
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
+    raw_spinlock_t disp_irq;
     raw_spinlock_t fifo_context_irq;
     raw_spinlock_t pmu_mutex_irq;
     raw_spinlock_t pmu_dmem_irq;
@@ -1569,6 +1570,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #endif
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
+    raw_spin_lock_init(&p->disp_irq);
     raw_spin_lock_init(&p->fifo_context_irq);
     raw_spin_lock_init(&p->pmu_mutex_irq);
     raw_spin_lock_init(&p->pmu_dmem_irq);
@@ -2774,6 +2776,19 @@ unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *p)
 void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->fifo_irq, flags);
+}
+
+unsigned long nv_rs_pci_disp_irq_lock(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(&p->disp_irq, flags);
+    return flags;
+}
+
+void nv_rs_pci_disp_irq_unlock(struct nv_rs_pci *p, unsigned long flags)
+{
+    raw_spin_unlock_irqrestore(&p->disp_irq, flags);
 }
 
 void nv_rs_pci_context_wc_flush(void)

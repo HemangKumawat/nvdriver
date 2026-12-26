@@ -151,6 +151,8 @@ unsigned long nv_rs_pci_timer_irq_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_timer_irq_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *pci, unsigned long flags);
+unsigned long nv_rs_pci_disp_irq_lock(struct nv_rs_pci *pci);
+void nv_rs_pci_disp_irq_unlock(struct nv_rs_pci *pci, unsigned long flags);
 void nv_rs_pci_context_wc_flush(void);
 unsigned long nv_rs_pci_context_irq_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_context_irq_unlock(struct nv_rs_pci *pci, unsigned long flags);

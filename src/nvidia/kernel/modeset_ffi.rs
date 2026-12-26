@@ -800,6 +800,22 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
     }
 }
 
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// acquires NO sleeping mutexes (`nv_rs_rm_api_lock`, `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_rearm_vblank_intr(gpu_id: u32, head: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::rearm_vblank_intr_irqsafe(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        -95 // -EOPNOTSUPP in EDU guest
+    }
+}
+
 /// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
 /// without holding `nv_rs_rm_api_lock` during callback invocation.
 /// Process/workqueue entry point. IRQ threads use `try_dispatch_irq`.
@@ -4413,5 +4429,20 @@ mod tests {
             crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
         });
         assert!(!armed);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_ffi_returns_enodev_when_absent_and_einval_on_bad_head() {
+        assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e02, 0), -19);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e03, gsp, || {
+                // Active test GPU has null `ev.pci` -> -ENODEV (-19), invalid head -> -EINVAL (-22).
+                assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e03, 0), -19);
+                assert_eq!(
+                    nv_rs_modeset_rearm_vblank_intr(0x7e03, crate::ga10x_events::MAX_DISP_HEADS),
+                    -22
+                );
+            });
+        });
     }
 }

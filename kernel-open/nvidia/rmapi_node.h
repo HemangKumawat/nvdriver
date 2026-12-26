@@ -139,6 +139,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
+int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
 
 /* gtt_evict is in effect: video memory may move to system memory. */
 bool nv_rs_rmapi_gtt_evict_enabled(void);

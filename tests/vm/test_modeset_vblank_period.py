@@ -65,6 +65,7 @@ static int work;
 #define spin_lock_irqsave(l, f) do { (f) = 0; assert(!*(l)); *(l) = 1; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(f); assert(*(l)); *(l) = 0; } while (0)
 #define div64_u64_rem(n, d, r) do { *(r) = (n) % (d); } while (0)
+static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return false; }
 static unsigned int test_hz;
 #define HZ test_hz
 #define READ_ONCE(v) (v)

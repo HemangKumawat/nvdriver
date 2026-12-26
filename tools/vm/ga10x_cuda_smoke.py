@@ -10,7 +10,8 @@ active device's compute capability (e.g. sm_86 on GA107M / RTX 3050 Mobile):
   5. UVM managed memory (cuMemAllocManaged) + kernel execution + host readback
   6. CUDA Graph stream capture, instantiation, and launch
   7. CUDA Virtual Memory Management (cuMemCreate / cuMemAddressReserve / cuMemMap)
-  8. Two-process concurrent compute execution
+  8. Two live CUDA contexts in separate processes across both kernel launches.
+     This checks concurrent clients, not simultaneous kernel execution on silicon.
 
 Set GA10X_SMOKE_TRACE=1 to log CUDA call entry/return and worker lifecycle to
 stderr with PID and monotonic timestamps. Capture outside the guest for hang
@@ -23,6 +24,7 @@ import os
 import struct
 import sys
 import time
+from threading import BrokenBarrierError
 
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
 CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
@@ -204,7 +206,17 @@ class CuMemAccessDesc(ctypes.Structure):
     _fields_ = [("location", CuMemLocation), ("flags", ctypes.c_int)]
 
 
-def _worker(worker_id, q):
+def _rendezvous(worker_id, gate, stage):
+    if gate is None:  # bar1_held_alloc_smoke runs one worker at a time
+        return
+    _trace(f"worker={worker_id} {stage}")
+    try:
+        gate.wait()
+    except BrokenBarrierError as exc:
+        raise RuntimeError(f"worker {worker_id}: peer failed or timed out at {stage}") from exc
+
+
+def _worker(worker_id, q, gate=None):
     _trace(f"worker={worker_id} begin")
     try:
         cuda = load_cuda()
@@ -226,7 +238,11 @@ def _worker(worker_id, q):
         ck("H2D", cuda.cuMemcpyHtoD_v2(d_out, ctypes.byref(zero), 4))
         n = ctypes.c_uint32(4096)
         params = (ctypes.c_void_p * 2)(ctypes.addressof(d_out), ctypes.addressof(n))
+        # A spawn or cold JIT can outlast the other child's whole run.
+        # Neither context may leave before both launches are submitted.
+        _rendezvous(worker_id, gate, "ready")
         ck("cuLaunchKernel", cuda.cuLaunchKernel(fn, 16, 1, 1, 256, 1, 1, 0, None, params, None))
+        _rendezvous(worker_id, gate, "submitted")
         ck("cuCtxSynchronize", cuda.cuCtxSynchronize())
         res = ctypes.c_uint32()
         ck("D2H", cuda.cuMemcpyDtoH_v2(ctypes.byref(res), d_out, 4))
@@ -237,6 +253,8 @@ def _worker(worker_id, q):
         _trace(f"worker={worker_id} verified")
         q.put((worker_id, "OK"))
     except Exception as exc:
+        if gate is not None:
+            gate.abort()
         _trace(f"worker={worker_id} error")
         q.put((worker_id, f"ERR:{exc}"))
 
@@ -417,7 +435,8 @@ def main():
     _trace("parent cleanup complete")
     ctx_mp = mp.get_context("spawn")
     q = ctx_mp.Queue()
-    procs = [ctx_mp.Process(target=_worker, args=(i, q)) for i in (1, 2)]
+    gate = ctx_mp.Barrier(2, timeout=15)
+    procs = [ctx_mp.Process(target=_worker, args=(i, q, gate)) for i in (1, 2)]
     results = []
     try:
         for worker_id, p in enumerate(procs, 1):

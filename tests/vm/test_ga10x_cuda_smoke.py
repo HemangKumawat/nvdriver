@@ -4,7 +4,9 @@ import contextlib
 import ctypes
 import io
 from pathlib import Path
+import queue
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -75,6 +77,76 @@ class VectorSmokeTests(unittest.TestCase):
         for elapsed in (-1.0, float("inf"), float("nan")):
             with self.subTest(elapsed=elapsed), self.assertRaisesRegex(RuntimeError, "elapsed"):
                 self.run_vector(elapsed=elapsed)
+
+
+class ConcurrentSmokeTests(unittest.TestCase):
+    def test_both_contexts_live_through_both_submissions(self):
+        # A ready kernel on the first worker must not be enough. Delay the
+        # second worker at both setup and submission to test both joins.
+        calls = queue.Queue()
+        answers = queue.Queue()
+        permit_setup = threading.Event()
+        permit_launch = threading.Event()
+        gate = threading.Barrier(2, timeout=5)
+
+        class WorkerCuda(VectorCuda):
+            def cuMemAlloc_v2(self, *args):
+                return 0
+
+            def cuMemcpyHtoD_v2(self, *args):
+                if threading.current_thread().name == "second":
+                    if not permit_setup.wait(5):
+                        raise TimeoutError("setup")
+                else:
+                    calls.put("ready")
+                return 0
+
+            def cuLaunchKernel(self, *args):
+                if threading.current_thread().name == "second":
+                    if not permit_launch.wait(5):
+                        raise TimeoutError("launch")
+                else:
+                    calls.put("launched")
+                return 0
+
+            def cuMemcpyDtoH_v2(self, dest, *args):
+                ctypes.cast(dest, ctypes.POINTER(ctypes.c_uint32))[0] = 4096
+                return 0
+
+            def cuCtxDestroy_v2(self, ctx):
+                calls.put("destroy")
+                return 0
+
+        threads = [threading.Thread(name=name, target=smoke._worker, args=(i, answers, gate))
+                   for i, name in enumerate(("first", "second"), 1)]
+        with patch.object(smoke, "load_cuda", return_value=WorkerCuda()):
+            try:
+                for t in threads:
+                    t.start()
+                self.assertEqual(calls.get(timeout=5), "ready")
+                with self.assertRaises(queue.Empty):
+                    calls.get(timeout=0.1)
+                permit_setup.set()
+                self.assertEqual(calls.get(timeout=5), "launched")
+                with self.assertRaises(queue.Empty):
+                    calls.get(timeout=0.1)
+            finally:
+                permit_setup.set()
+                permit_launch.set()
+                for t in threads:
+                    t.join(6)
+                    self.assertFalse(t.is_alive())
+        self.assertEqual(sorted(answers.get_nowait() for _ in threads), [(1, "OK"), (2, "OK")])
+        self.assertEqual([calls.get_nowait() for _ in threads], ["destroy", "destroy"])
+
+    def test_setup_failure_breaks_the_other_workers_wait(self):
+        replies = queue.Queue()
+        gate = threading.Barrier(2, timeout=5)
+        with patch.object(smoke, "load_cuda") as lib:
+            lib.return_value.cuInit.return_value = 101
+            smoke._worker(1, replies, gate)
+            self.assertTrue(gate.broken)
+            self.assertEqual(replies.get_nowait(), (1, "ERR:cuInit failed with CUresult=101"))
 
 
 class SmokeTraceTests(unittest.TestCase):

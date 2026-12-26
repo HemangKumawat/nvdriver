@@ -7,8 +7,9 @@ often does a thing for a reason nobody wrote down: when a bug looks unexplained,
 Rules (AGENTS.md §1.4):
 - A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
   mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
-- Each entry has an ID (`SD-<n>`, never reused). The code site says `stock divergence SD-<n>` in its comment, so
-  `rg 'SD-<n>\b'` finds both ends.
+- Each entry has a unique ID (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when one PR adds multiple entries; existing
+  sequential IDs `SD-1` through the 200s keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
+  in its comment, so `rg 'SD-<id>\b'` finds both ends.
 - When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
 - "Stock's likely reason" is a guess unless it cites a source; label it so.
 
@@ -16,9 +17,9 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 **Status**.
 
 Entries arrive with the change that introduces the divergence, filed under a section for its area (Memory and BAR1,
-Display, GSP, ...). IDs are handed out once and keep their number even when another change lands first, so the list
-may have gaps. SD-1 to SD-25 are taken by changes under review (SD-24 and SD-25 by the memory-ordering change);
-a new entry starts at SD-26.
+Display, GSP, ...). New entries use their GitHub PR number (`SD-<pr>`, with a lowercase letter suffix `b`, `c`, ... for
+additional entries in the same PR) so concurrent open PRs never collide on `test_stock_divergence_ids.py` (#2875).
+Existing entries keep their original numbers.
 
 ---
 

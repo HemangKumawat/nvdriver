@@ -57,7 +57,7 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 
 _ALLOW_LINE_RE = re.compile(r"//\s*hygiene-allow:\s*\S+")
 _ALLOW_BLOCK_RE = re.compile(r"/\*\s*hygiene-allow:\s*(.*?)\*/", re.DOTALL)
-_DIVERGENCE_CORE = r"stock\s+divergence\s+SD-\d+\b"
+_DIVERGENCE_CORE = r"stock\s+divergence\s+SD-[1-9]\d*(?-i:[a-z]?)\b"
 _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)

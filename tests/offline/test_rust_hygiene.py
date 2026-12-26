@@ -240,18 +240,25 @@ class RustHygieneTests(unittest.TestCase):
             },
         )
 
-        # Suppressions: valid reason and SD-<n> work; empty reason does not.
+        # Suppressions: valid reason and SD-<id> (including lowercase-suffixed PR IDs) work;
+        # empty reason, uppercase suffixes, and leading-zero IDs do not.
         suppressed = (
             "fn g(a: &mut [u8], b: &[u8]) {\n"
             "    // hygiene-allow: host-only vector table helper\n"
             "    a.copy_from_slice(b);\n"
             "    a.fill(0); // stock divergence SD-12\n"
+            "    a.fill(1); // stock divergence SD-2875b\n"
+            "    a.fill(2); // stock divergence SD-2875B\n"
+            "    a.fill(3); // stock divergence SD-012\n"
             "    // hygiene-allow:\n"
             "    a.clone_from_slice(b);\n"
             "}\n"
         )
         sup_findings = hygiene.scan_source("src/nvidia/src/a.rs", suppressed, rule="banned")
-        self.assertEqual([(f.line, f.check) for f in sup_findings], [(6, "clone_from_slice")])
+        self.assertEqual(
+            [(f.line, f.check) for f in sup_findings],
+            [(6, "fill"), (7, "fill"), (9, "clone_from_slice")],
+        )
 
     def test_repeated_extern_c_blocks(self):
         one = 'unsafe extern "C" { fn foo(); }\n'

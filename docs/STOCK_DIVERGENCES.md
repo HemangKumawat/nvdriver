@@ -120,12 +120,12 @@ Existing entries keep their original numbers.
 
 ### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
 
-- **Stock**: 580.178.04 `_nv060674rm` (`0x9cfe55..0x9cfe68`) writes `voltageMinuV = 300,000` and `voltageMaxuV = 1,300,000` in the `VOLT_DEVICE` (`0x0e/0x00` class `0x13`) row (observed in recorded starts on Quadro GV100 and V100 PCIe). PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
-- **nvdriver**: Writes `650,000` and `1,050,000` (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`) while keeping the hardware PWM base and offset scale (`300 mV` / `1,000 mV`).
+- **Stock**: 580.178.04 `_nv000275rm` (`0x2a92d7`/`0x2a9489`/`0x2a990e`/`0x2a9931`) decodes 24-bit `VOLT_DEVICE` bounds and `_nv060674rm` (`0x9cfe55..0x9cfe68`) copies them into `VOLT_DEVICE` (`0x0e/0x00` class `0x13`, 300–1,300 mV on Quadro GV100 and V100 PCIe); PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
+- **nvdriver**: Intersects the default LOGIC PWM device bounds with `[650,000, 1,050,000]` µV (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`). A null device pointer on a usable BIT 'P' keeps those limits. Skipped or failed capture, an unusable table view, a damaged table, or a disjoint range blocks voltage SETs.
 - **Why**: Keeps a hard floor and ceiling on the PWM rail inside the PMU even if a limit calculation underflows or requests a higher voltage.
 - **Stock's likely reason**: Guess: stock exposes the full hardware PWM range so lower idle V/F points and higher boost bins round inside the device range without clamping.
 - **Suspect it when**: V/F points computed by `PERF LOAD` below 650 mV round up to 650 mV (producing equal voltages on adjacent low-clock points), or a voltage above 1,050 mV is clamped.
-- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`).
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`); `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`vbios_volt_bounds`).
 - **Status**: Open.
 
 ### SD-292 — GV100 `VOLT_POLICY` sends single-rail type 1 instead of stock's multi-step type 4

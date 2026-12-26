@@ -651,6 +651,9 @@ struct Persist {
     /// start-up drops it unless a fan session needs it, `cleanup` drops what is left.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// Kept through teardown even after the ROM is dropped. None blocks VOLT requests.
+    #[cfg(not(nv_rs_edu_guest))]
+    vbios_volt_bounds: Option<(u32, u32)>,
     /// The fan policy's THERM_CHANNEL slot and its ROM row, for every send of the group.
     #[cfg(not(nv_rs_edu_guest))]
     fan_channel_row: Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>,
@@ -726,6 +729,7 @@ impl Persist {
                 (&raw mut (*place).power_floor_logged).write(false);
                 (&raw mut (*place).memory_power_limit).write(Default::default());
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).vbios_volt_bounds).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).volt_groups_loaded).write(None);
@@ -2310,6 +2314,10 @@ fn capture_pmu_vbios_if_stopped(io: &mut PmuIo<'_, '_>) {
             }
         }
         *field!(io, pmu_vbios) = captured.ok();
+        *field!(io, vbios_volt_bounds) = field!(io, pmu_vbios)
+            .as_ref()
+            .and_then(PmuVbios::tables)
+            .and_then(|vb| gv100_pmu_tables::vbios_volt_bounds(&vb));
     }
 }
 
@@ -3102,6 +3110,7 @@ fn run_runtime_engines(
                                     override_uv,
                                     auto_volt_enabled,
                                     boot_volt_cap,
+                                    *field!(io, vbios_volt_bounds),
                                 );
                                 // Snapshot hardware P0 baseline (clocks + boot `VID0_PWM_1` 0x43)
                                 // BEFORE PMU VOLT modifies `VID0_PWM_1` so teardown restores the
@@ -3233,7 +3242,7 @@ fn run_runtime_engines(
                                     let new_gpc = if tick_aux.idle_gov.mode()
                                         == pmu_pmgr::IdlePstateMode::Active
                                     {
-                                        let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
+                                        let (vbios_vmin, vbios_vmax) = runtime_vbios_volt_bounds(parts_ptr);
                                         // An explicit `CAP_SYS_ADMIN` RMAPI clock-lock floor above
                                         // `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g. `nvidia-smi -lgc
                                         // 1425,1425` or `1530,1530`) acts as an explicit root
@@ -3972,7 +3981,7 @@ fn run_runtime_engines(
                                     // and wake immediately on hardware utilization or RM activity.
                                     let util_pct = hw_util.map_or(100, |u| u.gpu_pct);
                                     let vf_active = volt_raised && p0_state.pmu_volt_loaded;
-                                    let (_, idle_vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
+                                    let (_, idle_vbios_vmax) = runtime_vbios_volt_bounds(parts_ptr);
                                     let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
                                         unsafe { nv_rs_idle_pstate_gpc_khz() },
                                         vf_active,
@@ -4071,7 +4080,7 @@ fn run_runtime_engines(
                                                         // the separate low-voltage policy for default
                                                         // P8 clocks (<= NDIV 74).
                                                         let (vbios_vmin, vbios_vmax) =
-                                                            vbios_vf_volt_bounds(vbios_vf);
+                                                            runtime_vbios_volt_bounds(parts_ptr);
                                                         let mut post_idle_volt_uv: Option<u32> = None;
                                                         let clk_ok = if target_ndiv
                                                             <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
@@ -4106,13 +4115,7 @@ fn run_runtime_engines(
                                                             // boot-rail cap is accepted without spinning every tick.
                                                             let mut idle_volt_up_ok = true;
                                                             let eff_idle_ndiv = if volt_raised && p0_state.pmu_volt_loaded {
-                                                                let volt_ceil = if override_uv != 0 {
-                                                                    pmu_volt::clamp_safe_volt_uv(
-                                                                        override_uv,
-                                                                    )
-                                                                } else {
-                                                                    vbios_vmax
-                                                                };
+                                                                let volt_ceil = volt_ceiling_uv(override_uv, vbios_vmax);
                                                                 let capped_ndiv =
                                                                     pmu_volt::max_ndiv_for_volt_ceiling(
                                                                         target_ndiv,
@@ -4353,7 +4356,7 @@ fn run_runtime_engines(
                                                             }
                                                         }
                                                         let (vbios_vmin, vbios_vmax) =
-                                                            vbios_vf_volt_bounds(vbios_vf);
+                                                            runtime_vbios_volt_bounds(parts_ptr);
                                                         let mut wake_ndiv =
                                                             if volt_raised && p0_state.pmu_volt_loaded {
                                                                 cap_ndiv_for_pmu_volt_ceiling(
@@ -4821,12 +4824,8 @@ fn run_runtime_engines(
                                                 p0_state.touched = true;
                                                 let prev_gpc = live_gpc;
                                                 let (vbios_vmin, vbios_vmax) =
-                                                    vbios_vf_volt_bounds(vbios_vf);
-                                                let volt_ceil = if override_uv != 0 {
-                                                    pmu_volt::clamp_safe_volt_uv(override_uv)
-                                                } else {
-                                                    vbios_vmax
-                                                };
+                                                    runtime_vbios_volt_bounds(parts_ptr);
+                                                let volt_ceil = volt_ceiling_uv(override_uv, vbios_vmax);
                                                 let eff_pl_gpc = if volt_raised && p0_state.pmu_volt_loaded {
                                                     pmu_volt::max_ndiv_for_volt_ceiling(
                                                         pl_gpc,
@@ -5391,16 +5390,12 @@ fn runtime_startup_pmu_volt_and_pmgr(
         if st.pending_pmu_volt.is_none() {
             st.pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
         }
-        let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv);
+        let saved_target_uv = st.pending_pmu_volt.map(|p| p.target_uv)
+            .or_else(|| st.baseline.and_then(|b| nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(b.vid_pwm0, b.vid_pwm1)));
+        let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv, saved_target_uv);
         st.pmu_volt_loaded = outcome.loaded;
         if outcome.volt_ambig_or_changed {
-            let baseline_uv = st.baseline.and_then(|b| {
-                nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(b.vid_pwm0, b.vid_pwm1)
-            });
-            let target_uv = st.pending_pmu_volt.map_or_else(
-                || baseline_uv.unwrap_or(outcome.orig_uv),
-                |prev| prev.target_uv,
-            );
+            let target_uv = saved_target_uv.unwrap_or(outcome.orig_uv);
             let next_cur_uv = st.pending_pmu_volt.map_or(outcome.rollback_uv, |prev| {
                 outcome.rollback_uv.max(prev.cur_uv)
             });
@@ -6015,8 +6010,10 @@ fn compute_startup_gpc_and_volt(
     override_uv: u32,
     auto_volt_enabled: bool,
     boot_volt_cap: u16,
+    volt_bounds: Option<(u32, u32)>,
 ) -> (u16, u32) {
     let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
+    let Some((vbios_vmin, vbios_vmax)) = volt_bounds else { return (raw_req_gpc.min(boot_volt_cap), 0); };
     // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
     // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
     // stay on the boot rail cap unless an explicit `v100_p0_volt_uv` override is set.
@@ -6031,7 +6028,7 @@ fn compute_startup_gpc_and_volt(
         raw_req_gpc
     };
     let startup_volt_uv = if override_uv != 0 {
-        pmu_volt::clamp_safe_volt_uv(override_uv)
+        runtime_rail_uv_for_ndiv((vbios_vmin, vbios_vmax), override_uv, None, req_gpc).unwrap_or(0)
     } else if auto_volt_enabled && req_gpc > boot_volt_cap {
         vbios_vf
             .and_then(|vf| {
@@ -6812,17 +6809,18 @@ fn active_safety_ndiv_cap(
 }
 
 #[inline]
+fn volt_ceiling_uv(override_uv: u32, vbios_vmax: u32) -> u32 {
+    if override_uv != 0 { pmu_volt::clamp_safe_volt_uv(override_uv).min(vbios_vmax) } else { vbios_vmax }
+}
+
+#[inline]
 fn cap_ndiv_for_pmu_volt_ceiling(
     target_ndiv: u16,
     override_uv: u32,
     vbios_vmax: u32,
     boot_volt_cap: u16,
 ) -> u16 {
-    let volt_ceil = if override_uv != 0 {
-        pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else {
-        vbios_vmax
-    };
+    let volt_ceil = volt_ceiling_uv(override_uv, vbios_vmax);
     pmu_volt::max_ndiv_for_volt_ceiling(target_ndiv, volt_ceil)
         .unwrap_or_else(|| target_ndiv.min(boot_volt_cap))
 }
@@ -8656,6 +8654,12 @@ fn pmu_exec_volt_rpc_strict(
     (status, outcome.published, clean_reply)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn volt_bounds_allow(io: &PmuIo<'_, '_>, lo: u32, hi: u32) -> bool {
+    field!(io, vbios_volt_bounds).is_some_and(|(min, max)| min <= lo && hi <= max)
+}
+
 /// Initializes `io.volt_rpc_buf` for a `VOLT_SET_VOLTAGE` (`0x0e/0x02`) request targeting
 /// `target_uv` on rail 0 and executes it through [`pmu_exec_volt_rpc_strict`]
 /// (stock divergence SD-47).
@@ -8666,6 +8670,7 @@ fn pmu_exec_volt_set_strict(
     gpu_id: u32,
     target_uv: u32,
 ) -> (Result<NvStatus, NvStatus>, bool, bool) {
+    if !volt_bounds_allow(io, target_uv, target_uv) { return (Err(pmu_fbq::INVALID_STATE), false, false); }
     let rpc = field!(io, volt_rpc_buf);
     pmu_volt::init_volt_set_voltage_rpc(rpc, pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, target_uv);
     pmu_exec_volt_rpc_strict(io, gpu_id, rpc)
@@ -8789,14 +8794,11 @@ fn pmu_volt_report_verified_rail(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 #[inline]
-fn vbios_vf_volt_bounds(
-    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
-) -> (u32, u32) {
-    vbios_vf.map_or(
-        (pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV),
-        |vf| (vf.volt_min_uv, vf.volt_max_uv),
-    )
+fn runtime_vbios_volt_bounds(parts_ptr: *mut Parts<'_>) -> (u32, u32) {
+    // SAFETY: called by the runtime tick with the live Parts and its initialized Persist.
+    unsafe { (*(*parts_ptr).persist.as_ptr()).vbios_volt_bounds }.unwrap_or_default()
 }
 
 /// The tries of `retry_startup_volt` in one session. With its pauses the last one is about 95 s after the first, plus
@@ -8864,7 +8866,8 @@ fn runtime_rail_uv_for_ndiv(
     ndiv: u16,
 ) -> Option<u32> {
     if override_uv != 0 {
-        return Some(pmu_volt::clamp_safe_volt_uv(override_uv));
+        let uv = volt_ceiling_uv(override_uv, vbios_vmax);
+        return (uv >= vbios_vmin).then_some(uv);
     }
     let base_floor = pending_pmu_volt
         .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
@@ -9143,6 +9146,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         return (0x80, 0x80);
     };
 
+    let Some(volt_bounds) = *field!(io, vbios_volt_bounds) else { return (pmu_fbq::INVALID_STATE.0, (pmu_fbq::INVALID_STATE.0 & 0xff) << 8); };
     let first_rail_err = |st: u32| (st != 0).then_some((st, (st & 0xff) << 8));
     // stock divergence SD-46, SD-47: after pure VID0_PWM validation (preserving
     // `(0x80, 0x80)` with zero transport service), gate before THERM/VOLT_DEVICE
@@ -9181,7 +9185,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
-    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000);
+    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000, volt_bounds);
     if !pmu_stage_volt_group(
         io,
         pmu_volt::SS_OFF_VOLT_DEVICE_SET,
@@ -9414,6 +9418,7 @@ fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
 fn runtime_pmu_volt_init_and_scale(
     io: &mut PmuIo<'_, '_>,
     target_uv: u32,
+    saved_target_uv: Option<u32>,
 ) -> pmu_volt::PmuVoltInitResult {
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
     // duration of this locked runtime call.
@@ -9447,14 +9452,11 @@ fn runtime_pmu_volt_init_and_scale(
     // 2) Query current boot rail 0 (LOGIC) voltage (`_nv060955rm`, unit=0x0e, func=4)
     //    only when VOLT_LOAD succeeded so a failed setup never risks timing out a GET and
     //    poisoning the shared FBQ transport. Require a verified baseline inside
-    //    `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]` before issuing any `VOLT_SET_VOLTAGE` RPC
+    //    the session's voltage limits before issuing any `VOLT_SET_VOLTAGE` RPC
     //    so the saved rollback target always has a supported inverse.
     let (get_st, boot_rail, measured_boot_uv) = if volt_loaded {
         let (st, rail_res) = runtime_pmu_volt_sample_verified_status(io, gpu_id, None, &mut 0);
-        let rail = rail_res.ok().filter(|r| {
-            (pmu_volt::MIN_SAFE_VOLT_UV..=pmu_volt::MAX_SAFE_VOLT_UV).contains(&r.lower_uv())
-                && (pmu_volt::MIN_SAFE_VOLT_UV..=pmu_volt::MAX_SAFE_VOLT_UV).contains(&r.upper_uv())
-        });
+        let rail = rail_res.ok().filter(|r| saved_target_uv.is_none_or(|uv| volt_bounds_allow(io, uv, uv)) && volt_bounds_allow(io, r.lower_uv(), r.upper_uv()));
         let measured = rail.map(|r| r.lower_uv());
         (st, rail, measured)
     } else {

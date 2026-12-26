@@ -11395,6 +11395,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
+    // A positive temperature: without the R620-size guard, `0x2080_853b` would reach the native
+    // handler and answer OK here, so the refusal assertions below would fail on a guard regression.
+    node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 42;
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -11441,6 +11444,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 15_352),
         (0x2080_8536, 24_532),
         (0x2080_a0f1, 9_216),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
+        (0x2080_a61a, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,

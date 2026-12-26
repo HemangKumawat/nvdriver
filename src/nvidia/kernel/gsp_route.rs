@@ -5543,6 +5543,11 @@ fn forward_r620_resized_gsp(
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, class, cmd, top, params) else {
         return Some(0);
     };
+    // The hwmon sniffer below runs while `g` is borrowed by the in-scratch RPC; take the
+    // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
+    let mirror_therm_map = g.hwmon_therm_map();
+    let mirror_volt_rail = g.primary_hwmon_volt_rail();
+    let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -5580,6 +5585,29 @@ fn forward_r620_resized_gsp(
                     0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
                 ) {
                     sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
+                }
+                // As the non-translated route does after copying a GSP-RM reply back:
+                // `mirror_control_reply_with_rails` parses 580 reply layouts, so it sees the 580
+                // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
+                // never reach hwmon).
+                let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+                if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
+                    cmd,
+                    v580,
+                    mirror_therm_map,
+                    mirror_volt_rail,
+                    mirror_pwr_rails.as_ref(),
+                    &mut sample,
+                ) {
+                    #[cfg(not(test))]
+                    // SAFETY: `gpu_id` is `m.gpu` of the caller's checked control slot
+                    // (`ga10x::get(m.gpu)` succeeded and the client belongs to the caller);
+                    // `sample` is a live stack `HwmonSample` matching the FFI `*const`
+                    // parameter for the duration of the call, and the C shim only reads it.
+                    unsafe {
+                        nv_rs_hwmon_update_sample(gpu_id, &sample);
+                    }
+                    let _ = (gpu_id, sample);
                 }
             }
             st

@@ -31,12 +31,14 @@ struct nv_rs_kms_head_state {
     struct { u32 htotal, vtotal, pixel_clock_khz, flags; } mode;
     struct nv_rs_kms_device *dev;
     struct hrtimer virtual_timer;
-    u64 virtual_deadline_ns, virtual_period_ns;
+    u64 virtual_deadline_ns, virtual_period_ns, virtual_next_frame_ns;
+    bool active;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seen;
     int vblank_work, vblank_work_lock;
 };
 struct nv_rs_kms_device {
     u32 gpu_id, num_heads;
+    int vblank_sem_count;
     struct nv_rs_kms_head_state heads[1];
 };
 static u64 mock_now;
@@ -66,7 +68,6 @@ static int work;
 static unsigned int test_hz;
 #define HZ test_hz
 #define READ_ONCE(v) (v)
-static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs) { (void)hs; return false; }
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
@@ -166,10 +167,134 @@ static void cancel_and_reenable(void) {
     assert(!timer->expires && !kms_virtual_tick(hs));
 }
 
+static void period_bound(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    hs->mode.htotal = 800;
+    hs->mode.vtotal = 525;
+    hs->mode.pixel_clock_khz = 594000;
+    kms_virtual_set_period(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    assert(hs->virtual_timer.expires == mock_now + NSEC_PER_MSEC);
+    for (unsigned i = 0; i < 10; ++i) {
+        mock_now = hs->virtual_timer.expires;
+        assert(kms_virtual_tick(hs));
+        assert(hs->virtual_timer.expires == mock_now + NSEC_PER_MSEC);
+    }
+    hs->mode.pixel_clock_khz = 210000; /* 500 Hz remains 500 Hz on HZ=250. */
+    kms_virtual_set_period(hs);
+    assert(hs->virtual_timer.expires == mock_now + 2 * NSEC_PER_MSEC);
+    kms_virtual_timer_fini(hs);
+}
+static void modeset_with_waiters(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    struct hrtimer *timer = &hs->virtual_timer;
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    hs->vblank_waiters_count = 1;
+    mock_now = timer->expires;
+    assert(timer->function(timer) == HRTIMER_NORESTART);
+    /* A modeset wins the KMS mutex after the timer queued work. */
+    hs->mode.htotal = 2000;
+    hs->mode.vtotal = 1000;
+    hs->mode.pixel_clock_khz = 100000;
+    kms_virtual_set_period(hs);
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_WAITERS);
+    hs->vblank_waiters_count = 0;
+    assert(!kms_virtual_tick(hs));
+    assert(timer->expires == mock_now + 20 * NSEC_PER_MSEC);
+    mock_now = timer->expires;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_FRAME);
+
+    /* Repeated modesets retain the earliest waiter deadline. If the
+     * worker slips past the new DRM deadline, coalesce both deliveries. */
+    u64 old = timer->expires;
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    hs->mode.pixel_clock_khz = 80000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == old);
+    mock_now += 27 * NSEC_PER_MSEC;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_FRAME);
+    assert(timer->expires == mock_now + 23 * NSEC_PER_MSEC);
+    assert(!kms_virtual_tick(hs));
+    hs->vblank_waiters_count = 0;
+
+    /* Faster modes may advance the waiter. Dropping it during a slower
+     * modeset should restore the correct DRM phase or disarm entirely. */
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 200000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->mode.pixel_clock_khz = 100000;
+    kms_virtual_set_period(hs);
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    mock_now += 10 * NSEC_PER_MSEC;
+    assert(!kms_virtual_tick(hs));
+    assert(timer->expires == mock_now + 10 * NSEC_PER_MSEC);
+    hs->vblank_waiters_count = 1;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    kms_disable_vblank(&dev, 0);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    mock_now += 40 * NSEC_PER_MSEC;
+    assert(!timer->expires && !kms_virtual_tick(hs));
+    assert(!hs->virtual_next_frame_ns);
+    kms_virtual_timer_fini(hs);
+}
+
+static void semaphore_clock(void) {
+    struct nv_rs_kms_device dev = { .num_heads = 1 };
+    struct nv_rs_kms_head_state *hs = &dev.heads[0];
+    hs->dev = &dev;
+    kms_virtual_timer_init(hs);
+    assert(!kms_enable_vblank(&dev, 0));
+    hs->active = true;
+    dev.vblank_sem_count = 1;
+    kms_disable_vblank(&dev, 0);
+    for (unsigned int i = 0; i < 4; ++i) {
+        mock_now = hs->virtual_timer.expires;
+        assert(kms_virtual_tick(hs));
+        assert(hs->virtual_deadline_ns == mock_now + hs->virtual_period_ns);
+    }
+    /* A pending unicast notification cannot advance the semaphore
+     * count early, nor stop this clock if it is cancelled. */
+    hs->vblank_waiters_count = 1;
+    hs->mode.htotal = 2000;
+    hs->mode.vtotal = 1000;
+    hs->mode.pixel_clock_khz = 50000;
+    kms_virtual_set_period(hs);
+    u64 frame = mock_now + 40 * NSEC_PER_MSEC;
+    mock_now = hs->virtual_timer.expires;
+    assert(kms_virtual_tick(hs) == KMS_VBLANK_WAITERS);
+    assert(hs->virtual_timer.expires == frame);
+    hs->mode.pixel_clock_khz = 40000;
+    kms_virtual_set_period(hs);
+    hs->vblank_waiters_count = 0;
+    kms_virtual_last_waiter_cancelled(hs);
+    assert(hs->virtual_timer.expires == mock_now + 50 * NSEC_PER_MSEC);
+    assert(!hs->virtual_next_frame_ns);
+    dev.vblank_sem_count = 0;
+    mock_now = hs->virtual_timer.expires;
+    assert(kms_virtual_tick(hs) && !hs->virtual_deadline_ns);
+    kms_virtual_timer_fini(hs);
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) {
         virtual_clock();
         cancel_and_reenable();
+        semaphore_clock();
+        period_bound();
+        modeset_with_waiters();
         return 0;
     }
     assert(argc == 6);

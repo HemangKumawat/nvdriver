@@ -192,6 +192,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
+    fn nv_rs_rmapi_os_in_init_pid_ns() -> bool;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
@@ -748,6 +749,10 @@ impl OsMemory for KernelOs {
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         // SAFETY: plain value; the C helper looks the pid up under RCU.
         unsafe { nv_rs_rmapi_os_ns_pid(pid) }
+    }
+    fn caller_in_init_pid_ns(&self) -> bool {
+        // SAFETY: no arguments; the C helper compares the current task's PID namespace.
+        unsafe { nv_rs_rmapi_os_in_init_pid_ns() }
     }
     fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
         let mut token = 0u64;

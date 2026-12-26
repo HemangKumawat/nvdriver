@@ -3124,6 +3124,11 @@ pub trait OsMemory {
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         pid
     }
+    /// The calling task is in the init PID namespace (`os_is_init_ns`: `task_active_pid_ns(current) ==
+    /// &init_pid_ns`).
+    fn caller_in_init_pid_ns(&self) -> bool {
+        true
+    }
     /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
     /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
     /// Returns `Err(status::NOT_SUPPORTED)` when `nvidia-caps` is not registered so callers can

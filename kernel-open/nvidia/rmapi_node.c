@@ -11525,6 +11525,52 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid)
     return vnr > 0 ? (u32)vnr : 0;
 }
 
+/* A counted reference to the thread-group `struct pid` of the init-namespace TGID `pid`, as an opaque
+ * handle; 0 when no process has that number. The calling task's own when it is that process (stock
+ * os_get_pid_info, 620.85.02 os-interface.c:3026-3033: get_task_pid(current, PIDTYPE_TGID)), else the
+ * process that has the number now. Takes no lock and allocates nothing. */
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+u64 nv_rs_rmapi_os_get_pid(u32 pid)
+{
+    struct pid *p = NULL;
+    if (pid == 0 || pid > (u32)PID_MAX_LIMIT)
+        return 0;
+    if ((u32)task_tgid_nr(current) == pid)
+        return (u64)(uintptr_t)get_task_pid(current, PIDTYPE_TGID);
+    rcu_read_lock();
+    p = get_pid(find_pid_ns((pid_t)pid, &init_pid_ns));
+    rcu_read_unlock();
+    return (u64)(uintptr_t)p;
+}
+
+/* Drops a reference from nv_rs_rmapi_os_get_pid (stock os_put_pid_info). 0 is none. */
+void nv_rs_rmapi_os_put_pid(u64 handle);
+void nv_rs_rmapi_os_put_pid(u64 handle)
+{
+    if (handle)
+        put_pid((struct pid *)(uintptr_t)handle);
+}
+
+/* The number of the process of a handle from nv_rs_rmapi_os_get_pid as the calling task's PID
+ * namespace sees it, or 0 when it cannot (stock os_find_ns_pid: pid_vnr, 620.85.02
+ * os-interface.c:3041-3053). */
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle)
+{
+    pid_t vnr;
+    if (!handle)
+        return 0;
+    vnr = pid_vnr((struct pid *)(uintptr_t)handle);
+    return vnr > 0 ? (u32)vnr : 0;
+}
+
+/* The calling task is in the init PID namespace (stock os_is_init_ns). */
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+bool nv_rs_rmapi_os_in_init_pid_ns(void)
+{
+    return task_active_pid_ns(current) == &init_pid_ns;
+}
+
 /* Validates and retains a `/dev/nvidia-caps` file descriptor for `expected_minor`, matching
  * stock `osRmCapAcquire` / `nv_cap_validate_and_dup_fd` (os.c:4992-5073, nv-caps.c:506-559).
  * Returns 0 (NV_OK) with a retained `struct file *` token in `*token_out`, 0x56

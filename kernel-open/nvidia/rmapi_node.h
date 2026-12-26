@@ -128,6 +128,10 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_file_owner(struct file *filp);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+void nv_rs_rmapi_os_put_pid(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */

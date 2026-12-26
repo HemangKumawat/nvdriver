@@ -1647,6 +1647,37 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
+### SD-285: GSP-RM's utilisation samples name their process by a token, not by a kernel `struct pid`
+
+- **Stock:** when CPU-RM makes a user client's root on GSP-RM it sends the client's `ProcID` and its `pOsPidInfo`, a
+  kernel pointer to the `struct pid` taken when the client was made (`NV0000_ALLOC_PARAMETERS.pOsPidInfo`,
+  `cl0000.h:51`; `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 580.178.04 `rpc.h:67-76`, 620.85.02 `rpc.h:69-78`;
+  `rmclientConstruct_IMPL`, 620.85.02 `client.c:130-133`; `os_get_pid_info`, 620.85.02 `os-interface.c:3026-3033`). GSP-RM
+  gives it back in the samples of `0x20802096` (`pOsPidInfo` of `NV2080_CTRL_PERF_GPUMON_ENGINE_UTIL_SAMPLE`,
+  580.178.04 `ctrl2080perf.h:479`), 0 for a kernel client: CPU-RM passes it straight to `osFindNsPid` (`pid_vnr`) as its
+  own `struct pid *`. For a caller outside the init PID namespace CPU-RM uses it to name the process in the caller's
+  namespace; 620 also gives -1 for a process the caller cannot see and returns no pointer (`kern_perf_ctrl.c:41-70` and
+  `:128-174` of 620.85.02; 580.178.04 `kern_perf_ctrl.c:95-172` only translates, and only outside the init namespace). A
+  sample without a pointer is left as it is.
+- **nvdriver:** the root carries the `ProcID` and, in `pOsPidInfo`, a token: a number counted up for each root with a
+  process, never reused, never an address (0 for a root of `KERNEL_PID`). The root's slot keeps the token and a counted
+  `struct pid` of the process, the caller's own when it made the client (as stock), else the process that has the
+  client's number when the root is made; it drops the reference when the root's mirror goes. After GSP-RM's reply a
+  sample's token is looked up among the live roots of the GPU and its `struct pid` translated (`pid_vnr`); a token that
+  names no root (its client was freed) is a process the caller cannot see. The rules of 580 and 620 are those of stock,
+  by the release the caller's file negotiated.
+- **Why:** a kernel pointer would reach a firmware that has no use for it but to give it back, and 580 returns it to
+  user space. The token gives the same answer while the root lives.
+- **Stock's likely reason:** guess: the samples have a field for the identity and the `struct pid` was at hand.
+- **Suspect it when:** a caller in a container sees no process (-1) for a sample of a client that was freed while its
+  sample was still in GSP-RM's ring (stock names it by the `struct pid` it kept, possibly freed by then); or a 580 caller
+  sees a small number in `pOsPidInfo` where stock shows a kernel address; or a root made by a process other than the
+  client's, after the client's process exited and its number was reused, names the new process.
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`sanitize_pids`, comment `stock divergence SD-285`),
+  `src/nvidia/kernel/gsp_route.rs` (`ensure_client`, `token_ns_pid`, `RootSlot`, `gpumon_samples_reply`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_get_pid`, `nv_rs_rmapi_os_put_pid`, `nv_rs_rmapi_os_pid_ns_nr`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK

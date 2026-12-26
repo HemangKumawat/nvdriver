@@ -764,6 +764,29 @@ bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u64 nv_rs_rmapi_os_file_owner(void *filp) { (void)filp; return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
+static _Thread_local bool test_outside_init_pid_ns;
+bool nv_rs_rmapi_os_in_init_pid_ns(void) { return !test_outside_init_pid_ns; }
+void nv_rs_test_set_outside_init_pid_ns(bool outside) { test_outside_init_pid_ns = outside; }
+/* A process reference is its number plus a tag; the live ones are counted, so a test sees each taken
+ * reference dropped. The caller's namespace sees a process by its own number. */
+#define NV_RS_TEST_PID_TAG 0x7e5700000000ull
+static _Thread_local long test_pid_refs;
+u64 nv_rs_rmapi_os_get_pid(u32 pid)
+{
+    if (pid == 0)
+        return 0;
+    test_pid_refs++;
+    return NV_RS_TEST_PID_TAG | pid;
+}
+void nv_rs_rmapi_os_put_pid(u64 handle)
+{
+    if (handle == 0)
+        return;
+    if ((handle & ~0xffffffffull) != NV_RS_TEST_PID_TAG || --test_pid_refs < 0)
+        abort();
+}
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
+long nv_rs_test_pid_refs(void) { return test_pid_refs; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}

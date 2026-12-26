@@ -617,6 +617,11 @@ static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_power, "GV100: force PMU PERF/PMGR groups from VBIOS for live board power even when INA3221 is present (#136/#484; automatic fallback when INA3221 is absent)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+
+static bool v100_power_balance = false;
+module_param(v100_power_balance, bool, 0444);
+MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups; default off)");
+bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",

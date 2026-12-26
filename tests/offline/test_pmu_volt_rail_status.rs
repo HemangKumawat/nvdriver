@@ -428,6 +428,11 @@ fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
 thread_local! {
     /// What the group upload returns. With `None` it sends nothing.
     static POWER_ACCEPTED: Cell<Option<Option<(u32, u16, u32)>>> = const { Cell::new(None) };
+    static POWER_BALANCE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn nv_rs_v100_power_balance() -> bool {
+    POWER_BALANCE.get()
 }
 
 fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
@@ -3451,6 +3456,7 @@ fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started_with_command_bytes(&state, &rpc, 0x0600);
     reset_logs();
+    POWER_BALANCE.set(false);
     clock::NS.set(0);
     io.sync_pwm = true;
     io.set_synced_uv(uv);
@@ -5520,15 +5526,33 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
     let stage27 = || -> Vec<(u32, u32, u32)> {
         POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27).map(|l| (l.1, l.2, l.3)).collect())
     };
-    // 1. Start without a raise (`0` or `<= MIN_SAFE_VOLT_UV`) sends all five requests in order, keeps
-    //    `volt_groups_loaded == Some(true)`, and touches no recovery slot when `target_uv == 0`.
+    let start_power = |io: &mut PmuIo<'_, '_>, mask: u32, target_uv: u32| {
+        io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        io.registers.fan_source = 0;
+        POWER_ACCEPTED.set(Some(Some((mask, 1, 9))));
+        let out = start_up_with(io, target_uv);
+        POWER_ACCEPTED.set(None);
+        out
+    };
+    // 0. Default v100_power_balance=0 skips no-raise VOLT RPCs so startup reads, clock admission,
+    //    and later periodic reads stay unblocked even if VOLT would time out.
+    let power_reads = |io: &PmuIo<'_, '_>| io.posts.iter().filter(|p| is_power_read(p)).count();
+    runtime_case(750_000, |io| {
+        watch_an_input(io);
+        io.copy_out_power = vec![(0, 200_000), (3, 40_000)];
+        io.cmd_mode = Some(([0x0e, 0, 0x13, 0], 1, Mode::Silent));
+        let (_, raised, _) = start_power(io, 9, 0);
+        assert!(!raised && volt_cmds(io).is_empty() && stage27().is_empty());
+        assert_eq!((*io.state.volt_groups_loaded.borrow(), power_reads(io)), (None, 3));
+        assert_eq!(startup_gpc_within_power_cap(io, false, 172), 172);
+        for s in [5, 10, 20] { clock::NS.set(s * S); assert_eq!(pmu_power_read(io), Some(200_000)); }
+        assert_eq!(power_reads(io), 6);
+    });
+    // 1. With v100_power_balance=1, a no-raise start sends all five requests in order.
     for target_uv in [0, pmu_volt::MIN_SAFE_VOLT_UV] {
         runtime_case(693_750, |io| {
-            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-            io.registers.fan_source = 0;
-            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-            let (st, raised, live) = start_up_with(io, target_uv);
-            POWER_ACCEPTED.set(None);
+            POWER_BALANCE.set(true);
+            let (st, raised, live) = start_power(io, 1, target_uv);
             assert!(!raised && live.is_none() && !st.start_volt_missed, "{target_uv}");
             assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true), "{target_uv}");
             assert_eq!(volt_cmds(io), VOLT_SEQ, "{target_uv}");
@@ -5536,21 +5560,19 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
             if target_uv == 0 {
                 assert_eq!(io.registers.recovery_reserves, 0);
             }
-            // A PMU halt clears the loaded state.
             assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
             assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false));
         });
     }
-    // 2. Without accepted power groups, no VOLT request goes out on a start without a raise.
+    // 2. Without accepted power groups, no VOLT request goes out even with v100_power_balance=1.
     runtime_case(693_750, |io| {
+        POWER_BALANCE.set(true);
         io.registers.fan_source = 0;
         let _ = start_up_with(io, 0);
         assert_eq!(*io.state.volt_groups_loaded.borrow(), None);
-        assert!(volt_cmds(io).is_empty());
-        assert!(stage27().is_empty());
+        assert!(volt_cmds(io).is_empty() && stage27().is_empty());
     });
-    // 3. Any clean error, private short error, irregular frame, or silence on any of the five
-    //    VOLT posts stops all following ones and leaves volt_groups_loaded = Some(false).
+    // 3. With v100_power_balance=1, any error, short/irregular frame, or silence stops the rest.
     for mode in [Mode::Fw(0x56), Mode::Unclean(2, 0, 1), Mode::Unclean(0, 1, 0), Mode::Silent] {
         for (fault_cmd, nth, expected_sent) in [
             ([0x0e, 0, 0x13, 0], 1, &VOLT_SEQ[..1]),
@@ -5560,25 +5582,32 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
             ([0x0e, 3, 0, 0], 1, &VOLT_SEQ[..5]),
         ] {
             runtime_case(693_750, |io| {
-                io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-                io.registers.fan_source = 0;
+                POWER_BALANCE.set(true);
+                let silent = matches!(mode, Mode::Silent);
+                if silent {
+                    watch_an_input(io);
+                    io.copy_out_power = vec![(0, 200_000), (3, 40_000)];
+                }
                 io.cmd_mode = Some((fault_cmd, nth, mode));
-                POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-                let _ = start_up_with(io, 0);
-                POWER_ACCEPTED.set(None);
+                let _ = start_power(io, 9, 0);
                 assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false), "{mode:?} {fault_cmd:x?} #{nth}");
                 assert_eq!(volt_cmds(io), expected_sent, "{mode:?} {fault_cmd:x?} #{nth}");
                 let logs = stage27();
-                assert_eq!(logs.len(), 1, "{mode:?} {fault_cmd:x?} #{nth}");
-                assert_eq!(logs[0].0, 1);
-                assert_ne!(logs[0].1, 0, "{mode:?} {fault_cmd:x?} #{nth}");
-                assert_ne!(logs[0].2, 0, "{mode:?} {fault_cmd:x?} #{nth}");
+                assert!(logs.len() == 1 && logs[0].0 == 1 && logs[0].1 != 0 && logs[0].2 != 0);
+                if silent {
+                    assert_eq!((power_reads(io), startup_gpc_within_power_cap(io, false, 172)), (0, 74));
+                    let seq = io.posts.last().unwrap().seq;
+                    io.cmd_mode = None;
+                    clock::NS.set(5 * S);
+                    assert_eq!(pmu_power_read(io), None);
+                    io.enqueue_reply(seq);
+                    clock::NS.set(10 * S);
+                    assert_eq!(pmu_power_read(io), Some(200_000));
+                }
             });
         }
     }
-    // 4. Start with a raise sends VOLT groups + LOAD once (even when the raise itself misses),
-    //    does not retry if the raise path's load failed, and preserves retained restore debt on
-    //    a private short reply.
+    // 4. Raise start still loads VOLT groups once with default v100_power_balance=0.
     for (miss_raise, fail_mode, debt) in [
         (false, None, false),
         (true, None, false),
@@ -5586,8 +5615,6 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
         (false, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), true),
     ] {
         runtime_case(693_750, |io| {
-            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-            io.registers.fan_source = 0;
             if miss_raise {
                 io.set_lands = Some((693_750, 160));
             }
@@ -5598,9 +5625,7 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
             if debt {
                 io.registers.retain_gv100_pmu_volt(retained);
             }
-            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-            let (st, _, _) = start_up_with(io, 750_000);
-            POWER_ACCEPTED.set(None);
+            let (st, _, _) = start_power(io, 1, 750_000);
             let loaded = fail_mode.is_none();
             assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(loaded), "{fail_mode:?}");
             assert_eq!(st.pmu_volt_loaded, loaded, "{fail_mode:?}");
@@ -5614,12 +5639,9 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
     }
     // 5. An unclean THERM reply leaves volt_groups_loaded = Some(false) and logs 0x20b on step 1.
     runtime_case(693_750, |io| {
-        io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-        io.registers.fan_source = 0;
+        POWER_BALANCE.set(true);
         io.therm_set_mode = Some((pmu_volt::CLASS_THERM_CHANNEL, Mode::Unclean(2, 0, 1)));
-        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-        let _ = start_up_with(io, 0);
-        POWER_ACCEPTED.set(None);
+        let _ = start_power(io, 1, 0);
         assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false));
         assert_eq!(stage27(), vec![(1, 0x20b, 0)]);
     });

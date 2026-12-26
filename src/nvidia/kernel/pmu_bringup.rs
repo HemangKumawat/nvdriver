@@ -180,6 +180,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_v100_pmu_power() -> bool;
+    fn nv_rs_v100_power_balance() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -9198,12 +9199,15 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
 }
 
 /// Sends the VOLT groups (`0x13`, `0x12`, `0x14`) and `VOLT_LOAD` (`0x0e/0x03`) when the
-/// power groups ran without a startup voltage raise, matching stock (`_nv060701rm`,
-/// `_nv060702rm`) so later `PERF LOAD` has a `VOLT_RAIL` group (PMU `0x204b1`).
+/// power groups ran without a startup voltage raise and `v100_power_balance=1` is enabled
+/// (`_nv060700rm` `0x9d6cc7..0x9d6d61`, `_nv060702rm` `0x9d7259..0x9d727c`), so later
+/// `PERF LOAD` has a `VOLT_RAIL` group (PMU `0x204b1`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
-    if field!(io, volt_groups_loaded).is_some() {
+    // stock divergence SD-219: no-raise startup VOLT groups run only behind v100_power_balance.
+    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
+    if !unsafe { nv_rs_v100_power_balance() } || field!(io, volt_groups_loaded).is_some() {
         return;
     }
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.

@@ -127,6 +127,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
 - **Status**: Open.
 
+### SD-219 — GV100 no-raise startup PMU VOLT groups and `VOLT_LOAD` run only when `v100_power_balance=1`
+
+- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d61`) and issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`) without gating on a startup voltage raise.
+- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off). Starts that raise voltage still load VOLT groups unconditionally.
+- **Why**: Keeps no-raise starts free of optional VOLT RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) until a consumer opts in.
+- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT init failure as fatal to GPU init.
+- **Suspect it when**: With `v100_power_balance=0` and no startup voltage raise, stage 27 step 1 is absent and `volt_groups_loaded` stays `None`.
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.

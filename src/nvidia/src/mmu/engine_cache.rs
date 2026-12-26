@@ -302,7 +302,7 @@ impl<const N: usize> EngineCache<N> {
         Ok(())
     }
     fn erase(&mut self) {
-        self.records.fill(EngineRecord::EMPTY);
+        super::fill_slice(&mut self.records, EngineRecord::EMPTY);
         self.count = 0;
         self.software_source = None;
         self.published_profile = 0;

@@ -187,14 +187,14 @@ impl<B: SystemMemoryBackend, const N: usize> UnpublishedInstance<B, N> {
             self.state
         };
         self.count = count;
-        self.changed.fill(false);
+        super::fill_slice(&mut self.changed, false);
         self.state = State::RecoveryRequired;
         for (i, p) in patches.iter().enumerate() {
             self.changed[i] = true;
             self.manager
                 .write_cpu(h, u64::from(p.offset), &p.data[..p.len as usize])?;
         }
-        self.changed.fill(false);
+        super::fill_slice(&mut self.changed, false);
         self.count = 0;
         self.state = State::Staged;
         Ok(())

@@ -17207,6 +17207,11 @@ fn a_stopped_peer_leaves_the_link_status_but_not_the_ce_caps() {
                 pce2lce: record.pce2lce,
                 grce: record.grce_config,
             });
+            facts.gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+                discovered: 0x3f,
+                enabled: 0x3f,
+                ..Default::default()
+            });
             facts.active_nvlink_mask = 7;
             for (index, remote_gpu_id) in [0x9900, 0x9900, 0x9a00].into_iter().enumerate() {
                 facts.nvlink_links[index] = NvlinkLiveLinkInfo {
@@ -17237,7 +17242,7 @@ fn a_stopped_peer_leaves_the_link_status_but_not_the_ce_caps() {
     let never_linked = link(5);
     assert_eq!(
         (never_linked.0, never_linked.1, never_linked.2),
-        (0, [3, 3], 0)
+        (0, [7, 7], 0)
     );
     assert_eq!((link(0), link(1)), (never_linked, never_linked));
     assert_eq!(link(2), (3, [0, 0], 1, 5, 0x9a));
@@ -17305,7 +17310,7 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
-    assert_eq!(word(&status, 0x00), 0x3f);
+    assert_eq!(word(&status, 0x00), 0);
 }
 
 #[test]
@@ -17333,6 +17338,75 @@ fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
     sub.facts().gv100_nvlink_caps = None;
     assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
     assert!(caps.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn gv100_nvlink_status_writes_only_enabled_link_fields() {
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    let mut unprobed = std::vec![0xa5; crate::gpu::nvlink::STATUS_PARAMS_BYTES_580];
+    assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut unprobed), status::OK.0);
+    assert_eq!((word(&unprobed, 0), word(&unprobed, 8)), (0, 0));
+    assert_eq!(unprobed[0x19], 0xa5);
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps::default());
+    unprobed.fill(0xa5);
+    assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut unprobed), status::OK.0);
+    assert_eq!(
+        (word(&unprobed, 0), word(&unprobed, 8), unprobed[0x19]),
+        (0, 0, 0xa5)
+    );
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 0,
+        bridge_sensable: 3,
+        bridged: 1,
+    });
+    let mut status_reply = std::vec![0; crate::gpu::nvlink::STATUS_PARAMS_BYTES_580];
+    assert_eq!(
+        sub.control(CMD_NVLINK_STATUS, &mut status_reply),
+        status::OK.0
+    );
+    assert_eq!((word(&status_reply, 0), word(&status_reply, 8)), (0, 1));
+
+    sub.facts().gv100_nvlink_caps.as_mut().unwrap().enabled = 3;
+    sub.facts().nvlink_links[0] = crate::gpu::nvlink::NvlinkLiveLinkInfo {
+        active: true,
+        remote_gpu_id: 0xb301,
+        remote_link: 4,
+    };
+    status_reply.fill(0xa5);
+    assert_eq!(
+        sub.control(CMD_NVLINK_STATUS, &mut status_reply),
+        status::OK.0
+    );
+    assert_eq!((word(&status_reply, 0), word(&status_reply, 8)), (3, 1));
+    for (link, (flags, state, sublink, remote)) in [(0x11ca, 3, 0, 4), (0x1180, 0, 7, 0xff)]
+        .into_iter()
+        .enumerate()
+    {
+        let base = 0x20 + 0xd0 * link;
+        let row = &status_reply[base..base + 0xd0];
+        assert_eq!(crate::le::idx::u16(row, 0), flags);
+        assert_eq!(&row[2..6], &[0xa5, 0xa5, 1, 8]);
+        assert_eq!(word(row, 0x08), state);
+        assert_eq!(&row[0x0c..0x12], &[sublink, sublink, 0, 2, 2, 1]);
+        let clocks = [25_781_250, 1_611_328, 156_250, 1_611, 25_781, 25_781];
+        for (field, clock) in clocks.into_iter().enumerate() {
+            assert_eq!(word(row, 0x14 + 4 * field), clock);
+        }
+        assert_eq!(row[0x2c], 1);
+        assert_eq!((word(row, 0x30), word(row, 0x34)), (0, 25_781));
+        assert_eq!(row[0x3a], remote);
+        assert_eq!(&row[0x50..0x60], &[0; 16]);
+        assert_eq!(word(row, 0xc8), 0);
+        if state == 0 {
+            assert_eq!(row[0x39], 0xa5);
+            assert_eq!(&row[0x60..0x78], &[0xa5; 24]);
+            assert_eq!(crate::le::idx::u64(row, 0x78), 0xff);
+        }
+    }
+    assert_eq!(&status_reply[0x20 + 2 * 0xd0..][..0xd0], &[0xa5; 0xd0]);
 }
 
 /// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
@@ -17791,7 +17865,7 @@ fn nvlink_error_counters_are_cleared_as_in_stock() {
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
 /// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
-/// (10de:15f9) and GV100 keep the six-link reply.
+/// (10de:15f9) keep the six-link reply.
 #[test]
 fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     let status_of = |sub: &mut Gp100Subdevice| {
@@ -17809,8 +17883,6 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
         let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
         assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
     }
-    let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
-    assert_eq!(word(&v100, 0), 0x3f);
 }
 
 #[test]
@@ -37448,12 +37520,6 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     let mut other = std::vec![0u8; 13344];
     complete_nvlink_status(&tu104, 0xb300, &mut other);
     assert!(other.iter().all(|&b| b == 0));
-
-    let (st, status) =
-        subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
-    assert_eq!(st, 0);
-    assert_eq!(word(&status, 0x00), 0x3f);
-    assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
 /// 0x240 `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE` on the client object (`cliresCtrlCmdGpuGetSvmSize_IMPL`, 580.178.04

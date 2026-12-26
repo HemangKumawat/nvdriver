@@ -266,16 +266,43 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
 const LINK_INFO_OFFSET_580: usize = 0x20;
 const LINK_INFO_BYTES_580: usize = 0xd0;
 
-/// `localDeviceInfo` (+0x98 of a link record): PCI flag, DBDF from `gpu_id`, PCI id, GPU type.
-fn put_local_device_info(out: &mut [u8], link: usize, gpu_id: u32, pci_dev_id: u32) {
-    let base = link + 0x98;
-    idx::put_u32(out, base, 1); // FLAGS_PCI
+/// A link device record carries the PCI flag, DBDF, PCI ID and GPU type.
+fn put_link_device_info(
+    out: &mut [u8],
+    base: usize,
+    gpu_id: u32,
+    pci_dev_id: u32,
+    flags: Option<u32>,
+) {
+    if let Some(flags) = flags {
+        idx::put_u32(out, base, flags);
+    }
     idx::put_u32(out, base + 0x04, (gpu_id >> 16) & 0xffff);
     idx::put_u16(out, base + 0x08, ((gpu_id >> 8) & 0xff) as u16);
     idx::put_u16(out, base + 0x0a, (gpu_id & 0xff) as u16);
     idx::put_u16(out, base + 0x0c, 0);
     idx::put_u32(out, base + 0x10, pci_dev_id);
     idx::put_u64(out, base + 0x18, 2); // DEVICE_TYPE_GPU
+}
+
+/// Fixed NVHS fields copied from the 580 link control for each enabled GV100 and TU102 link.
+fn put_nvhs_link_fields(out: &mut [u8], link: usize, version: NvlinkVersion) {
+    out[link + 0x04] = 1; // phyType = NVHS
+    out[link + 0x05] = 8; // subLinkWidth
+    let version = u16::from(version as u8);
+    idx::put_u16(out, link + 0x0f, version | (version << 8));
+    out[link + 0x11] = 1; // phyVersion = NVHS 1.0
+    idx::put_u32(out, link + 0x14, 25_781_250); // nvlinkLinkClockKHz
+    idx::put_u32(out, link + 0x18, 1_611_328); // nvlinkCommonClockSpeedKHz (link / 16)
+    idx::put_u32(out, link + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
+    idx::put_u32(out, link + 0x20, 1_611); // nvlinkCommonClockSpeedMhz
+    idx::put_u32(out, link + 0x24, 25_781); // nvlinkLineRateMbps
+    idx::put_u32(out, link + 0x28, 25_781); // nvlinkLinkClockMhz
+    out[link + 0x2c] = 1; // nvlinkRefClkType = NVHS
+    idx::put_u32(out, link + 0x30, 0); // nvlinkLinkDataRateKiBps
+    idx::put_u32(out, link + 0x34, 25_781); // nvlinkRefClkSpeedMhz (requested link clock)
+    zero(&mut out[link + 0x50..link + 0x60]); // lane mask and L1 thresholds
+    idx::put_u32(out, link + 0xc8, 0); // fabric recovery status
 }
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` on TU102 (NVLink 2.2, links 0 and 1), 580 layout:
@@ -303,32 +330,16 @@ pub fn encode_status_tu102(gpu_id: u32, pci_dev_id: u32, out: &mut [u8]) -> NvSt
         let link = LINK_INFO_OFFSET_580 + i * LINK_INFO_BYTES_580;
         // capsTbl (2 bytes): SLI_BRIDGE_SENSABLE; POWER_STATE_L0 | VALID.
         idx::put_u16(out, link, 0x1180);
-        out[link + 0x04] = 1; // phyType = NVHS
-        out[link + 0x05] = 8; // subLinkWidth
+        put_nvhs_link_fields(out, link, NvlinkVersion::V2_2);
         idx::put_u32(out, link + 0x08, 0); // linkState = INIT
-        out[link + 0x0c] = 7; // rxSublinkStatus = OFF
-        out[link + 0x0d] = 7; // txSublinkStatus = OFF
+        out[link + 0x0c] = 7; // rxSublinkStatus = UNKNOWN
+        out[link + 0x0d] = 7; // txSublinkStatus = UNKNOWN
         out[link + 0x0e] = 0; // bLaneReversal
-        out[link + 0x0f] = NvlinkVersion::V2_2 as u8; // nvlinkVersion
-        out[link + 0x10] = NvlinkVersion::V2_2 as u8; // nciVersion (same code)
-        out[link + 0x11] = 1; // phyVersion = NVHS 1.0
-        idx::put_u32(out, link + 0x14, 25_781_250); // nvlinkLinkClockKHz
-        idx::put_u32(out, link + 0x18, 1_611_328); // nvlinkCommonClockSpeedKHz (link / 16)
-        idx::put_u32(out, link + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
-        idx::put_u32(out, link + 0x20, 1_611); // nvlinkCommonClockSpeedMhz
-        idx::put_u32(out, link + 0x24, 25_781); // nvlinkLineRateMbps
-        idx::put_u32(out, link + 0x28, 25_781); // nvlinkLinkClockMhz
-        out[link + 0x2c] = 1; // nvlinkRefClkType = NVHS
-        idx::put_u32(out, link + 0x30, 0); // nvlinkLinkDataRateKiBps
-        idx::put_u32(out, link + 0x34, 25_781); // nvlinkRefClkSpeedMhz (requested link clock)
         out[link + 0x38] = 0; // connected
         out[link + 0x3a] = 0xff; // remoteDeviceLinkNumber = INVALID
         out[link + 0x3b] = i as u8; // localDeviceLinkNumber
-        idx::put_u32(out, link + 0x50, 0); // laneRxdetStatusMask
-        zero(&mut out[link + 0x54..link + 0x60]); // L1 thresholds and units
         idx::put_u64(out, link + 0x60 + 0x18, 0xff); // remote DEVICE_TYPE_NONE
-        put_local_device_info(out, link, gpu_id, pci_dev_id);
-        idx::put_u32(out, link + 0x98 + 0x30, 0); // fabricRecoveryStatusMask
+        put_link_device_info(out, link + 0x98, gpu_id, pci_dev_id, Some(1));
         i += 1;
     }
     NvStatus::OK
@@ -349,7 +360,8 @@ pub fn encode_status_gv100(
     links: &[NvlinkLiveLinkInfo; 6],
     out: &mut [u8],
 ) -> NvStatus {
-    encode_status_gv100_with_pci(local_gpu_id, 0x1db5_10de, links, &[0x1db5_10de; 6], out)
+    const PCI_ID: u32 = 0x1db5_10de;
+    encode_status_gv100_with_pci(local_gpu_id, PCI_ID, links, &[PCI_ID; 6], None, out)
 }
 
 /// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
@@ -361,89 +373,112 @@ pub fn encode_status_gv100_with_pci(
     local_pci_dev_id: u32,
     links: &[NvlinkLiveLinkInfo; 6],
     remote_pci_dev_ids: &[u32; 6],
+    caps: Option<Gv100NvlinkCaps>,
     out: &mut [u8],
 ) -> NvStatus {
-    let st = encode_status(0x3f, out);
+    let st = if let Some(caps) = caps {
+        let mask = caps.enabled;
+        if out.len() < 0x1a {
+            return NvStatus(0x3a);
+        }
+        zero(&mut out[8..24]);
+        idx::put_u32(out, 0, u32::from(mask));
+        out[8] = 1;
+        idx::put_u64(out, 0x10, u64::from(mask));
+        out[0x19] = 0;
+        NvStatus::OK
+    } else {
+        encode_status(0x3f, out)
+    };
     if st != NvStatus::OK {
         return st;
     }
-    let put32 = crate::le::idx::put_u32;
-    let put16 = crate::le::idx::put_u16;
-    let put64 = crate::le::idx::put_u64;
-    let loc_pci = if local_pci_dev_id != 0 {
+    let loc_pci = if local_pci_dev_id != 0 || caps.is_some() {
         local_pci_dev_id
     } else {
         0x1db5_10de
     };
 
     for (idx, info) in links.iter().enumerate() {
+        let bit = 1 << idx;
+        if caps.is_some_and(|caps| caps.enabled & bit == 0) {
+            continue;
+        }
         let base = 0x20 + idx * 0xd0;
         if base + 0xd0 > out.len() {
             break;
         }
-        // +0x00 capsTbl: stock GV100 NVLink 2.0 active caps (`0x110a` with VALID set, #165).
-        put32(
-            out,
-            base,
-            if info.active {
-                0x0000_110a
-            } else {
-                0x0000_0000
-            },
-        );
-        out[base + 0x04] = 1; // phyType = NVHS
-        out[base + 0x05] = 8; // subLinkWidth = 8 lanes (NVLink 2.0)
-                              // +0x08 linkState: 3 = ACTIVE, 0 = INIT
-        put32(out, base + 0x08, if info.active { 3 } else { 0 });
-        // +0x0c rxSublinkStatus, +0x0d txSublinkStatus: 0 = HS, 3 = OFF
-        out[base + 0x0c] = if info.active { 0 } else { 3 };
-        out[base + 0x0d] = if info.active { 0 } else { 3 };
-        out[base + 0x0e] = 0; // bLaneReversal
-        out[base + 0x0f] = 2; // nvlinkVersion = 2.0
-        out[base + 0x10] = 2; // nciVersion = 2.0
-        out[base + 0x11] = 2; // phyVersion = 2.0
+        let connected = info.active;
+        let linked_caps = if connected { 0x0a } else { 0 };
+        if let Some(caps) = caps {
+            idx::put_u16(out, base, 0x1100 | linked_caps | bridge_caps(caps, bit));
+            put_nvhs_link_fields(out, base, NvlinkVersion::V2_0);
+        } else {
+            // The fallback layouts retain their original PHY and version fields.
+            idx::put_u32(out, base, if connected { 0x110a } else { 0 });
+            out[base + 0x04] = 1;
+            out[base + 0x05] = 8;
+            idx::put_u16(out, base + 0x0f, 0x0202);
+            out[base + 0x11] = 2;
+        }
+        idx::put_u32(out, base + 0x08, if connected { 3 } else { 0 });
+        // Untrained links have no DLPL sample (stock divergence SD-235).
+        out[base + 0x0c] = if connected {
+            0
+        } else if caps.is_some() {
+            7
+        } else {
+            3
+        };
+        out[base + 0x0d] = out[base + 0x0c];
+        out[base + 0x0e] = 0;
+        out[base + 0x38] = u8::from(connected);
+        out[base + 0x3b] = idx as u8;
         if info.active {
-            // GV100 NVLink 2.0: 25.781 GB/s line rate, 25.000 GB/s data rate.
-            put32(out, base + 0x14, 25_781_000); // nvlinkLinkClockKHz
-            put32(out, base + 0x18, 156_250); // nvlinkCommonClockSpeedKHz
-            put32(out, base + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
-            put32(out, base + 0x20, 156); // nvlinkCommonClockSpeedMhz
-            put32(out, base + 0x24, 25_781); // nvlinkLineRateMbps
-            put32(out, base + 0x28, 25_781); // nvlinkLinkClockMhz
-            out[base + 0x2c] = 1; // nvlinkRefClkType = NVHS
-            put32(out, base + 0x30, 25_000_000); // nvlinkLinkDataRateKiBps
-            put32(out, base + 0x34, 156); // nvlinkRefClkSpeedMhz
-            out[base + 0x38] = 1; // connected
+            if caps.is_none() {
+                // Retain the existing clock fields in the fallback layouts.
+                idx::put_u32(out, base + 0x14, 25_781_000); // nvlinkLinkClockKHz
+                idx::put_u32(out, base + 0x18, 156_250); // nvlinkCommonClockSpeedKHz
+                idx::put_u32(out, base + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
+                idx::put_u32(out, base + 0x20, 156); // nvlinkCommonClockSpeedMhz
+                idx::put_u32(out, base + 0x24, 25_781); // nvlinkLineRateMbps
+                idx::put_u32(out, base + 0x28, 25_781); // nvlinkLinkClockMhz
+                out[base + 0x2c] = 1; // nvlinkRefClkType = NVHS
+                idx::put_u32(out, base + 0x30, 25_000_000); // nvlinkLinkDataRateKiBps
+                idx::put_u32(out, base + 0x34, 156); // nvlinkRefClkSpeedMhz
+            }
             out[base + 0x39] = 0; // loopProperty = NONE
             out[base + 0x3a] = info.remote_link;
-            out[base + 0x3b] = idx as u8;
 
             // remoteDeviceInfo at +0x60 (NV2080_CTRL_NVLINK_DEVICE_INFO, 0x38 bytes):
             //   +0x00 deviceIdFlags (1 = PCI), +0x04 domain, +0x08 bus, +0x0a device,
             //   +0x0c function, +0x10 pciDeviceId, +0x18 deviceType (2 = GPU)
             let rem_base = base + 0x60;
-            let rem_domain = (info.remote_gpu_id >> 16) & 0xffff;
-            let rem_bus = ((info.remote_gpu_id >> 8) & 0xff) as u16;
-            let rem_dev = (info.remote_gpu_id & 0xff) as u16;
             let rem_pci = if remote_pci_dev_ids[idx] != 0 {
                 remote_pci_dev_ids[idx]
             } else {
                 loc_pci
             };
-            put32(out, rem_base, 1); // FLAGS_PCI
-            put32(out, rem_base + 0x04, rem_domain);
-            put16(out, rem_base + 0x08, rem_bus);
-            put16(out, rem_base + 0x0a, rem_dev);
-            put16(out, rem_base + 0x0c, 0);
-            put32(out, rem_base + 0x10, rem_pci);
-            put64(out, rem_base + 0x18, 2); // DEVICE_TYPE_GPU
+            let flags = if caps.is_some() {
+                idx::u32(out, rem_base)
+            } else {
+                0
+            };
+            put_link_device_info(out, rem_base, info.remote_gpu_id, rem_pci, Some(flags | 1));
         } else {
-            out[base + 0x38] = 0;
-            out[base + 0x3b] = idx as u8;
-            put64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
+            if caps.is_some() {
+                out[base + 0x3a] = 0xff;
+            }
+            idx::put_u64(out, base + 0x78, 0xff); // DEVICE_TYPE_NONE
         }
         // localDeviceInfo at +0x98 (0x60 + 0x38 = 0x98, matching 580.178.04 ABI):
-        put_local_device_info(out, base, local_gpu_id, loc_pci);
+        put_link_device_info(
+            out,
+            base + 0x98,
+            local_gpu_id,
+            loc_pci,
+            (loc_pci != 0).then_some(1),
+        );
     }
     NvStatus::OK
 }

@@ -2542,10 +2542,22 @@ fn resolve_effective_fan_cooler(
 ///
 /// Legacy BAR0 `THERM_PWM` path (Maxwell/Pascal): advertises cooler 0
 /// (`NV2080_CTRL_FAN_COOLER_TYPE_ACTIVE_PWM = 3`) in `super.objMask` and `coolerMask`.
-/// Headless boards (`live_fan_pwm_fxp16 == None`) retain a zero-filled `OK` reply.
+/// Headless boards (`live_fan_pwm_fxp16 == None`) get `OK` and an R580 request without a change.
 #[inline(never)]
 pub fn fan_cooler_get_info(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8]) -> NvStatus {
     fan_cooler_get_info_with_pmu(live_fan_pwm_fxp16, None, None, params)
+}
+
+/// Starts a reply of `0x2080852e` or `0x2080852f`. Stock 580 clears nothing: what it does not write
+/// stays the client's (`only_fields`). The R620 reply is cleared and begins with its version word, also
+/// when it is empty (as in `r620_translate::decode_single_reply`).
+fn start_fan_cooler_reply(params: &mut [u8], is_r620: bool, only_fields: bool) {
+    if is_r620 || !only_fields {
+        zero_slice(params);
+    }
+    if is_r620 {
+        put(params, 0x00, 1);
+    }
 }
 
 /// `0x2080852e` with optional per-activation GV100 cooler identity and PMU status: resolves the
@@ -2572,13 +2584,12 @@ pub fn fan_cooler_get_info_with_pmu(
         return status::INVALID_ARGUMENT;
     };
     let eff_cooler = resolve_effective_fan_cooler(cooler_identity, pmu_status);
-    zero_slice(params);
-    if is_r620 {
-        // R620 super header version word (`r620_translate.rs:803`), set unconditionally on
-        // valid replies (including empty headless and out-of-range-slot replies).
-        put(params, 0x00, 1);
-    }
-    if live_fan_pwm_fxp16.is_none() && eff_cooler.is_none() {
+    // Stock writes nothing without a fan (`_nv057638rm` `0x463800`), and else only the fields below.
+    // What it gives for a fan known by its PWM output only is not established: that stays cleared
+    // (stock divergence SD-232).
+    let pwm_only = eff_cooler.is_none() && live_fan_pwm_fxp16.is_some();
+    start_fan_cooler_reply(params, is_r620, !pwm_only);
+    if eff_cooler.is_none() && !pwm_only {
         return status::OK;
     }
     let (slot, cooler_ty, active_info) = match eff_cooler {
@@ -2587,9 +2598,9 @@ pub fn fan_cooler_get_info_with_pmu(
             if slot >= 16 {
                 return status::OK;
             }
-            (slot, u32::from(eff.host_type), Some(eff.info))
+            (slot, eff.host_type, Some(eff.info))
         }
-        None => (0usize, FAN_COOLER_TYPE_ACTIVE_PWM, None),
+        None => (0usize, FAN_COOLER_TYPE_ACTIVE_PWM as u8, None),
     };
     let (cooler_mask_off, cooler_idx_off, entry_base, body_off) = if is_r620 {
         let base = 0x18 + slot * 88;
@@ -2607,7 +2618,7 @@ pub fn fan_cooler_get_info_with_pmu(
     }
     put(params, 0x04, mask); // super.objMask
     put(params, cooler_mask_off, mask); // coolerMask
-    put(params, entry_base, cooler_ty); // coolers[slot].type
+    params[entry_base] = cooler_ty; // coolers[slot].type, one byte (`_nv018078rm` `0x93f993`)
     if let Some(info) = active_info {
         // Stock `_nv057638rm` (`0x4637b4..0x4637df`): 4-byte group cooler index map.
         crate::le::idx::copy(
@@ -2764,12 +2775,7 @@ pub fn fan_cooler_get_status_with_pmu(
     // Stock writes nothing for a zero `objMask` (`_nv017921rm` `0x940cf5..0x940d00`), and else byte 0
     // (the group type, `_nv017917rm` `0x94093d`) and the cooler's fields. Other bytes stay the client's.
     let only_fields = mask == 0 || eff_cooler.is_some_and(|eff| eff.pmu_status.is_some());
-    if is_r620 || !only_fields {
-        zero_slice(params);
-    }
-    if is_r620 {
-        put(params, 0x00, 1);
-    }
+    start_fan_cooler_reply(params, is_r620, only_fields);
     if mask == 0 {
         return status::OK;
     }
@@ -12015,12 +12021,80 @@ mod tests {
         }
     }
 
+    /// The words are the reply that stock 580.178.04 gave on two Quadro GV100 to a request full of
+    /// 0xa5; without a fan it wrote nothing. For another slot only the masks and the place change.
+    #[test]
+    fn fan_info_writes_only_what_stock_writes() {
+        use crate::gpu::fan_cooler::{LiveFanCoolerIdentity, LiveFanCoolerInfo};
+        let ask = |pwm, identity| {
+            let mut params = [0xa5u8; 528];
+            let done = fan_cooler_get_info_with_pmu(pwm, identity, None, &mut params);
+            (done, params)
+        };
+        let info = LiveFanCoolerInfo {
+            flags: 0x47,
+            tach_rate: 2,
+            tach_supported: true,
+            control_unit: 2,
+            tach_pin: 13,
+            pwm_source: 10,
+            pwm_freq_hz: 27_000,
+            max_fan_events: 0x60,
+            max_fan_min_time_ms: 5_000,
+            ..LiveFanCoolerInfo::DEFAULT
+        };
+        for (ty, slot) in [(2u8, 0u8), (2, 3), (1, 15)] {
+            let mut expected = [0xa5u8; 528];
+            for (at, word) in [
+                (0, 0xa5a5_a5ff),
+                (4, 1 << slot),
+                (8, 1 << slot),
+                (12, u32::MAX),
+            ] {
+                put(&mut expected, at, word);
+            }
+            let row = 0x10 + 32 * usize::from(slot);
+            let fields = [
+                0xa5a5_a500 | u32::from(ty),
+                0x47,
+                0x0d02_0102,
+                0x1000,
+                10,
+                0x6978,
+                0x60,
+                0xa5a5_1388,
+            ];
+            for (at, word) in (row..).step_by(4).zip(fields) {
+                put(&mut expected, at, word);
+            }
+            let identity = LiveFanCoolerIdentity {
+                cooler_slot: slot,
+                cooler_type: ty,
+                info,
+            };
+            for pwm in [Some(0x4ccd), None] {
+                assert_eq!(
+                    ask(pwm, Some(identity)),
+                    (status::OK, expected),
+                    "{ty} {slot}"
+                );
+            }
+        }
+        assert_eq!(ask(None, None), (status::OK, [0xa5; 528]));
+        // A fan known by its PWM output only (Maxwell, Pascal) answers as before.
+        let mut expected = [0u8; 528];
+        for (at, word) in [(4, 1), (8, 1), (0x10, 3)] {
+            put(&mut expected, at, word);
+        }
+        assert_eq!(ask(Some(0x8000), None), (status::OK, expected));
+    }
+
     #[test]
     fn fan_cooler_info_and_status_match_580_and_headless_contract() {
-        // Headless board (None): info returns zero-filled OK, status returns NOT_SUPPORTED.
+        // Headless board (None): info returns OK and writes nothing, status returns NOT_SUPPORTED.
         let mut info = [0xffu8; 528];
         assert_eq!(fan_cooler_get_info(None, &mut info), status::OK);
-        assert!(info.iter().all(|&b| b == 0));
+        assert!(info.iter().all(|&b| b == 0xff));
 
         let mut st = [0u8; 776];
         put(&mut st, 4, 1);
@@ -12109,7 +12183,7 @@ mod tests {
         );
         let mut translated_info = [0u8; 1432];
         for pwm_opt in [Some(0x4ccd), None] {
-            let mut info580 = [0xa5u8; 528];
+            let mut info580 = [0u8; 528];
             assert_eq!(
                 fan_cooler_get_info_with_pmu(pwm_opt, Some(id0), None, &mut info580),
                 status::OK
@@ -12888,7 +12962,8 @@ mod tests {
         }
 
         // Empty GET_INFO replies (both headless and out-of-range slot >= 16) match between
-        // native R620 (`01 00 00 00` header version, zeroed body) and `r620_translate` of R580.
+        // native R620 (`01 00 00 00` header version, zeroed body) and `r620_translate` of R580,
+        // which writes nothing.
         let bad_slot_info_id = crate::gpu::fan_cooler::LiveFanCoolerIdentity {
             cooler_slot: 16,
             ..id0
@@ -12899,7 +12974,9 @@ mod tests {
                 fan_cooler_get_info_with_pmu(pwm_opt, id_opt, None, &mut empty_info580),
                 status::OK
             );
-            assert!(empty_info580.iter().all(|&b| b == 0));
+            assert!(empty_info580.iter().all(|&b| b == 0xa5));
+            // The translation starts from a zeroed R580 request.
+            empty_info580 = [0; 528];
             let mut empty_info620 = [0xa5u8; 1432];
             assert_eq!(
                 fan_cooler_get_info_with_pmu(pwm_opt, id_opt, None, &mut empty_info620),

@@ -2897,9 +2897,9 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
   for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
-- **nvdriver:** answers `0x2080852e` with an empty mask and `0x2080852f` with NOT_SUPPORTED, as stock does for a board
-  without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of
-  other chips here, is not read on GV100.
+- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` with NOT_SUPPORTED,
+  as stock does for a board without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`,
+  which gives the fan speed of other chips here, is not read on GV100.
 - **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
   turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
   from the PMU is not wired yet.
@@ -2907,6 +2907,19 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
 - **Status:** open until the PMU's cooler status is published.
+
+### SD-232: the fan info reply of a Maxwell or Pascal clears the client's buffer
+
+- **Stock:** 580.178.04 never clears the buffer of `0x2080852e`. It writes the fields of the coolers in the ROM, or
+  nothing (`_nv057638rm` `0x463800`), on every chip.
+- **nvdriver:** on a Maxwell or Pascal it knows a fan by its PWM output only. It clears the 528 bytes, then sets the two
+  cooler masks and cooler type 3. Stock's reply can only hold type 1 or 2 (`_nv027003rm` `0x4629da`, `0x4629df`). Byte
+  0, the index bytes and the cooler's fields, which stock writes for a cooler, stay zero.
+- **Why:** what stock's fan object holds on these chips is not established, and zeros are better than guessed fields.
+- **Stock's likely reason:** not applicable: it has read the board's cooler table.
+- **Suspect it when:** a client that does not send zeros gets other bytes than from stock outside the known fields, or
+  any client reads cooler type 3 or zero fields for a Maxwell or Pascal fan.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fan_cooler_get_info_with_pmu`). **Status:** open.
 
 ### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
 

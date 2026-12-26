@@ -143,22 +143,11 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
             if !policy.ready {
                 return Err(NvStatus(0x40));
             }
-            // Explicit copied-buffer transfer avoids LLVM's external GOT
-            // memcpy lowering, which Linux modules cannot relocate safely.
             let mut params = Params([0; 128]);
-            for (i, byte) in params.0.iter_mut().enumerate() {
-                // SAFETY: `bytes.len() == 128` was checked above and `i < 128`, so
-                // `bytes.as_ptr().add(i)` is valid and readable for one `u8`.
-                *byte = unsafe { core::ptr::read_volatile(bytes.as_ptr().add(i)) };
-            }
+            nv_rs_core::le::idx::copy(&mut params.0, bytes);
             let pool = self.pool.as_mut().ok_or(NvStatus(0x40))?;
             let result = pool.allocate(self.root, self.parent, self.object, &mut params, policy);
-            for (destination, source) in bytes.iter_mut().zip(params.0.iter()) {
-                // SAFETY: `destination` is a valid exclusive `&mut u8` inside `bytes`.
-                unsafe {
-                    core::ptr::write_volatile(destination, *source);
-                }
-            }
+            nv_rs_core::le::idx::copy(bytes, &params.0);
             // Retained failed DMA handles remain in the owned pool. close()
             // drains them even if allocation failed before descriptor publish.
             result.map(|_| ()).map_err(|failure| failure.status)

@@ -4852,6 +4852,34 @@ impl<A: RmAlloc> Table<A> {
         self.video_cache_valid = true;
         Ok(())
     }
+
+    fn append_video_pins(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        // A pinned span (a free under a pin, held until a grant releases it) occupies
+        // after the pin itself has retired (R2 LOW-3).
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu && span.pinned,
+            &mut self.scratch,
+        )?;
+        let scratch = &mut self.scratch;
+        if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
+            if bytes == 0 {
+                return true;
+            }
+            scratch.try_push(Extent {
+                base,
+                last: base.saturating_add(bytes - 1),
+            })
+        }) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn collect_occupied_with_pins(
         &mut self,
@@ -4866,18 +4894,6 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        self.append_video_pins(engine, gpu)?;
-        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
-        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
-    }
-
-    fn append_video_pins(
-        &mut self,
-        engine: &dyn super::channel::Engine,
-        gpu: u32,
-    ) -> Result<(), NvStatus> {
-        // A pinned span (a free under a pin, held until a grant releases it) occupies
-        // after the pin itself has retired (R2 LOW-3).
         push_span_extents(
             &self.scrub_spans,
             |span| span.gpu == gpu && span.pinned,
@@ -4895,7 +4911,8 @@ impl<A: RmAlloc> Table<A> {
         }) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        Ok(())
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
     /// Gives the object in `slot` the backing `target`. Both backings are indexed: only the key changes, not the live

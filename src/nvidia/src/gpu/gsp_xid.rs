@@ -443,6 +443,7 @@ impl XidQueue {
     /// for the error. It holds back one RC; the next RC still prints.
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
         if rc.xid == XID_FAST_PATH {
+            self.texted = false;
             return false;
         }
         let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;

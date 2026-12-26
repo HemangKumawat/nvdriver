@@ -1028,15 +1028,17 @@ fn paired_xid_notifications_count_once_and_repeat_errors_count_separately() {
     assert!(q.push_rc_triggered(&rc31));
     assert_eq!((q.total, q.last_xid), (3, 31));
 
-    // 5. XID_FAST_PATH between a texted OS_ERROR_LOG and its paired RC must not clobber dedup.
+    // 5. XID_FAST_PATH is never counted itself and ends a texted OS_ERROR_LOG's wait for its RC
+    //    (matching stock fast_path_rc_ends_the_wait_of_a_texted_log_for_its_rc).
     let mut q = XidQueue::new();
     assert_eq!(
         q.push_os_error_log(&OsErrorLog::parse(&log31).unwrap()),
         LogPush::Queued
     );
     assert!(!q.push_rc_triggered(&fast141));
-    assert!(!q.push_rc_triggered(&rc31));
     assert_eq!((q.total, q.last_xid), (1, 31));
+    assert!(q.push_rc_triggered(&rc31));
+    assert_eq!((q.total, q.last_xid), (2, 31));
 
     // 6. Burst exceeding RING (10) does not double-count paired notifications (both orders).
     let mut q = XidQueue::new();

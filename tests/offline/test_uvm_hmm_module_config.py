@@ -41,7 +41,6 @@ struct module { struct { struct kobject kobj; } mkobj; };
 static struct module fixture_module;
 #define THIS_MODULE (&fixture_module)
 static struct miscdevice nv_rs_uvm_device;
-static struct miscdevice nv_rs_uvm_compat_device;
 #define module_param(name, type, perm)
 #define MODULE_PARM_DESC(name, desc)
 

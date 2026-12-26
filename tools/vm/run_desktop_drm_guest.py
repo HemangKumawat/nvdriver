@@ -236,13 +236,19 @@ else
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_FAIL exit=$smoke_rc
 fi
-# The smoke binary needs just one usable route. Check the other virtual
-# outputs too, after DRM has probed the connector modes.
+# The bare run exercises just one usable route. On multi-head guests
+# require an atomic modeset and vblank on every named output in turn.
 for output in /sys/class/drm/card0-*; do
     [ -f "$output/status" ] || continue
     read -r state < "$output/status" || state=unknown
     read -r mode < "$output/modes" || mode=none
     echo "NV_RS_DESKTOP_OUTPUT ${{output##*/}} $state $mode"
+    if [ {virtual_heads} -gt 1 ]; then
+        name=${{output##*/card0-}}
+        rc=0
+        /desktop-drm-smoke --connector "$name" > /tmp/route.json || rc=$?
+        echo "NV_RS_DESKTOP_ROUTE $name $rc $(cat /tmp/route.json)"
+    fi
 done
 if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
     echo NV_RS_DESKTOP_CLEAN_UNLOAD
@@ -309,6 +315,41 @@ shutdown_guest
     return 0 if report["passed"] else 1
 
 
+def read_connector_probes(lines: list[str], outputs: set[str], errors: list[str]) -> dict:
+    """A named probe exits 3 only when DRM passes and the live NVKMS suite was skipped."""
+    routes = {}
+    displays = set()
+    for line in lines:
+        if not line.startswith("NV_RS_DESKTOP_ROUTE "):
+            continue
+        try:
+            _, name, rc, payload = line.split(maxsplit=3)
+            probe = json.loads(payload)
+        except ValueError:
+            errors.append(f"invalid connector probe: {line}")
+            continue
+        if name in routes:
+            errors.append(f"duplicate connector probe: {name}")
+            continue
+        if not isinstance(probe, dict):
+            errors.append(f"{name}: expected a connector result object")
+            continue
+        routes[name] = probe
+        checks = probe.get("checks")
+        if (rc != "3" or probe.get("nvkms_skipped") is not True or probe.get("passed") is not False
+                or probe.get("connector_name") != name or not isinstance(checks, dict)
+                or checks.get("atomic_modeset_vblank") is not True):
+            errors.append(f"{name}: expected a successful DRM-only probe, exit={rc}")
+        dpy_id = probe.get("dpy_id")
+        if type(dpy_id) is not int or dpy_id <= 0 or dpy_id in displays:
+            errors.append(f"{name}: missing or repeated display ID {dpy_id}")
+        else:
+            displays.add(dpy_id)
+    if {f"card0-{name}" for name in routes} != outputs:
+        errors.append(f"connector probes {sorted(routes)} do not match outputs {sorted(outputs)}")
+    return routes
+
+
 def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
@@ -348,6 +389,8 @@ def read_smoke_result(
                 errors.append(f"{connector}: expected a connected output with modes, got {state} {mode}")
         if len(outputs) != expected_heads:
             errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
+        if expected_heads > 1:
+            result["per_connector_drm"] = read_connector_probes(lines, outputs, errors)
     return result
 
 

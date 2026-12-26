@@ -38,13 +38,42 @@ class DesktopSmokeResultTests(unittest.TestCase):
         self.assertIsNone(read_smoke_result("no result\n", errors))
         self.assertTrue(errors)
 
+    @staticmethod
+    def route(index, rc=3, **changes):
+        name = f"DP-{index}"
+        report = {"passed": False, "nvkms_skipped": True, "connector_name": name, "dpy_id": 1 << (index - 1),
+                  "checks": {"atomic_modeset_vblank": True}}
+        report.update(changes)
+        return f"NV_RS_DESKTOP_ROUTE {name} {rc} {json.dumps(report)}\n"
+
+    def test_each_connected_output_must_pass_its_own_drm_probe(self):
+        result = {"passed": True, "counts": {"crtcs": 2, "encoders": 2, "connectors": 2}}
+        serial = "NV_RS_DESKTOP_JSON " + json.dumps(result) + "\n"
+        serial += "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
+        serial += "NV_RS_DESKTOP_OUTPUT card0-DP-2 connected 1920x1080\n"
+        serial += self.route(1)
+        for last in ("", self.route(1), self.route(3), self.route(2, rc=1), self.route(2, rc=0),
+                     self.route(2, dpy_id=1), self.route(2, dpy_id=True), self.route(2, connector_name="DP-1"),
+                     self.route(2, checks={"atomic_modeset_vblank": False}), self.route(2, nvkms_skipped=False),
+                     self.route(2, passed=True), self.route(2) * 2, "NV_RS_DESKTOP_ROUTE DP-2 3 broken"):
+            with self.subTest(last=last):
+                errors = []
+                read_smoke_result(serial + last, errors, expected_heads=2)
+                self.assertTrue(errors)
+        errors = []
+        last = self.route(2).replace("atomic_mode", "atomic_mo[    1.254000] printk\nde")
+        report = read_smoke_result(serial + last, errors, expected_heads=2)
+        self.assertEqual(errors, [])
+        self.assertEqual(set(report["per_connector_drm"]), {"DP-1", "DP-2"})
+
     def test_every_virtual_connector_must_be_connected_with_a_mode(self):
-        # The C probe modesets only the first usable connector. All three DRM
+        # The bare probe modesets only the first usable connector. All three DRM
         # resource counts still match if another connector is disconnected.
         result = {"passed": True, "counts": {"crtcs": 3, "encoders": 3, "connectors": 3}}
         serial = "NV_RS_DESKTOP_JSON " + json.dumps(result) + "\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-2 connected 1920x1080\n"
+        serial += "".join(self.route(i) for i in range(1, 4))
         for last, valid in (
             ("card0-DP-3 connected 1920x1080", True),
             ("card0-DP-3 con[    1.254000] printk\nnected 1920x1080", True),
@@ -72,6 +101,7 @@ class DesktopSmokeResultTests(unittest.TestCase):
                 errors = []
                 for index in range(1, 4):
                     serial += f"\nNV_RS_DESKTOP_OUTPUT card0-DP-{index} connected 1920x1080"
+                serial += "\n" + "".join(self.route(i) for i in range(1, 4))
                 read_smoke_result(serial, errors, expected_heads=3)
                 self.assertEqual(not errors, valid)
 

@@ -13,13 +13,16 @@
 //! 1063 MHz load [O], which is the same `405 MHz / 32` step.
 use super::chip_arch::BootId;
 
+/// The highest NDIV that is taken for a clock; a word with more was not read correctly.
+pub const MAX_NAFLL_NDIV: u16 = 300;
+
 /// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
 pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
     if (raw_reg >> 20) == 0xbad || raw_reg == u32::MAX {
         return None;
     }
     let ndiv = (raw_reg >> 4) & 0x1ff;
-    if ndiv == 0 || ndiv > 300 {
+    if ndiv == 0 || ndiv > u32::from(MAX_NAFLL_NDIV) {
         return None;
     }
     let boot_id = BootId::decode(boot0, 0);

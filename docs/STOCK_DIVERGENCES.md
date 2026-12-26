@@ -515,8 +515,9 @@ a new entry starts at SD-26.
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
-  lowers the GPC and the rail without it, and the later ticks try the three again. The voltage constants are 750 mV up
-  to 1290 MHz, 837.5 mV at 1425 MHz and 900 mV from 1530 MHz on, with straight lines between, for the request to the PMU
+  lowers the GPC without it, and the later ticks try the three again. The driver's own write of the PWM lowers the rail
+  only when all four are locked and low enough for it. The voltage constants are 750 mV up to 1290 MHz, 837.5 mV at
+  1425 MHz and 900 mV from 1530 MHz on, with straight lines between, for the request to the PMU
   and for the driver's own write of the rail's PWM. They lie above stock: on a Tesla V100-SXM2 32 GB stock had 725 mV at
   1297.5 MHz and 750 mV at 1342.5 MHz (figures from an earlier comment in the code), and the constants give 756.25 and
   781.25 mV. The driver's own write works only on a board that does not lock the PWM. It has not been tested on one.

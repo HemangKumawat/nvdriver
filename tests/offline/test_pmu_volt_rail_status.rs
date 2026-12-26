@@ -59,10 +59,24 @@ struct State {
     fan: RefCell<Option<FanSession>>,
     therm_loaded: RefCell<bool>,
     volt_groups_loaded: RefCell<Option<bool>>,
+    clk_groups_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
     reset_pending: RefCell<bool>,
+}
+
+struct Storage {
+    pointer: core::ptr::NonNull<u8>,
+    _buf: Box<[u8]>,
+}
+
+impl Storage {
+    fn zeroed(bytes: usize) -> Option<Self> {
+        let mut buf = vec![0u8; bytes.max(1)].into_boxed_slice();
+        let pointer = core::ptr::NonNull::new(buf.as_mut_ptr())?;
+        Some(Self { pointer, _buf: buf })
+    }
 }
 
 struct PmuVbios(Vec<u8>);
@@ -72,6 +86,10 @@ impl PmuVbios {
 
     fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
         gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
+    }
+
+    fn clk_tables(&self) -> Option<nv_rs_core::gpu::pmu_clk_groups::ClkTables<'_>> {
+        nv_rs_core::gpu::pmu_clk_groups::ClkTables::parse(&self.0, 0, u32::MAX, 0)
     }
 
     /// One type-1 fan policy names `channel`, which is provider 5 of GPU device 0.
@@ -701,6 +719,7 @@ enum ClaimLoss {
 struct Post {
     seq: u8,
     command: [u8; 4],
+    heap_bytes: u16,
 }
 
 fn is_power_read(post: &Post) -> bool {
@@ -1078,6 +1097,15 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 }
 
+impl RegisterIo for PmuIo<'_, '_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        RegisterIo::read32(&mut self.registers, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        RegisterIo::write32(&mut self.registers, offset, value)
+    }
+}
+
 impl Io for PmuIo<'_, '_> {
     type Timeout = ();
 
@@ -1116,6 +1144,10 @@ impl Io for PmuIo<'_, '_> {
                     self.surface[req + 0x10],
                     self.surface[req + 0x11],
                 ],
+                heap_bytes: u16::from_le_bytes([
+                    self.surface[start as usize + 4],
+                    self.surface[start as usize + 5],
+                ]),
             });
             if self.is_voltage_get(req) {
                 self.voltage_gets += 1;
@@ -5653,7 +5685,7 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
         io.posts.iter().map(|p| p.command).filter(|c| c[0] == 0x0e).collect()
     };
     let stage27 = || -> Vec<(u32, u32, u32)> {
-        POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27).map(|l| (l.1, l.2, l.3)).collect())
+        POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 1).map(|l| (l.1, l.2, l.3)).collect())
     };
     let start_power = |io: &mut PmuIo<'_, '_>, mask: u32, target_uv: u32| {
         io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
@@ -5773,5 +5805,113 @@ fn start_with_power_groups_loads_volt_groups_without_a_raise() {
         let _ = start_power(io, 1, 0);
         assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false));
         assert_eq!(stage27(), vec![(1, 0x20b, 0)]);
+    });
+}
+
+fn setup_clk_balance(io: &mut PmuIo<'_, '_>, cal_enable: u32) {
+    io.state.pmu_vbios.replace(Some(PmuVbios(clocks::rom())));
+    io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    io.registers.fan_source = 0;
+    io.registers.clocks.insert(0x02_162c, cal_enable);
+    for reg in [0x02_164c, 0x02_1650, 0x02_1654, 0x02_1658, 0x02_165c, 0x02_1660, 0x02_1664, 0x02_1668] {
+        io.registers.clocks.insert(reg, 0);
+    }
+}
+
+#[test]
+fn power_balance_sends_clk_groups_one_through_five_in_order() {
+    use nv_rs_core::gpu::pmu_clk_groups::ClkGroup;
+    const CLK_GROUPS: [ClkGroup; 5] = [
+        ClkGroup::Domain,
+        ClkGroup::Prog,
+        ClkGroup::Adc,
+        ClkGroup::Nafll,
+        ClkGroup::VfPoint,
+    ];
+    let clk_posts = |io: &PmuIo<'_, '_>| -> Vec<([u8; 4], u16)> {
+        io.posts
+            .iter()
+            .filter(|p| p.command[0] == 0x0d)
+            .map(|p| (p.command, p.heap_bytes))
+            .collect()
+    };
+    let stage27_clk = || -> Vec<(u32, u32, u32)> {
+        POWER_LOGS.with(|v| {
+            v.borrow()
+                .iter()
+                .filter(|l| l.0 == 27 && l.1 == 2)
+                .map(|l| (l.1, l.2, l.3))
+                .collect()
+        })
+    };
+    // 1. Default off (`v100_power_balance == false`): sends no UNIT_CLK command.
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        POWER_BALANCE.set(false);
+        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+        let _ = start_up_to(io, 0);
+        POWER_ACCEPTED.set(None);
+        assert!(clk_posts(io).is_empty());
+        assert!(!*io.state.clk_groups_loaded.borrow());
+        assert!(stage27_clk().is_empty());
+    });
+    // 2. Enabled: sends classes 1..=5 in order with max(header, entry) scratch, no class 6.
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        POWER_BALANCE.set(true);
+        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+        let _ = start_up_to(io, 0);
+        POWER_ACCEPTED.set(None);
+        POWER_BALANCE.set(false);
+        let want: Vec<_> = CLK_GROUPS
+            .iter()
+            .map(|&g| {
+                let w = g.set_window();
+                let scratch = w.header.max(w.entry);
+                let heap = ((pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD + scratch + 0x17) & !3) as u16;
+                ([0x0d, 0, g as u8, 0], heap)
+            })
+            .collect();
+        assert_eq!(clk_posts(io), want);
+        assert!(*io.state.clk_groups_loaded.borrow());
+        assert_eq!(stage27_clk(), vec![(2, 0, 5)]);
+        assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
+        assert!(!*io.state.clk_groups_loaded.borrow());
+    });
+    // 3. Any clean error, private short error, irregular frame, or silence on classes 1..=5 stops
+    //    all following classes and leaves clk_groups_loaded false.
+    for mode in [Mode::Fw(0x56), Mode::Unclean(2, 0, 1), Mode::Unclean(0, 1, 0), Mode::Silent] {
+        for (idx, group) in CLK_GROUPS.iter().enumerate() {
+            runtime_case(693_750, |io| {
+                setup_clk_balance(io, 2);
+                io.cmd_mode = Some(([0x0d, 0, *group as u8, 0], 1, mode));
+                POWER_BALANCE.set(true);
+                POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+                let _ = start_up_to(io, 0);
+                POWER_ACCEPTED.set(None);
+                POWER_BALANCE.set(false);
+                let sent: Vec<[u8; 4]> = clk_posts(io).into_iter().map(|(c, _)| c).collect();
+                let want: Vec<[u8; 4]> = CLK_GROUPS[..=idx].iter().map(|&g| [0x0d, 0, g as u8, 0]).collect();
+                assert_eq!(sent, want, "{mode:?} at {group:?}");
+                assert!(!*io.state.clk_groups_loaded.borrow(), "{mode:?} at {group:?}");
+                let logs = stage27_clk();
+                assert_eq!(logs.len(), 1);
+                assert_ne!(logs[0].1, 0, "{mode:?} at {group:?}");
+                assert_eq!(logs[0].2, idx as u32);
+            });
+        }
+    }
+    // 4. Disabled ADC calibration fuse stops before sending class 3, 4, or 5.
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 0);
+        POWER_BALANCE.set(true);
+        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+        let _ = start_up_to(io, 0);
+        POWER_ACCEPTED.set(None);
+        POWER_BALANCE.set(false);
+        let sent: Vec<[u8; 4]> = clk_posts(io).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
+        assert!(!*io.state.clk_groups_loaded.borrow());
+        assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
     });
 }

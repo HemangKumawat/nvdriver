@@ -42,6 +42,7 @@ struct Persist {
     pmu_vbios: Option<Box<()>>,
     status_shape: Option<()>,
     volt_groups_loaded: Option<bool>,
+    clk_groups_loaded: bool,
     fan: Option<()>,
 }
 
@@ -122,6 +123,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             pmu_vbios: Some(Box::new(())),
             status_shape: Some(()),
             volt_groups_loaded: Some(true),
+            clk_groups_loaded: true,
             fan: Some(()),
         };
         let mut freed = Vec::new();
@@ -147,6 +149,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
         assert_eq!(state.fan.is_none(), stopped, "fan session: {case}");
         if !detach {
             assert_eq!(state.volt_groups_loaded, None, "volt_groups_loaded: {case}");
+            assert!(!state.clk_groups_loaded, "clk_groups_loaded: {case}");
         }
         assert_eq!(state.space.descriptors_live, expected == Retained, "{case}");
         if expected == Complete {

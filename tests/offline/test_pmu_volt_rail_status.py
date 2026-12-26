@@ -88,6 +88,9 @@ FUNCTIONS = [
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
     "runtime_pmu_volt_load_for_power",
+    "pmu_encode_clk_group",
+    "pmu_send_clk_group",
+    "runtime_pmu_clk_load_groups",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -207,6 +210,7 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
+    assert "(&raw mut (*place).clk_groups_loaded).write(false);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {\n"
                   "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"

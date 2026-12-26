@@ -629,7 +629,7 @@ bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
 
 static bool v100_power_balance = false;
 module_param(v100_power_balance, bool, 0444);
-MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups; default off)");
+MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups, CLK groups 1..5; default off)");
 bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {

@@ -417,7 +417,9 @@ impl<'a> ClkTables<'a> {
                     set::u16(entry, offset + 2, get::u16(bios, 1).unwrap() & 0x3fff);
                 }
             }
-            // The initial zero-fill covers Falcon-unread alignment pads.
+            // Zero-filled here; on captured GV100 starts, stock `_nv052695rm` copies in
+            // `_nv020771rm` (`0x1a87e2..0x1a87f4`) and `_nv020773rm` (`0x1abe43..0x1abe56`)
+            // differ at pad offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f`.
         }
         let mut first = 0;
         for (i, &program) in self.vf_programs.iter().enumerate() {

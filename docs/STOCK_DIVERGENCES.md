@@ -25,6 +25,18 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
+### SD-3265: `PERF_BOOST` is validated but not applied on the CPU-RM path
+
+- **Stock:** 580.178.04 `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` sets a boost for `BOOST_TO_MAX` and clears it
+  for `CLEAR` (`_nv000124rm`).
+- **nvdriver:** checks the command and the duration with stock's statuses and answers OK, without changing any clock
+  or keeping a boost. GSP-RM GPUs take the control in `src/nvidia/kernel/gsp_route.rs` and are not affected.
+- **Why:** this path has no timed clock boost to drive.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a program asks for a boost and the clocks do not rise.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`perf_boost`), comment `stock divergence SD-3265`.
+- **Status:** open.
+
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.

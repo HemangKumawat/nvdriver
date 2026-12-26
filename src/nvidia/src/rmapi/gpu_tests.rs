@@ -40876,3 +40876,75 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     // not run offline: GP100 keeps the refusal
     assert_eq!(ask(GP100, 9), refused);
 }
+
+#[test]
+fn perf_boost_validates_cmd_and_duration_like_stock_580() {
+    use super::channel_tests::RecordingEngine;
+
+    const GP104_P4: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(GP104_P4.0, GP104_P4.1);
+    let mut engine = RecordingEngine::default();
+    let mut run = |flags: u32, duration: u32| -> u32 {
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&flags.to_le_bytes());
+        params[4..8].copy_from_slice(&duration.to_le_bytes());
+        let before = params;
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [client, subdevice],
+            CMD_PERF_BOOST,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params, before, "0x2080200a does not mutate params");
+        st
+    };
+
+    // CLEAR (cmd == 0): accepted even with out-of-range duration because _nv058095rm
+    // branches to _nv000124rm before checking duration.
+    for (flags, duration) in [(0, 0), (0x10, 0), (0x50, 3601), (0xffff_ff00, u32::MAX - 1)] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "CLEAR {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX (cmd == 2): duration in 0..=3600 or INFINITE (u32::MAX) is accepted.
+    for (flags, duration) in [
+        (2, 0),
+        (2, 3600),
+        (2, u32::MAX),
+        (0x12, 60),
+        (0xffff_ff02, 1),
+    ] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "BOOST {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX with duration in 3601..=u32::MAX-1 -> INVALID_ARGUMENT (0x1f).
+    for (flags, duration) in [(2, 3601), (2, u32::MAX - 1), (0x12, 3601)] {
+        assert_eq!(
+            run(flags, duration),
+            status::INVALID_ARGUMENT.0,
+            "bad duration {flags:#x} {duration}"
+        );
+    }
+
+    // Unsupported cmd values (1 = BOOST_1LEVEL_UP, 3) -> INVALID_ARGUMENT (0x1f).
+    for flags in [1, 3, 0x11, 0x13, 0xffff_ff01] {
+        assert_eq!(
+            run(flags, 10),
+            status::INVALID_ARGUMENT.0,
+            "bad cmd {flags:#x}"
+        );
+    }
+
+    // Direct helper short-buffer guard -> INVALID_PARAM_STRUCT (0x3a).
+    assert_eq!(perf_boost(&[0u8; 7]), status::INVALID_PARAM_STRUCT);
+}

@@ -4658,6 +4658,38 @@ fn copy_block(target: &mut [u8], source: &[u8]) {
     }
 }
 
+/// 0x2080200a `NV2080_CTRL_CMD_PERF_BOOST` (`_nv058209rm` -> `_nv042113rm` -> `_nv058095rm`, 8 B).
+///
+/// `_nv042113rm` packs `flags & 0xff` and `duration` into `0x20800a9a` (`_nv058095rm`), which
+/// dispatches on `cmd = flags & 3`:
+/// - `0` (`CLEAR`): stock clears any active boost via `_nv000124rm` before checking `duration`.
+/// - `2` (`BOOST_TO_MAX`): rejects `duration > 3600 && duration != u32::MAX` with
+///   `INVALID_ARGUMENT` (`0x1f`).
+/// - `1` (`BOOST_1LEVEL_UP`) or `3`: returns `INVALID_ARGUMENT` (`0x1f`).
+///
+/// This only validates: it neither sets nor clears a boost here (stock divergence SD-3265).
+/// GSP-RM GPUs take the control in `kernel/gsp_route.rs` instead.
+pub(super) fn perf_boost(params: &[u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let flags = get(params, 0) & 0xff;
+    let duration = get(params, 4);
+    match flags & 0x3 {
+        0 => status::OK,
+        2 => {
+            if duration != crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_INFINITE
+                && duration > crate::gpu::ga10x_gsp::PERF_BOOST_DURATION_MAX
+            {
+                status::INVALID_ARGUMENT
+            } else {
+                status::OK
+            }
+        }
+        _ => status::INVALID_ARGUMENT,
+    }
+}
+
 /// 0x20800195 `NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG` (`_nv057789rm` [D], 260 B: `numConfigs`, then 32
 /// `{type, data}` entries) for a caller whose userspace is release `userspace_major`, on a GPU run by GSP-RM (`gsp_rm`)
 /// or not.
@@ -16471,7 +16503,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            CMD_PERF_BOOST => status::OK,
+            // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
+            CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
                 status::OK

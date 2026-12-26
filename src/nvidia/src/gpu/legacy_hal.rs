@@ -2129,7 +2129,8 @@ pub mod pre_gsp_boot {
         Ok(())
     }
 
-    /// `nvkm_falcon_v1_start`: a Falcon that has the alias register is started through it.
+    /// `nvkm_falcon_v1_start` (Nouveau's `nvkm/falcon/v1.c`, Linux v6.8, MIT): a Falcon that has
+    /// the alias register is started through it.
     pub(in crate::gpu) fn start_falcon(
         io: &mut impl crate::gpu::registers::RegisterIo,
         base: u32,
@@ -2177,8 +2178,8 @@ pub mod pre_gsp_boot {
             .map_err(Gm107FecsError::Register)
     }
 
-    /// Starts GPCCS, then FECS, once both are loaded (MIT nouveau `gf100_gr_init_ctxctl_ext`).
-    /// FECS mailbox 0 turns odd when they are ready.
+    /// Starts GPCCS, then FECS, once both are loaded (`gf100_gr_init_ctxctl_ext` in Nouveau's
+    /// `nvkm/engine/gr/gf100.c`, Linux v6.8, MIT). FECS mailbox 0 turns odd when they are ready.
     pub(in crate::gpu) fn start_loaded_gpccs_fecs(
         io: &mut impl crate::gpu::registers::RegisterIo,
     ) -> Result<(), Gm107FecsError> {

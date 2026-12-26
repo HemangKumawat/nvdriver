@@ -4219,6 +4219,16 @@ impl Sha256State {
     }
 }
 
+/// SHA-256 for the tests of other modules.
+#[cfg(test)]
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let (mut block, mut words, mut hash) = ([0; 64], [0; 64], [0; 32]);
+    let mut state = Sha256State::new();
+    state.update(bytes, &mut block, &mut words);
+    state.finalize(&mut block, &mut words, &mut hash);
+    hash
+}
+
 /// Computes HMAC-SHA256(key[32], msg1 || msg2) matching `_nv018792rm` (`_nv042553rm`..`_nv042551rm`).
 #[inline(never)]
 unsafe fn hmac_sha256_two(key: &[u8; 32], msg1: &[u8], msg2: &[u8], out: &mut [u8; 32]) {

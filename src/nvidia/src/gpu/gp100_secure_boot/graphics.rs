@@ -152,7 +152,8 @@ pub struct ContextSizes {
     pub pm: u32,
 }
 
-/// `gf100_gr_init_ctxctl_ext`: starts GPCCS and FECS and asks FECS for the context sizes.
+/// Starts GPCCS and FECS and asks FECS for the context sizes, like the last part of Nouveau's
+/// `gf100_gr_init_ctxctl_ext` (`nvkm/engine/gr/gf100.c`, Linux v6.8, MIT).
 ///
 /// GM107's start in `legacy_hal` ends the same way but keeps the CPU while it waits, and takes a
 /// fault word for a dead card. FECS may answer with one while it starts, so the waits are own ones.

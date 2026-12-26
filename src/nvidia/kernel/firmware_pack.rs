@@ -31,6 +31,30 @@ pub(crate) struct Requested {
     pub size: usize,
 }
 
+/// Owner of one [`Requested`] file.
+pub(crate) struct FirmwareFile(Requested);
+
+impl FirmwareFile {
+    /// # Safety
+    /// Same requirements as [`request_cstr`].
+    pub(crate) unsafe fn request(pci: *mut c_void, name: *const u8) -> Result<Self, RequestError> {
+        // SAFETY: the caller's contract.
+        unsafe { request_cstr(pci, name) }.map(Self)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the loader keeps the buffer alive and unchanged until the release in `drop`.
+        unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.size) }
+    }
+}
+
+impl Drop for FirmwareFile {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `request_cstr`, and this is its only owner.
+        unsafe { nv_rs_firmware_release(self.0.handle.as_ptr()) };
+    }
+}
+
 /// A failed request holds nothing; any returned handle was released.
 pub(crate) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;
 
@@ -93,11 +117,17 @@ pub enum Error {
     Format(firmware_pack::Error),
 }
 
-pub struct LoadedPack {
-    handle: NonNull<c_void>,
-    data: NonNull<u8>,
-    size: usize,
+impl Error {
+    /// The errno of the request, -22 for a file that is no container.
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Request(error) => error,
+            Self::Format(_) => -22,
+        }
+    }
 }
+
+pub struct LoadedPack(FirmwareFile);
 
 impl LoadedPack {
     /// Load and validate a named packed firmware container for this PCI function.
@@ -105,12 +135,12 @@ impl LoadedPack {
     /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
     /// and the caller is in sleepable process context without spinlocks held.
     pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
-        let Requested { handle, data, size } =
-            unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
-        let loaded = Self { handle, data, size };
+        // SAFETY: the caller's contract, which is the one of `request_cstr`.
+        let file = unsafe { FirmwareFile::request(pci, path_cstr.as_ptr()) }
+            .map_err(|e| Error::Request(e.errno()))?;
         // Validate once here; `pack` relies on it.
-        Pack::parse(loaded.bytes()).map_err(Error::Format)?;
-        Ok(loaded)
+        Pack::parse(file.bytes()).map_err(Error::Format)?;
+        Ok(Self(file))
     }
 
     /// Load and validate the GV100 container for this PCI function.
@@ -148,22 +178,11 @@ impl LoadedPack {
         unsafe { Self::request_named(pci, GP104_RUNTIME) }
     }
 
-    fn bytes(&self) -> &[u8] {
-        // The loader keeps the buffer alive and unchanged until release.
-        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
-    }
-
     pub fn size(&self) -> usize {
-        self.size
+        self.0.bytes().len()
     }
 
     pub fn pack(&self) -> Result<Pack<'_>, Error> {
-        Pack::parse(self.bytes()).map_err(Error::Format)
-    }
-}
-
-impl Drop for LoadedPack {
-    fn drop(&mut self) {
-        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+        Pack::parse(self.0.bytes()).map_err(Error::Format)
     }
 }

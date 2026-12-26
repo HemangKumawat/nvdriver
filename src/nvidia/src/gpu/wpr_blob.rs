@@ -513,13 +513,15 @@ const GP104_ALTERNATE: Records = Records {
     ..GP104_RECORDS
 };
 
+/// The netlist of a GP100, with the register lists that PGRAPH and the golden context need.
+pub const GP100_NETLIST: u32 = 0x114_7e20;
 // GP100: the addresses of `GP100_WPR_DIRECT` in the P100 diagnostic patch of PR #382
 // (docs/pascal-validation-2026-12-03/p100-runtime-diagnostic.patch). The patch lists them without
 // their roles. The roles here follow the order of the GV100 and GP104 records, and the composer
 // checks them: a signature names its Falcon, and sizes and layouts must fit. The patch also lists
 // NVDEC and SEC2 records. `gp100.fw` carries those too, but this image has no such client.
 const GP100_RECORDS: Records = Records {
-    netlist: 0x1147e20,
+    netlist: GP100_NETLIST,
     fecs: FalconRecords {
         image: 0x11492f0,
         layout: 0x11493f8,
@@ -537,6 +539,28 @@ const GP100_RECORDS: Records = Records {
         signature: 0x114b108,
     },
     sec2: None,
+};
+/// Every record the GP100 image is made of.
+pub const GP100_IMAGE_RECORDS: [u32; 10] = {
+    let Records {
+        netlist,
+        fecs,
+        gpccs,
+        pmu,
+        ..
+    } = GP100_RECORDS;
+    [
+        netlist,
+        fecs.image,
+        fecs.layout,
+        fecs.signature,
+        gpccs.image,
+        gpccs.layout,
+        gpccs.signature,
+        pmu.image,
+        pmu.layout,
+        pmu.signature,
+    ]
 };
 
 impl Firmware {
@@ -1078,22 +1102,28 @@ const GP100_GRAPHICS: Policy = Policy {
 
 /// Scratch bytes `compose_gp100_into` needs for this container.
 pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
-    let Records {
-        netlist,
-        fecs,
-        gpccs,
-        pmu,
-        ..
-    } = &GP100_RECORDS;
-    let complete = [fecs, gpccs, pmu]
+    let complete = GP100_IMAGE_RECORDS
         .iter()
-        .flat_map(|client| [client.image, client.layout, client.signature])
-        .chain([*netlist])
-        .all(|descriptor| pack.descriptor(descriptor).is_some());
+        .all(|&descriptor| pack.descriptor(descriptor).is_some());
     if !complete {
         return Err(Error::Unsupported(Unsupported::Gp100GraphicsRecords));
     }
     scratch_bytes(pack, &GP100_RECORDS)
+}
+
+/// Whether `compose_gp100_into` can use the GP100 records that are stored unpacked: the layouts of
+/// FECS and GPCCS and the three signatures. The container's checksums cover the bytes of a record,
+/// not its header and not whose bytes they are.
+pub fn check_gp100_stored_records(pack: &Pack<'_>) -> Result<(), Error> {
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    stored(pack, fecs.layout, 24)?;
+    stored(pack, gpccs.layout, 24)?;
+    signature(pack, fecs.signature, FALCON_FECS)?;
+    signature(pack, gpccs.signature, FALCON_GPCCS)?;
+    signature(pack, pmu.signature, FALCON_PMU)?;
+    Ok(())
 }
 
 /// The PMU layout, refused unless the boot loader and the application lie in the image, code and

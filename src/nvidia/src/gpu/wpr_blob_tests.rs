@@ -1426,6 +1426,32 @@ fn gp100_pack_of_an_older_extractor_is_named() {
 }
 
 #[test]
+fn gp100_stored_records_can_be_checked_without_making_the_image() {
+    let check = |rows: &[Gp100Row]| {
+        let bytes = gp100_pack(rows);
+        check_gp100_stored_records(&Pack::parse(&bytes).unwrap())
+    };
+    assert_eq!(check(&gp100_rows()), Ok(()));
+    let Records {
+        fecs, gpccs, pmu, ..
+    } = &GP100_RECORDS;
+    for descriptor in [
+        fecs.layout,
+        gpccs.layout,
+        fecs.signature,
+        gpccs.signature,
+        pmu.signature,
+    ] {
+        let refused = Err(Error::RecordSize(descriptor));
+        assert_eq!(check(&gp100_with(descriptor, vec![0; 28])), refused);
+    }
+    // Every record has the right size here, but two Falcons have each other's signature.
+    let swapped = synthetic_signature(FALCON_GPCCS, Some(2)).to_vec();
+    let refused = Err(Error::RecordSize(fecs.signature));
+    assert_eq!(check(&gp100_with(fecs.signature, swapped)), refused);
+}
+
+#[test]
 fn gp100_pmu_layout_must_fit_the_image_and_the_falcon() {
     const IMAGE: u32 = 0x800;
     let imem = imem_bytes(GP100_HWCFG);

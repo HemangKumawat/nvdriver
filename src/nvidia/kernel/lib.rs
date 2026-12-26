@@ -66,6 +66,8 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_signed_gr;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

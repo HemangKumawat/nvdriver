@@ -36,9 +36,41 @@ static const uint8_t *fixture_firmware_data;
 static size_t fixture_firmware_size;
 void fixture_firmware_set(const uint8_t *data, size_t size)
 { fixture_firmware_data = data; fixture_firmware_size = size; }
+/* Files by name come before the one blob that stands for every name. */
+#define NV_RS_TEST_FILES 3u
+static struct { const char *name; const uint8_t *data; size_t size; } fixture_firmware_files[NV_RS_TEST_FILES];
+static u32 fixture_firmware_open;
+void fixture_firmware_file_set(u32 slot, const char *name, const uint8_t *data, size_t size)
+{
+    if (slot >= NV_RS_TEST_FILES)
+        abort();
+    fixture_firmware_files[slot].name = name;
+    fixture_firmware_files[slot].data = data;
+    fixture_firmware_files[slot].size = size;
+}
+/* Requests that were not released yet. */
+u32 fixture_firmware_held(void) { return fixture_firmware_open; }
 int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
-{ (void)pci; (void)name; if (!fixture_firmware_data) return -2; *data = fixture_firmware_data; *size = fixture_firmware_size; *handle = (void *)fixture_firmware_data; return 0; }
-void nv_rs_firmware_release(void *handle) { (void)handle; }
+{
+    const uint8_t *found = fixture_firmware_data;
+    size_t bytes = fixture_firmware_size;
+
+    (void)pci;
+    for (u32 i = 0; i < NV_RS_TEST_FILES; ++i) {
+        if (fixture_firmware_files[i].name && !strcmp(fixture_firmware_files[i].name, (const char *)name)) {
+            found = fixture_firmware_files[i].data;
+            bytes = fixture_firmware_files[i].size;
+        }
+    }
+    if (!found)
+        return -2;
+    ++fixture_firmware_open;
+    *data = found;
+    *size = bytes;
+    *handle = (void *)found;
+    return 0;
+}
+void nv_rs_firmware_release(void *handle) { (void)handle; --fixture_firmware_open; }
 int nv_rs_registry_close(void *context) { (void)context; return 0; }
 bool nv_rs_hardware_inventory(void) { return false; }
 void fixture_gpu_owner_destroy(void *owner) { (void)owner; }
@@ -1730,6 +1762,9 @@ static bool fixture_gp100_cold_post;
 void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
 bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
+static bool fixture_gp100_signed_gr;
+void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
+bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }
@@ -1740,7 +1775,23 @@ u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
-void nv_rs_legacy_fw_log(void *, const uint8_t *, int) {}
+static char fixture_legacy_fw_log[512];
+/* The log lines since the last call, one after the other, cut at the end. */
+const char *fixture_legacy_fw_log_take(void)
+{
+    static char taken[sizeof(fixture_legacy_fw_log)];
+
+    memcpy(taken, fixture_legacy_fw_log, sizeof(taken));
+    fixture_legacy_fw_log[0] = 0;
+    return taken;
+}
+void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
+{
+    size_t used = strlen(fixture_legacy_fw_log);
+
+    snprintf(fixture_legacy_fw_log + used, sizeof(fixture_legacy_fw_log) - used, "%s: %d\n",
+             (const char *)what, err);
+}
 void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
 /* Only a start that activates its engines gets to these, and no kernel-unit test does. */
 void *nv_rs_pci_pdev(void *) { abort(); }

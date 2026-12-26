@@ -103,7 +103,8 @@ pub struct LiveFanCoolerInfo {
     pub pwm_scale_slope: u16,
     /// PWM scaling offset in `SFXP4_12` (`0xa2(%r12)` in `_nv027027rm`).
     pub pwm_scale_offset: u16,
-    /// `RM_PMU_PMGR_PWM_SOURCE_*` (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` = `SCI_FAN`).
+    /// Logical GPIO function for PWM (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` for `GPIO_FUNC_FAN`;
+    /// `_nv027035rm` resolves it to `RM_PMU_PMGR_PWM_SOURCE_*` at `+0xb2` for the PMU SET row).
     pub pwm_source: u32,
     /// Hardware PWM frequency in Hz (`0xa8(%r12)` in `_nv027027rm`, e.g. `27_000`).
     pub pwm_freq_hz: u32,

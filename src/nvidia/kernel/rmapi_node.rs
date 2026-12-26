@@ -131,6 +131,10 @@ unsafe extern "C" {
     /// The id that the mock of `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c` returns on this thread.
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_clock_advance(ns: u64);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn fixture_clock_stop_host_time(stop: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -1055,19 +1059,24 @@ use live_fan::{activate_live_fan_slot_locked, clear_live_fan_slot, sync_live_fan
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) mod live_fan {
     use super::{nv_rs_live_fan_lock_acquire, nv_rs_live_fan_lock_release, GpuFacts, Node};
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use crate::clock::LinuxClock;
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use nv_rs_core::gpu::{
         fan_cooler::{LiveFanCoolerIdentity, LivePmuFanStatus},
         telemetry_validity::{find_gpu_slot, find_or_claim_gpu_slot, GpuSlotKey},
     };
 
     const LIVE_FAN_SLOT_COUNT: usize = 32;
+    /// For this long clients see an answer of the PMU, as in hwmon (`NV_RS_HWMON_MIRROR_MAX_AGE_MS`).
+    const LIVE_FAN_MAX_AGE_NS: u64 = 2_000_000_000;
 
     struct LiveFanSlot {
         generation: u32,
         identity: Option<LiveFanCoolerIdentity>,
         pwm_fxp16: Option<u32>,
         status: Option<LivePmuFanStatus>,
+        /// When `pwm_fxp16` and `status` are too old, `u64::MAX` without them.
+        expires_ns: u64,
         info_pending: bool,
         status_pending: bool,
     }
@@ -1079,12 +1088,24 @@ pub(crate) mod live_fan {
                 identity: None,
                 pwm_fxp16: None,
                 status: None,
+                expires_ns: u64::MAX,
                 info_pending: false,
                 status_pending: false,
             }
         }
 
-        fn sync(&mut self, facts: &mut GpuFacts) {
+        fn set_status(&mut self, pwm_fxp16: Option<u32>, status: Option<LivePmuFanStatus>, expires_ns: u64) {
+            self.pwm_fxp16 = pwm_fxp16;
+            self.status = status;
+            self.expires_ns = expires_ns;
+            self.status_pending = true;
+        }
+
+        fn sync(&mut self, facts: &mut GpuFacts, now_ns: u64) {
+            // Nobody has answered the worker since then, or it did not ask.
+            if now_ns >= self.expires_ns {
+                self.set_status(None, None, u64::MAX);
+            }
             if self.generation != facts.live_fan_gen {
                 return;
             }
@@ -1113,6 +1134,8 @@ pub(crate) mod live_fan {
         [const { GpuSlotKey::empty() }; LIVE_FAN_SLOT_COUNT];
     static NEXT_LIVE_FAN_GEN: AtomicU32 = AtomicU32::new(1);
     static LIVE_FAN_DIRTY: AtomicBool = AtomicBool::new(false);
+    /// The first `expires_ns` of all slots. Only [`sync_live_fan_state`] uses it, under the node mutex.
+    static LIVE_FAN_NEXT_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
     /// Leaf guard. The node mutex, when needed, is already held by the caller.
     struct LiveFanLockGuard(core::marker::PhantomData<*mut ()>);
@@ -1219,30 +1242,36 @@ pub(crate) mod live_fan {
         pwm_fxp16: Option<u32>,
         status: Option<LivePmuFanStatus>,
     ) -> bool {
+        let expires_ns = LinuxClock.monotonic_ns().saturating_add(LIVE_FAN_MAX_AGE_NS);
         let mut guard = LiveFanLockGuard::acquire();
         let Some(slot) = guard.publication_slot(gpu_id, generation) else {
             return false;
         };
-        slot.pwm_fxp16 = pwm_fxp16;
-        slot.status = status;
-        slot.status_pending = true;
+        slot.set_status(pwm_fxp16, status, expires_ns);
         true
     }
 
-    /// Applies pending data under the node mutex. The node mutex also serializes key changes.
+    /// Applies pending data and drops answers that are too old, under the node mutex. The node mutex also serializes key changes.
     #[inline(never)]
     pub(super) fn sync_live_fan_state(node: &mut Node) {
-        if !LIVE_FAN_DIRTY.swap(false, Ordering::AcqRel) {
+        let now_ns = LinuxClock.monotonic_ns();
+        let dirty = LIVE_FAN_DIRTY.swap(false, Ordering::AcqRel);
+        if !dirty && now_ns < LIVE_FAN_NEXT_EXPIRY_NS.load(Ordering::Relaxed) {
             return;
         }
+        let mut next_ns = u64::MAX;
         for (index, key) in LIVE_FAN_KEYS.iter().enumerate() {
             let gpu_id = key.load();
             if gpu_id != u32::MAX
                 && let Some(facts) = node.gpus.facts_mut(gpu_id)
             {
-                LiveFanLockGuard::acquire().slot_mut(index).sync(facts);
+                let mut guard = LiveFanLockGuard::acquire();
+                let slot = guard.slot_mut(index);
+                slot.sync(facts, now_ns);
+                next_ns = next_ns.min(slot.expires_ns);
             }
         }
+        LIVE_FAN_NEXT_EXPIRY_NS.store(next_ns, Ordering::Relaxed);
     }
 
     #[cfg(all(test, feature = "host"))]
@@ -1357,6 +1386,25 @@ pub(crate) mod live_fan {
             sync_live_fan_state(node);
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
             assert_eq!(facts.live_fan_pmu_status, Some(status));
+            // The answer ages out by itself, and the cooler stays. The next answer is there at once.
+            // SAFETY: the fixture's clock, in a serial test.
+            unsafe { super::super::fixture_clock_stop_host_time(true) };
+            assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
+            for (wait_ns, seen) in [(LIVE_FAN_MAX_AGE_NS - 1, true), (1, false), (0, false)] {
+                // SAFETY: as above.
+                unsafe { super::super::fixture_clock_advance(wait_ns) };
+                sync_live_fan_state(node);
+                let facts = node.gpus.facts(gpu_id).unwrap();
+                assert_eq!(facts.live_fan_pmu_status, sample.filter(|_| seen));
+                assert_eq!(facts.live_fan_pwm_fxp16, pwm.filter(|_| seen));
+                assert_eq!(facts.live_fan_cooler_identity, Some(identity));
+            }
+            assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
+            sync_live_fan_state(node);
+            // SAFETY: as above.
+            unsafe { super::super::fixture_clock_stop_host_time(false) };
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(facts.live_fan_pmu_status, sample);
             clear_live_fan_slot(Some(facts), gpu_id);
             assert_eq!(facts.live_fan_gen, 0);
             assert_eq!(facts.live_fan_cooler_identity, None);
@@ -12642,7 +12690,6 @@ mod scrub_wait_tests {
 
     unsafe extern "C" {
         fn fixture_gtt_evict(on: bool);
-        fn fixture_clock_advance(ns: u64);
         fn nv_rs_test_set_current_task(active: bool, tgid: u32, start: u64, uid: u32, nice: i32, desktop: bool);
     }
 

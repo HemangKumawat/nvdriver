@@ -2948,10 +2948,11 @@ a new entry starts at SD-26.
   control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
   after the clock is set and the readings are published: a query without an answer holds the worker once, for the
   default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
-  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. While
-  any PMU request that timed out has no answer, also one for the voltage or the power, queries are refused with 0x63:
-  they would fill the queue in about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after
-  the fan close, or to a board without a fan session.
+  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. After
+  2 s without a new answer the last one is dropped, in hwmon and in the RM node. While any PMU request that timed out
+  has no answer, also one for the voltage or the power, queries are refused with 0x63: they would fill the queue in
+  about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after the fan close, or to a board
+  without a fan session.
 - **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
   status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
   (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan

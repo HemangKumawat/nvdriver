@@ -1281,6 +1281,109 @@ fn fan_cooler_status_row_needs_the_type_that_was_set() {
 }
 
 #[test]
+fn fan_cooler_report_joins_the_rom_with_the_pmu_answer() {
+    use crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu;
+    let (rom, [_, _, policy]) = fan_cooler_set_row_rom();
+    let words = Gv100FanCoolerWords {
+        source: SCI_FAN_ON,
+        events: 0x60,
+    };
+    let read = |edits: &[(usize, u8)], slot| {
+        let mut rom = rom.clone();
+        for &(at, value) in edits {
+            rom[at] = value;
+        }
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        vbios.gv100_fan_cooler_report(slot, words)
+    };
+    let report = read(&[], 2).unwrap();
+    let info = LiveFanCoolerInfo {
+        cooler_idx: [0xff; 4],
+        flags: 0x47,
+        tach_rate: 3,
+        tach_supported: true,
+        control_unit: 2,
+        tach_pin: 21,
+        pwm_scale_slope: 0x1000,
+        pwm_scale_offset: 0,
+        pwm_source: 10,
+        pwm_freq_hz: 25_000,
+        max_fan_events: 0x60,
+        max_fan_min_time_ms: 3000,
+    };
+    let identity = LiveFanCoolerIdentity {
+        cooler_slot: 2,
+        cooler_type: 2,
+        info,
+    };
+    assert_eq!(report.identity, identity);
+    // Stock INFO reports the logical GPIO function (+0xa4, 0x0a -> 11), while the SET row
+    // carries the resolved hardware PWM source (+0xb2 -> SET +0x30, SCI_FAN = 10).
+    let mut remapped_rom = rom.clone();
+    (
+        remapped_rom[FAN_COOLER_ROW + 10],
+        remapped_rom[FAN_GPIO + 12],
+    ) = (0x0a, 0x0a);
+    let remapped_vbios = Vbios::new(&remapped_rom, 0, 0x900, 0).unwrap();
+    let mut set_row = [0u8; GV100_FAN_COOLER_SET_ROW_BYTES];
+    let mut set_words = words;
+    assert_eq!(
+        remapped_vbios.write_gv100_fan_cooler_set_row(2, &mut set_words, &mut set_row),
+        Some(())
+    );
+    assert_eq!(le::idx::u32(&set_row, 0x30), 10);
+    assert_eq!(
+        remapped_vbios
+            .gv100_fan_cooler_report(2, words)
+            .unwrap()
+            .identity
+            .info
+            .pwm_source,
+        11
+    );
+
+    // The unit follows the policy that names this cooler.
+    let unit = |at, value| read(&[(at, value)], 2).unwrap().identity.info.control_unit;
+    assert_eq!(unit(policy + 1, 0b110), 1);
+    assert_eq!(unit(policy + 2, 1), 0, "policy on another cooler");
+    assert_eq!(unit(policy, 0), 0, "no policy");
+    for (edits, slot, what) in [
+        (&[][..], 1, "empty slot"),
+        (&[][..], 32, "slot 32"),
+        (&[(FAN_COOLER_ROW + 5, 0)][..], 2, "row that is not sent"),
+    ] {
+        assert_eq!(read(edits, slot), None, "{what}");
+    }
+
+    let row = Gv100FanCoolerStatus {
+        rpm: 1000,
+        pwm_current: 0x4000,
+        pwm_requested: 0x5000,
+        max_fan: true,
+        pwm_actual: 0x6000,
+        rpm_target: 3000,
+        rpm_last: 990,
+    };
+    let status = report.status(&row);
+    // The duty bounds count only for control unit 1, so the answer below does not show them.
+    let bounds = (status.pwm_min_fxp16, status.pwm_max_fxp16);
+    assert_eq!(bounds, (0x199a, 0xe666));
+    let mut reply = [0u8; 776];
+    le::idx::put_u32(&mut reply, 4, 1 << 2);
+    let pwm = Some(row.pwm_current);
+    let done = fan_cooler_get_status_with_pmu(pwm, Some(identity), Some(status), &mut reply);
+    assert_eq!(done, NvStatus::OK);
+    let words: Vec<u32> = (0..12)
+        .map(|at| le::idx::u32(&reply, 8 + 2 * 48 + 4 * at))
+        .collect();
+    // Types, speed; minimum 2976, maximum, current and target level over 4000 rpm; the rest raw.
+    let expected = [
+        0x0202, 1000, 0xbe77, 0x10000, 0x4000, 0xc000, 0x4000, 0x5000, 1, 0x6000, 3000, 990,
+    ];
+    assert_eq!(words, expected);
+}
+
+#[test]
 fn fan_table_summary_is_passive_only_for_tables_it_can_read() {
     use crate::gpu::fan_cooler::{
         verified_summary,

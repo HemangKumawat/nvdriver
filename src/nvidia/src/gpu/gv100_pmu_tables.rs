@@ -18,8 +18,10 @@
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
 
+use super::dcb_gpio::dcb_gpio_func_to_logical;
 use super::fan_cooler::{
-    VbiosFanTableEvidence, VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
+    LiveFanCoolerIdentity, LiveFanCoolerInfo, LivePmuFanStatus, VbiosFanTableEvidence,
+    VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
 };
 use super::pmu_volt::Gv100ThermDeviceClass;
 use super::pmu_volt::{
@@ -526,6 +528,51 @@ impl<'a> Vbios<'a> {
         )
     }
 
+    /// What the fan controls report about the cooler in `slot` beside the PMU's answers.
+    /// `None` where the SET encoder refuses the row, so call it with the same words.
+    ///
+    /// `_nv013029rm` (`0x2b4299..0x2b4389`) reads the ROM fields and `_nv027034rm`
+    /// (`0x464bc7`) finds the tach pin. The control unit comes from the policy that names the
+    /// cooler (`_nv013308rm` `0x46a58e`): 1 with its PWM flag, else 2 (`_nv027081rm`
+    /// `0x469e8b`). It stays 0 without a policy (`_nv027013rm` `0x4651f7`).
+    pub fn gv100_fan_cooler_report(
+        &self,
+        slot: u8,
+        mut words: Gv100FanCoolerWords,
+    ) -> Option<Gv100FanCoolerReport> {
+        let mut set = [0; GV100_FAN_COOLER_SET_ROW_BYTES];
+        self.write_gv100_fan_cooler_set_row(slot, &mut words, &mut set)?;
+        let row = self.fan_cooler_rows()??.at(usize::from(slot))?;
+        let policy = self.gv100_fan_policy_candidates().and_then(|policies| {
+            let mut policies = (0..u32::BITS as u8).filter_map(|at| policies.candidate_at(at));
+            policies.find(|policy| policy.cooler_slot == slot)
+        });
+        Some(Gv100FanCoolerReport {
+            identity: LiveFanCoolerIdentity {
+                cooler_slot: slot,
+                cooler_type: set[0],
+                info: LiveFanCoolerInfo {
+                    // The index map of a table with a 4-byte header (`0x2b4500`).
+                    cooler_idx: [0xff; 4],
+                    // Stock keeps the tach's logical GPIO function here (`0x2b42c5`).
+                    flags: dcb_gpio_func_to_logical(row[4])?.into(),
+                    tach_rate: set[0x07],
+                    tach_supported: set[0x06] != 0,
+                    control_unit: policy.map_or(0, |policy| if policy.use_pwm { 1 } else { 2 }),
+                    tach_pin: set[0x08],
+                    pwm_scale_slope: le::idx::u16(row, 6),
+                    pwm_scale_offset: le::idx::u16(row, 8),
+                    pwm_source: dcb_gpio_func_to_logical(row[10])?.into(),
+                    pwm_freq_hz: le::idx::u32(row, 10) >> 8,
+                    max_fan_events: le::idx::u32(&set, 0x20),
+                    max_fan_min_time_ms: le::idx::u16(row, 20),
+                },
+            },
+            rpm: [0x0c, 0x10].map(|at| le::idx::u32(&set, at)),
+            pwm: [0x14, 0x18].map(|at| le::idx::u32(&set, at)),
+        })
+    }
+
     /// Encodes the class-0x16 type-2 row for the 26-byte v1 ROM layout, in the
     /// state stock sends before any simulation is set. `io` supplies the PWM
     /// source (`0x118f10`) and the `MAXFAN` event mask (`0x204b0`), so call it
@@ -665,7 +712,7 @@ impl<'a> Vbios<'a> {
             // Every row counts, also one with the skip flag, which stock
             // does not register (_nv059910rm 0x2b6e40).
             let pins = self.dcb_gpio_rows(self.pmgr_dcb()?)?;
-            let logical = |pin: &[u8]| super::dcb_gpio::dcb_gpio_func_to_logical(pin[1]);
+            let logical = |pin: &[u8]| dcb_gpio_func_to_logical(pin[1]);
             if pins.iter().any(|pin| logical(pin) == Some(FAN_PWM)) {
                 return None;
             }
@@ -861,6 +908,42 @@ impl Gv100FanCoolerStatus {
             rpm_target: le::idx::u32(row, 0x20),
             rpm_last: le::idx::u32(row, 0x24),
         })
+    }
+}
+
+/// A type-2 cooler as the fan controls report it, without the PMU's answers. Made by
+/// [`Vbios::gv100_fan_cooler_report`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanCoolerReport {
+    /// The answer to `0x2080852e`.
+    pub identity: LiveFanCoolerIdentity,
+    /// Minimum and maximum speed and duty, for the levels of `0x2080852f`.
+    rpm: [u32; 2],
+    pwm: [u32; 2],
+}
+
+impl Gv100FanCoolerReport {
+    /// Joins a status row with the cooler's fields, for the answer to `0x2080852f`.
+    pub fn status(&self, row: &Gv100FanCoolerStatus) -> LivePmuFanStatus {
+        LivePmuFanStatus {
+            cooler_slot: self.identity.cooler_slot,
+            cooler_type: self.identity.cooler_type,
+            fw_cooler_type: 2, // The only one that `from_row` accepts.
+            control_unit: self.identity.info.control_unit,
+            rpm_curr: row.rpm,
+            pwm_requested_fxp16: row.pwm_requested,
+            max_fan_active: row.max_fan,
+            pwm_actual_fxp16: row.pwm_actual,
+            rpm_target: row.rpm_target,
+            rpm_last: row.rpm_last,
+            rpm_min: self.rpm[0],
+            rpm_max: self.rpm[1],
+            pwm_min_fxp16: self.pwm[0],
+            pwm_max_fxp16: self.pwm[1],
+            // `OBJPMU+0x91a` starts levels at 30 %. Two Quadros showed 27 to 29 % under stock,
+            // so it is clear there.
+            bounded_level_scale: false,
+        }
     }
 }
 

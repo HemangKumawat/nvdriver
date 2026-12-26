@@ -412,6 +412,8 @@ impl gr_level::FuseDiagnostics for GrIo<'_> {
 
 impl gr_level::FalconIo for GrIo<'_> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -627,7 +629,8 @@ fn vbios_overrides(
     let (architecture, implementation) = lease.identity().map_err(|_| REFUSAL_VBIOS_IMAGE)?;
     let source = PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
         .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
-    // Callers own a zeroed GV100_VBIOS_CAPACITY buffer for this entire call.
+    // SAFETY: `image` is exclusively owned by `Buffers` in `level_body` as a zeroed
+    // `GV100_VBIOS_CAPACITY`-byte allocation that outlives this call and is not aliased elsewhere.
     let image = unsafe {
         core::slice::from_raw_parts_mut(
             image.pointer.cast::<u8>().as_ptr(),
@@ -826,11 +829,15 @@ impl GrReloadState<'_> {
             return false;
         }
         let _ = RegisterIo::read32(registers, 0x200);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         if RegisterIo::write32(registers, 0x200, pmc | GR_RESET_MASK).is_err() {
             return false;
         }
         let _ = RegisterIo::read32(registers, 0x200);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = RegisterIo::write32(registers, 0x7_0000, 1);
         for _ in 0..10_000 {
@@ -953,9 +960,13 @@ pub(crate) fn run(
     {
         let _ = guard.write(PMC_ENABLE, entry & !PMC_ENABLE_GRAPHICS);
         let _ = guard.read(PMC_ENABLE);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = guard.write(PMC_ENABLE, entry | PMC_ENABLE_GRAPHICS);
         let _ = guard.read(PMC_ENABLE);
+        // SAFETY: `nv_rs_os_busy_us` performs a bounded kernel `udelay` with a scalar microsecond
+        // count and takes no pointers.
         unsafe { nv_rs_os_busy_us(1000) };
         let _ = guard.write(0x7_0000, 1);
         for _ in 0..10_000 {
@@ -1045,9 +1056,10 @@ fn level_body(
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-12);
     };
-    // Every allocation is exclusively owned until this function returns;
-    // zeroed storage is a valid value of each type (integers and arrays of
-    // integers only).
+    // SAFETY: Each `Storage` field in `buffers` is a distinct, exclusively owned, properly
+    // aligned (verified by `Buffers::new`) zeroed allocation that lives until `level_body`
+    // returns, and all-zero bytes are a valid representation for `[u8; NETLIST_BYTES]`,
+    // `Workspace`, `gr_init::Prepared`, and `memsys_zbc::Tables` (plain integers/arrays only).
     let (netlist, workspace, prepared, tables) = unsafe {
         (
             core::slice::from_raw_parts_mut(

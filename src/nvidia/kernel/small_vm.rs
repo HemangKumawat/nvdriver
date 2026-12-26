@@ -125,15 +125,22 @@ fn constraints() -> Constraints {
 impl SmallVm {
     /// # Safety
     /// pci is the same actual driver-owned PCI lease as gpu. Caller owns module
-    /// execution context and serializes probe/removal. No original-owned GPU is
-    /// admitted. This creates unpublished coherent memory only; actual engine,
-    /// root/TLB/IRQ/channel initialization remains a separate required owner.
+    /// execution context and serializes probe/removal, and calls from sleepable
+    /// process context without holding any spinlock, RCU read-side lock, or the
+    /// GPU operation mutex (required by `GpuLease::lock_register_io`). No
+    /// original-owned GPU is admitted. This creates unpublished coherent memory
+    /// only; actual engine, root/TLB/IRQ/channel initialization remains a
+    /// separate required owner.
     pub unsafe fn prepare(
         gpu: GpuLease,
         pci: *mut c_void,
         layout: Layout,
         program: Program<'_>,
     ) -> Result<Self, PrepareFailure> {
+        // SAFETY: Process context is checked before allocating `Workspace` via
+        // `nv_rs_clock_store_alloc`; every field of `Workspace` is initialized via raw field
+        // pointers before forming any reference; and `build` inherits `prepare`'s `# Safety`
+        // contract for `pci` and `GpuLease::lock_register_io`.
         unsafe {
             if !nv_rs_clock_store_process_context() {
                 return Err(PrepareFailure {
@@ -188,13 +195,21 @@ impl SmallVm {
         }
     }
     fn work(&self) -> Result<&Workspace, Error> {
+        // SAFETY: While `self.pointer` is `Some`, it points to the fully initialized `Workspace`
+        // allocation exclusively owned by `self`.
         Ok(unsafe { self.pointer.ok_or(Error::State)?.as_ref() })
     }
     fn work_mut(&mut self) -> Result<&mut Workspace, Error> {
+        // SAFETY: While `self.pointer` is `Some`, `&mut self` grants exclusive access to the
+        // fully initialized `Workspace` allocation.
         Ok(unsafe { self.pointer.as_mut().ok_or(Error::State)?.as_mut() })
     }
     #[inline(never)]
     unsafe fn build(&mut self, pci: *mut c_void, program: Program<'_>) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare`, whose `# Safety` contract guarantees `pci` is the
+        // live driver-owned PCI handle matching `gpu` and that the caller is in sleepable process
+        // context without holding any spinlock, RCU read lock, or the GPU operation mutex
+        // (satisfying `lock_register_io` and `LinuxDma::from_owned_pci`).
         unsafe {
             if program.code.is_empty()
                 || [
@@ -244,6 +259,8 @@ impl SmallVm {
     }
     #[inline(never)]
     unsafe fn create_buffers(work: &mut Workspace, pci: *mut c_void) -> Result<(), Error> {
+        // SAFETY: Called from `build` after verifying `gpu.matches_pci(pci)` under `prepare`'s
+        // `# Safety` contract, so `pci` is a live driver-owned PCI device for `from_owned_pci`.
         unsafe {
             let backend = LinuxDma::from_owned_pci(pci, 32).map_err(Error::Backend)?;
             work.buffers = Some(match Manager::new_retaining(backend, constraints()) {
@@ -296,6 +313,8 @@ impl SmallVm {
     }
     #[inline(never)]
     unsafe fn create_root(work: &mut Workspace, pci: *mut c_void) -> Result<(), Error> {
+        // SAFETY: Called from `build` after verifying `gpu.matches_pci(pci)` under `prepare`'s
+        // `# Safety` contract, so `pci` is a live driver-owned PCI device for `from_owned_pci`.
         unsafe {
             let backend = LinuxDma::from_owned_pci(pci, 32).map_err(Error::Backend)?;
             let manager = match Manager::new_retaining(backend, constraints()) {
@@ -360,6 +379,8 @@ impl SmallVm {
     }
     #[inline(never)]
     unsafe fn create_instance(work: &mut Workspace, pci: *mut c_void) -> Result<(), Error> {
+        // SAFETY: Called from `build` after verifying `gpu.matches_pci(pci)` under `prepare`'s
+        // `# Safety` contract, so `pci` is a live driver-owned PCI device for `from_owned_pci`.
         unsafe {
             let root_address = work
                 .root
@@ -545,6 +566,9 @@ impl SmallVm {
     /// value avoids interpreting the initialized0 as completion. A match alone
     /// does not quiesce the channel, instance, TLB or any other resource.
     pub unsafe fn completion_word(&mut self, expected: u32) -> Result<u32, Error> {
+        // SAFETY: `Phase::Frozen` verifies the completion buffer is mapped and pinned, offset 0
+        // is 4-byte aligned within the 4 KiB page, and caller's `# Safety` contract guarantees
+        // the GPU release protocol for `read_shared_word`.
         unsafe {
             let w = self.work_mut()?;
             if w.phase != Phase::Frozen || expected == 0 {
@@ -582,6 +606,10 @@ impl SmallVm {
         expected: u32,
         index: u32,
     ) -> Result<u32, Error> {
+        // SAFETY: `Phase::Frozen` and `completion_observed == Some(expected)` confirm the output
+        // page is mapped and pinned and the QMD release was observed; `index < 1024` keeps
+        // `index * 4` 4-byte aligned within the 4 KiB output page; caller guarantees no racing GPU
+        // writer.
         unsafe {
             let w = self.work_mut()?;
             if w.phase != Phase::Frozen
@@ -615,6 +643,8 @@ impl SmallVm {
     /// in-flight work are removed and completed. Bind or semaphore status alone
     /// is insufficient. The owner stays on its GPU operation/cleanup path.
     pub unsafe fn thaw_after_gpu_quiescence(&mut self) -> Result<(), Error> {
+        // SAFETY: Caller's `# Safety` contract guarantees full GPU quiescence across channel,
+        // runlist, instance, TLB, and IRQ paths before thawing `instance` and `root` pins.
         unsafe {
             let w = self.work_mut()?;
             if let Some(pin) = w.instance_pin.take() {
@@ -656,6 +686,8 @@ impl SmallVm {
         let Some(mut pointer) = self.pointer else {
             return Ok(());
         };
+        // SAFETY: While `self.pointer` is `Some`, `&mut self` grants exclusive access to the
+        // initialized `Workspace` allocation.
         let w = unsafe { pointer.as_mut() };
         if w.phase == Phase::Frozen
             || w.root_pins.is_some()
@@ -693,13 +725,19 @@ impl SmallVm {
         }
         w.pending = None;
         let gpu = w.gpu.take().ok_or(Error::State)?;
+        // SAFETY: Every child resource inside `Workspace` was closed and cleared to `None` above,
+        // `w` is no longer used, and `pointer` was allocated by `nv_rs_clock_store_alloc`.
         let code = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
         if code != 0 {
+            // SAFETY: `nv_rs_clock_store_free` returned an error without freeing `pointer`, so
+            // `Workspace` remains valid and `gpu` is restored for a later retry.
             unsafe { pointer.as_mut() }.gpu = Some(gpu);
             return Err(Error::Gpu(code));
         }
         self.pointer = None;
         let mut gpu = gpu;
+        // SAFETY: `gpu` was moved out via `take()`, the `Workspace` allocation has been freed
+        // and `self.pointer` cleared to `None`, so `gpu` is dropped exactly once here.
         unsafe { ManuallyDrop::drop(&mut gpu) };
         Ok(())
     }

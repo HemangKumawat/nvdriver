@@ -3073,7 +3073,7 @@ impl HbmWriteTracker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nv_rs_abi::NvStatus;
 
@@ -3144,7 +3144,7 @@ mod tests {
 
     /// The device table of a Tesla V100 (`reports/hardware-inventory-original-b3.json`).
     #[rustfmt::skip]
-    const PTOP_GV100: [u32; 54] = [
+    pub(crate) const PTOP_GV100: [u32; 54] = [
         0x8006183e, 0x80000003, 0x00400205, 0xb4028c3e, 0x8000004f, 0x0010407d, 0xb8030e3e,
         0x8000004f, 0x04104085, 0x98c3aa3e, 0x8000004f, 0x0810408d, 0x84289e3e, 0x80000043,
         0x00084055, 0, 0, 0, 0x8c679c3e, 0x80000037, 0x00087075, 0x8848243e, 0x8000003b,

@@ -183,6 +183,19 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
   (`restore_hbm_pfifo_sched`). **Status:** open.
 
+### SD-322: GV100 fault handling requests preemption with graphics last
+
+- **Stock:** 580.178.04 uses `0x2630` in `_nv028277rm` at `0x54e698` and `0x2638` in
+  `_nv028063rm` at `0x5438c3`. These sites establish the individual operations only.
+- **nvdriver:** After pausing scheduling, request preemption in descending runlist order.
+  Later ticks retry failed writes and preempt newly paused lists. A successful write
+  does not establish that the engine is idle.
+- **Why:** The helper must work when the PMU cannot respond.
+- **Stock's likely reason:** Unknown. The two sites do not establish stock's fault policy.
+- **Suspect it when:** Graphics stays busy after a fault despite scheduling being disabled.
+- **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
+- **Status:** Open. Tested with simulated registers only.
+
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.

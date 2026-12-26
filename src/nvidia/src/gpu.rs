@@ -77,6 +77,7 @@ pub mod falcon_boot;
 pub mod falcon_imem;
 pub mod falcon_ls_start;
 pub mod fan_cooler;
+pub mod fault_stop;
 pub mod fb_heap_gmc;
 pub mod fecs_mailbox;
 pub mod firmware_pack;

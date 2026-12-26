@@ -47,28 +47,25 @@ def _extract_spec_section(spec_text: str, section: str) -> str:
     return match.group(1)
 
 
-def _extract_install_sh_udev_rules(install_sh_text: str) -> str:
-    match = re.search(
-        r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF$",
-        install_sh_text,
-        re.DOTALL | re.MULTILINE,
-    )
-    assert match is not None, "could not locate 70-nvdriver.rules heredoc in install.sh"
-    return match.group(1)
+def _render_installer_udev_rules() -> str:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
+        cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+    ).stdout
 
 
 class FedoraPackagingTests(unittest.TestCase):
     def test_required_files_exist_and_no_duplicated_sources(self) -> None:
         for rel in ("nvdriver-dkms.spec", "nvdriver.conf", "README.md"):
             self.assertTrue((FEDORA_DIR / rel).is_file(), f"missing packaging/fedora/{rel}")
-        # Generated from root dkms.conf and install.sh during package build (AGENTS.md §4).
+        # Generated from root dkms.conf and shared installer policy during package build (AGENTS.md §4).
         self.assertFalse(
             (FEDORA_DIR / "dkms.conf").exists(),
             "packaging/fedora/dkms.conf must be generated from root dkms.conf, not duplicated",
         )
         self.assertFalse(
             (FEDORA_DIR / "70-nvdriver.rules").exists(),
-            "packaging/fedora/70-nvdriver.rules must be generated from install.sh, not duplicated",
+            "packaging/fedora/70-nvdriver.rules must be generated from shared installer policy, not duplicated",
         )
 
     def test_spec_metadata_matches_dkms_conf(self) -> None:
@@ -211,54 +208,26 @@ class FedoraPackagingTests(unittest.TestCase):
                     f"awk recipe should reject {name}",
                 )
 
-    def test_udev_rules_awk_matches_install_sh(self) -> None:
-        install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
-        match = re.search(r"awk '([^']+)' install\.sh > 70-nvdriver\.rules\.tmp", install_sec)
-        self.assertIsNotNone(match, "could not find 70-nvdriver.rules awk recipe in %install")
-        assert match is not None
-        awk_program = match.group(1).replace("%%", "%")
-
-        install_sh_path = REPO_ROOT / "install.sh"
-        expected_rules = _extract_install_sh_udev_rules(install_sh_path.read_text(encoding="utf-8"))
-        gen = subprocess.run(
-            ["awk", awk_program, str(install_sh_path)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    def test_udev_rules_match_shared_installer_policy(self) -> None:
+        self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install"))
+        generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
+        gen = subprocess.run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
-        self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(expected_rules))
-        self.assertEqual(
-            _extract_install_sh_udev_rules(
-                "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF_NOTE=1\nB=2\nEOF\n"
-            ),
-            "A=1\nEOF_NOTE=1\nB=2",
-        )
-
+        self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(_render_installer_udev_rules()))
+        self.assertEqual(gen.stdout.count("SYMLINK+="), 4)
+        self.assertEqual(len(_non_comment_lines(gen.stdout)), 7)
         with tempfile.TemporaryDirectory() as td:
-            bad_cases = {
-                "missing.sh": "#!/bin/sh\n",
-                "dup.sh": (
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nB=2\nEOF\n"
-                ),
-                "unterm.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\n",
-                "empty.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nEOF\n",
-                "double_quoted.sh": 'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nA=1\nEOF\n',
-                "extra_double_quoted.sh": (
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
-                    'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nB=2\nEOF\n'
-                ),
-                "comments_only.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\n# just a comment\n\nEOF\n",
-            }
-            for name, content in bad_cases.items():
-                bad = Path(td) / name
-                bad.write_text(content, encoding="utf-8")
-                self.assertNotEqual(
-                    subprocess.run(["awk", awk_program, str(bad)], capture_output=True, check=False).returncode,
-                    0,
-                    f"awk recipe should reject {name}",
-                )
+            fixture = Path(td)
+            copy = fixture / generator.name
+            shutil.copyfile(generator, copy)
+            helper = fixture / "install_host_helpers.sh"
+            for content in (None, "nvdriver_udev_rules() { :; }", "nvdriver_udev_rules() { echo '# Managed by nvdriver test'; }", "nvdriver_udev_rules() { return 1; }"):
+                with self.subTest(content=content):
+                    if content is not None:
+                        helper.write_text(content)
+                    result = subprocess.run(["bash", str(copy)], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
 
     def test_modprobe_default_matches_safe_autoload_off(self) -> None:
         forbidden = (

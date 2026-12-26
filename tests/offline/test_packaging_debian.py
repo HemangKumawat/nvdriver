@@ -56,14 +56,11 @@ def _non_comment_lines(text: str) -> list[str]:
     ]
 
 
-def _extract_install_sh_udev_rules(install_sh_text: str) -> str:
-    match = re.search(
-        r"/etc/udev/rules\.d/70-nvdriver\.rules[^\n]*<<'EOF'\n(.*?)\nEOF$",
-        install_sh_text,
-        re.DOTALL | re.MULTILINE,
-    )
-    assert match is not None, "could not locate 70-nvdriver.rules heredoc in install.sh"
-    return match.group(1)
+def _render_installer_udev_rules() -> str:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
+        cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+    ).stdout
 
 
 class DebianPackagingTests(unittest.TestCase):
@@ -78,14 +75,14 @@ class DebianPackagingTests(unittest.TestCase):
             "README.md",
         ):
             self.assertTrue((DEB_DIR / rel).is_file(), f"missing packaging/debian/{rel}")
-        # Generated from root dkms.conf and install.sh during package build (AGENTS.md §4).
+        # Generated from root dkms.conf and shared installer policy during package build (AGENTS.md §4).
         self.assertFalse(
             (DEB_DIR / "nvdriver-dkms.dkms").exists(),
             "packaging/debian/nvdriver-dkms.dkms must be generated, not duplicated",
         )
         self.assertFalse(
             (DEB_DIR / "70-nvdriver.rules").exists(),
-            "packaging/debian/70-nvdriver.rules must be generated from install.sh, not duplicated",
+            "packaging/debian/70-nvdriver.rules must be generated from shared installer policy, not duplicated",
         )
 
     def test_changelog_version_matches_dkms_conf(self) -> None:
@@ -237,7 +234,7 @@ class DebianPackagingTests(unittest.TestCase):
             install_sources,
         )
         udev_gen_idx = next(
-            (i for i, r in enumerate(install_recipes) if "install.sh" in r and "debian/70-nvdriver.rules" in r),
+            (i for i, r in enumerate(install_recipes) if "tools/generate_package_udev_rules.sh" in r and "debian/70-nvdriver.rules" in r),
             None,
         )
         udev_install_idx = next(
@@ -248,7 +245,7 @@ class DebianPackagingTests(unittest.TestCase):
             ),
             None,
         )
-        self.assertIsNotNone(udev_gen_idx, "override_dh_auto_install must generate debian/70-nvdriver.rules from install.sh")
+        self.assertIsNotNone(udev_gen_idx, "override_dh_auto_install must generate debian/70-nvdriver.rules from shared installer policy")
         self.assertIsNotNone(udev_install_idx, "override_dh_auto_install must install debian/70-nvdriver.rules")
         assert udev_gen_idx is not None and udev_install_idx is not None
         self.assertLess(udev_gen_idx, udev_install_idx, "70-nvdriver.rules generation must precede install")
@@ -388,69 +385,34 @@ class DebianPackagingTests(unittest.TestCase):
                 (extract_dir / f"usr/src/nvdriver-{version}/dkms.conf").read_text(encoding="utf-8")
             )
             self.assertEqual(packaged_dkms["PACKAGE_VERSION"], f'"{version}"')
-            install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
             packaged_udev = (
                 extract_dir / "usr/lib/udev/rules.d/70-nvdriver.rules"
             ).read_text(encoding="utf-8")
             self.assertEqual(
                 _non_comment_lines(packaged_udev),
-                _non_comment_lines(_extract_install_sh_udev_rules(install_sh)),
+                _non_comment_lines(_render_installer_udev_rules()),
             )
 
-    def test_udev_rules_match_install_sh(self) -> None:
-        rules_text = (DEB_DIR / "rules").read_text(encoding="utf-8")
-        awk_match = re.search(
-            r"^\tawk '([^']+)' install\.sh > debian/70-nvdriver\.rules\.tmp && mv debian/70-nvdriver\.rules\.tmp debian/70-nvdriver\.rules$",
-            rules_text,
-            re.MULTILINE,
-        )
-        self.assertIsNotNone(awk_match, "could not find 70-nvdriver.rules generation command in override_dh_auto_install")
-        assert awk_match is not None
-        awk_program = awk_match.group(1).replace("$$", "$")
-
-        install_sh_path = REPO_ROOT / "install.sh"
-        install_sh = install_sh_path.read_text(encoding="utf-8")
-        expected_rules = _extract_install_sh_udev_rules(install_sh)
-
-        gen = subprocess.run(
-            ["awk", awk_program, str(install_sh_path)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+    def test_udev_rules_match_shared_installer_policy(self) -> None:
+        self.assertIn("bash tools/generate_package_udev_rules.sh > debian/70-nvdriver.rules.tmp && mv debian/70-nvdriver.rules.tmp debian/70-nvdriver.rules", (DEB_DIR / "rules").read_text(encoding="utf-8"))
+        generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
+        gen = subprocess.run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])
-        self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(expected_rules))
-        self.assertEqual(
-            _extract_install_sh_udev_rules(
-                "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF_NOTE=1\nB=2\nEOF\n"
-            ),
-            "A=1\nEOF_NOTE=1\nB=2",
-        )
-
+        self.assertEqual(_non_comment_lines(gen.stdout), _non_comment_lines(_render_installer_udev_rules()))
+        self.assertEqual(gen.stdout.count("SYMLINK+="), 4)
+        self.assertEqual(len(_non_comment_lines(gen.stdout)), 7)
         with tempfile.TemporaryDirectory() as td:
-            bad_cases = {
-                "missing.sh": "#!/bin/sh\n",
-                "dup.sh": (
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nB=2\nEOF\n"
-                ),
-                "unterm.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\n",
-                "empty.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nEOF\n",
-                "double_quoted.sh": 'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nA=1\nEOF\n',
-                "extra_double_quoted.sh": (
-                    "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\nA=1\nEOF\n"
-                    'tee /etc/udev/rules.d/70-nvdriver.rules <<"EOF"\nB=2\nEOF\n'
-                ),
-                "comments_only.sh": "tee /etc/udev/rules.d/70-nvdriver.rules <<'EOF'\n# just a comment\n\nEOF\n",
-            }
-            for name, content in bad_cases.items():
-                bad = Path(td) / name
-                bad.write_text(content, encoding="utf-8")
-                self.assertNotEqual(
-                    subprocess.run(["awk", awk_program, str(bad)], capture_output=True, check=False).returncode,
-                    0,
-                    f"awk recipe should reject {name}",
-                )
+            fixture = Path(td)
+            copy = fixture / generator.name
+            shutil.copyfile(generator, copy)
+            helper = fixture / "install_host_helpers.sh"
+            for content in (None, "nvdriver_udev_rules() { :; }", "nvdriver_udev_rules() { echo '# Managed by nvdriver test'; }", "nvdriver_udev_rules() { return 1; }"):
+                with self.subTest(content=content):
+                    if content is not None:
+                        helper.write_text(content)
+                    result = subprocess.run(["bash", str(copy)], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
 
     def test_modprobe_default_does_not_blacklist_stock_nvidia(self) -> None:
         forbidden = (

@@ -16,9 +16,12 @@ class NeedsSudo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             shutil.copy(ROOT / name, top / name)
+            if name == "install.sh":
+                (top / "tools").mkdir()
+                shutil.copy(ROOT / "tools/install_host_helpers.sh", top / "tools/install_host_helpers.sh")
             tools, log = top / "bin", top / "calls"
             tools.mkdir()
-            for tool in ("bash", "cat", "dirname", "readlink", "uname"):
+            for tool in ("bash", "cat", "dirname", "readlink", "uname", "tr"):
                 (tools / tool).symlink_to(shutil.which(tool))
             for tool in ("make", "lsmod", "sudo")[: 3 if with_sudo else 2]:
                 (tools / tool).write_text(f"#!{shutil.which('bash')}\necho {tool} >> '{log}'\nexit 1\n")

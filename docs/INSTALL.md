@@ -218,6 +218,36 @@ What `./install.sh` does automatically:
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
 
+#### Side-by-side installation (experimental)
+
+For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
+test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
+Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
+probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Before proceeding, use a dedicated idle test GPU whose ownership has been
+safely prepared independently, preferably in an isolated VFIO guest. Do not
+unbind the active desktop GPU or a GPU with live clients. Check the target's
+`/sys/bus/pci/devices/<PCI-BDF>/driver` link before installation; after installation,
+verify that it points to `nvidia_rs`. A single explicit BDF in coexistence mode
+is now checked after module loading; module `srcversion` alone is not evidence
+of target binding. The namespace launcher does not transfer ownership.
+Shared stock device-node
+aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
+but nvdriver node permissions are still configured. Permission-only udev
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments; the last explicit single-BDF assignment is checked, including double-quoted values. An explicit
+`PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
+The installer does not stop stock persistence or detach unrelated standard
+NVIDIA device-node mounts in this mode. It can still reload the nvdriver
+module and detach its own live mounts. If nvdriver is already loaded and
+the systemd persistence service is active, coexistence installation stops
+before teardown because daemon ownership is not established by the installer.
+Prepare an independently idle test environment and resolve that ownership
+first; the installer does not stop a stock-owned daemon automatically. This does not guarantee simultaneous
+stock and nvdriver CUDA userspace compatibility; use the existing isolated
+device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
+from a previous full-replacement installation before proceeding.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
@@ -629,3 +659,5 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo nixos-rebuild boot
    sudo reboot
    ```
+
+The installer refuses existing administrator udev symlinks (including `/dev/null` masks). Publication validates the actual displaced entry against its snapshot and uses a no-clobber hard link; a concurrent mask or replacement is never silently overwritten. If an unexpected entry was displaced, it is restored without clobbering where possible, or retained in the reported private snapshot. Publication as well as rollback can briefly leave the live path absent. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. Rollback moves the displaced entry into a private snapshot before checking it, and restores with a no-clobber link. A replacement detected before or during rollback is preserved at the live path when possible, otherwise in the reported snapshot for explicit recovery. A non-cooperating administrator can still change the live path; the directory lock does not serialize arbitrary external writers, and rollback may briefly leave the path absent. SIGKILL/power loss is not a transactional rollback guarantee.

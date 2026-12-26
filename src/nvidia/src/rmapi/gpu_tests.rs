@@ -40657,6 +40657,99 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     );
 }
 
+/// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
+/// `r595_fan_control_reply_matches_the_stock_capture` holds.
+#[test]
+fn fan_control_reports_the_settings_of_a_gv100_cooler() {
+    use crate::gpu::fan_cooler::{LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo};
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8530;
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    // Bytes that stock leaves alone keep the client's 0xa5.
+    let request = |wanted: &[(usize, u8)]| {
+        let mut params = std::vec![0xa5u8; 912];
+        params[4..13].fill(0);
+        for &(at, value) in wanted {
+            params[at] = value;
+        }
+        params
+    };
+    let mut ask = |cooler, wanted: &[(usize, u8)]| {
+        sub.facts().live_fan_cooler_identity = cooler;
+        let mut params = request(wanted);
+        (sub.control(CMD_THERM_8530, &mut params), params)
+    };
+    let cooler = |cooler_slot, control| {
+        Some(LiveFanCoolerIdentity {
+            cooler_slot,
+            cooler_type: 2,
+            info: LiveFanCoolerInfo {
+                control,
+                ..LiveFanCoolerInfo::DEFAULT
+            },
+        })
+    };
+    let control = LiveFanCoolerControl {
+        rpm: [1100, 3770],
+        pwm: [0x3333, 0x1_0000],
+        max_fan_pwm: 0xffff,
+        tach_gain: 0xb85,
+    };
+    // No fan, one without known settings, and slots past the 16 records: nothing is written.
+    let unknown = LiveFanCoolerInfo::DEFAULT.control;
+    for refused in [
+        None,
+        cooler(0, unknown),
+        cooler(16, control),
+        cooler(32, control),
+    ] {
+        let wanted = &[(8, 1)];
+        assert_eq!(ask(refused, wanted), (0x56, request(wanted)), "{refused:?}");
+    }
+
+    // The mask at +4 wins over the one at +8. The byte at +12 changes nothing here.
+    for slot in [0u8, 3, 15] {
+        let bit = 1u32 << slot;
+        let [low, high, ..] = bit.to_le_bytes();
+        for wanted in [
+            &[(4, low), (5, high)][..],
+            &[(8, low), (9, high), (12, 1)],
+            &[(4, low), (5, high), (8, 0xff)],
+        ] {
+            let (status, reply) = ask(cooler(slot, control), wanted);
+            let mut expected = request(wanted);
+            expected[0] = 0xff;
+            expected[4..8].copy_from_slice(&bit.to_le_bytes());
+            let row = &mut expected[16 + 56 * usize::from(slot)..][..56];
+            let words = [
+                1100, 3770, 0, 0, 0x3333, 0x1_0000, 0, 0, 0xffff, 0xb85, 0, 0, 0,
+            ];
+            for (at, word) in (4..).step_by(4).zip(words) {
+                // An override is one byte.
+                let len = if [0x0c, 0x1c, 0x30].contains(&at) {
+                    1
+                } else {
+                    4
+                };
+                row[at..at + len].copy_from_slice(&u32::to_le_bytes(word)[..len]);
+            }
+            row[0] = 2;
+            assert_eq!((status, reply), (0, expected), "{slot} {wanted:?}");
+        }
+    }
+    // Another cooler: only the mask of +8 is copied to +4 before the refusal (`0x4639cf`).
+    for (wanted, mask) in [(&[(4, 2)], 2), (&[(4, 3)], 3), (&[(8, 2)], 2)] {
+        let mut expected = request(wanted);
+        expected[4] = mask;
+        let reply = ask(cooler(0, control), wanted);
+        assert_eq!(reply, (0x1f, expected), "{wanted:?}");
+    }
+    let (status, reply) = ask(cooler(0, control), &[]);
+    assert_eq!(
+        (status, &reply[..5], reply[16]),
+        (0, &[0xff, 0xa5, 0xa5, 0xa5, 0][..], 0xa5)
+    );
+}
+
 /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (0x20800301) for the FIFO method event on GPUs without GSP-RM, in the
 /// order of stock 580.178.04 `_nv057625rm`: INVALID_STATE with no event on the subdevice, then the action.
 #[test]

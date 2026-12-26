@@ -83,6 +83,19 @@ pub struct LivePmuFanStatus {
     pub bounded_level_scale: bool,
 }
 
+/// The settings of a type-2 cooler that `0x20808530` reports. All zero when they are not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerControl {
+    /// Minimum and maximum speed (`+0x88`, `+0x8c` of stock's cooler object).
+    pub rpm: [u32; 2],
+    /// Minimum and maximum duty in `UFXP16_16` (`+0x98`, `+0x9c`).
+    pub pwm: [u32; 2],
+    /// Duty of the thermal max-fan state in `UFXP16_16` (`+0xac`).
+    pub max_fan_pwm: u32,
+    /// Gain of the tachometer correction (`+0xc8`).
+    pub tach_gain: u32,
+}
+
 /// Static `0x2080852e` (`NV2080_CTRL_FAN_COOLER_INFO`) metadata for an active cooler
 /// (`_nv057638rm` `0x4637b4..0x4637df`, `_nv027026rm`, `_nv027027rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +125,8 @@ pub struct LiveFanCoolerInfo {
     pub max_fan_events: u32,
     /// Minimum hold time in ms for thermal max-fan (`0xb0(%r12)` in `_nv027027rm`, e.g. `5_000`).
     pub max_fan_min_time_ms: u16,
+    /// What `0x20808530` reports.
+    pub control: LiveFanCoolerControl,
 }
 
 impl LiveFanCoolerInfo {
@@ -130,6 +145,12 @@ impl LiveFanCoolerInfo {
         pwm_freq_hz: 0,
         max_fan_events: 0,
         max_fan_min_time_ms: 0,
+        control: LiveFanCoolerControl {
+            rpm: [0; 2],
+            pwm: [0; 2],
+            max_fan_pwm: 0,
+            tach_gain: 0,
+        },
     };
 }
 

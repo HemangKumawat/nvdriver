@@ -1310,6 +1310,12 @@ fn fan_cooler_report_joins_the_rom_with_the_pmu_answer() {
         pwm_freq_hz: 25_000,
         max_fan_events: 0x60,
         max_fan_min_time_ms: 3000,
+        control: LiveFanCoolerControl {
+            rpm: [2976, 4000],
+            pwm: [0x199a, 0xe666],
+            max_fan_pwm: 0xcccd,
+            tach_gain: 0x1200,
+        },
     };
     let identity = LiveFanCoolerIdentity {
         cooler_slot: 2,

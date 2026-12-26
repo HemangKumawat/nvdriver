@@ -3431,7 +3431,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
             || (matches!(
                 request.cmd,
-                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
+                0x2080_852e | 0x2080_8530 | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
             // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO/GET_STATUS,
             // PMGR_PWR_POLICY_GET_CONTROL and 0x2080_a0f1 layouts are translated

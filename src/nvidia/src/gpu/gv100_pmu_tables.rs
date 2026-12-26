@@ -20,8 +20,8 @@
 
 use super::dcb_gpio::dcb_gpio_func_to_logical;
 use super::fan_cooler::{
-    LiveFanCoolerIdentity, LiveFanCoolerInfo, LivePmuFanStatus, VbiosFanTableEvidence,
-    VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
+    LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo, LivePmuFanStatus,
+    VbiosFanTableEvidence, VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
 };
 use super::pmu_volt::Gv100ThermDeviceClass;
 use super::pmu_volt::{
@@ -566,10 +566,14 @@ impl<'a> Vbios<'a> {
                     pwm_freq_hz: le::idx::u32(row, 10) >> 8,
                     max_fan_events: le::idx::u32(&set, 0x20),
                     max_fan_min_time_ms: le::idx::u16(row, 20),
+                    control: LiveFanCoolerControl {
+                        rpm: [0x0c, 0x10].map(|at| le::idx::u32(&set, at)),
+                        pwm: [0x14, 0x18].map(|at| le::idx::u32(&set, at)),
+                        max_fan_pwm: le::idx::u32(&set, 0x24),
+                        tach_gain: le::idx::u32(&set, 0x38),
+                    },
                 },
             },
-            rpm: [0x0c, 0x10].map(|at| le::idx::u32(&set, at)),
-            pwm: [0x14, 0x18].map(|at| le::idx::u32(&set, at)),
         })
     }
 
@@ -915,16 +919,14 @@ impl Gv100FanCoolerStatus {
 /// [`Vbios::gv100_fan_cooler_report`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv100FanCoolerReport {
-    /// The answer to `0x2080852e`.
+    /// The answers to `0x2080852e` and `0x20808530`.
     pub identity: LiveFanCoolerIdentity,
-    /// Minimum and maximum speed and duty, for the levels of `0x2080852f`.
-    rpm: [u32; 2],
-    pwm: [u32; 2],
 }
 
 impl Gv100FanCoolerReport {
     /// Joins a status row with the cooler's fields, for the answer to `0x2080852f`.
     pub fn status(&self, row: &Gv100FanCoolerStatus) -> LivePmuFanStatus {
+        let LiveFanCoolerControl { rpm, pwm, .. } = self.identity.info.control;
         LivePmuFanStatus {
             cooler_slot: self.identity.cooler_slot,
             cooler_type: self.identity.cooler_type,
@@ -936,10 +938,10 @@ impl Gv100FanCoolerReport {
             pwm_actual_fxp16: row.pwm_actual,
             rpm_target: row.rpm_target,
             rpm_last: row.rpm_last,
-            rpm_min: self.rpm[0],
-            rpm_max: self.rpm[1],
-            pwm_min_fxp16: self.pwm[0],
-            pwm_max_fxp16: self.pwm[1],
+            rpm_min: rpm[0],
+            rpm_max: rpm[1],
+            pwm_min_fxp16: pwm[0],
+            pwm_max_fxp16: pwm[1],
             // `OBJPMU+0x91a` starts levels at 30 %. Two Quadros showed 27 to 29 % under stock,
             // so it is clear there.
             bounded_level_scale: false,

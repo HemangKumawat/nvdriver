@@ -849,7 +849,7 @@ fn setup_boot_config_with_publish<R: RegisterIo, P: FnMut()>(
 
 fn write_words<R: RegisterIo>(io: &mut R, reg: u32, bytes: &[u8]) -> Result<(), Error> {
     for chunk in bytes.as_chunks::<4>().0 {
-        io.write32(reg, u32::from_le_bytes(*chunk))?;
+        io.write32(reg, crate::le::idx::u32(chunk, 0))?;
     }
     Ok(())
 }
@@ -909,7 +909,7 @@ fn write_dmem_patched<R: RegisterIo>(
                 *byte = sig[pos - patch_off];
             }
         }
-        io.write32(PMU_DMEMD, u32::from_le_bytes(word))?;
+        io.write32(PMU_DMEMD, crate::le::idx::u32(&word, 0))?;
     }
     Ok(())
 }

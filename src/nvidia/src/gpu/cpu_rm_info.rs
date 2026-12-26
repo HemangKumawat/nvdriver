@@ -207,9 +207,7 @@ pub const fn gpu_info(index: u32, family: Option<ArchFamily>) -> Option<u32> {
 }
 
 fn put(entry: &mut [u8], v: u32) {
-    for (k, b) in v.to_le_bytes().into_iter().enumerate() {
-        entry[4 + k] = b;
-    }
+    crate::le::idx::put_u32(entry, 4, v);
 }
 
 /// Rewrites the `{ index, data }` entries (8 bytes each, from `at`) of an info list whose answer is the CPU-RM's;
@@ -232,7 +230,7 @@ pub fn patch_bus_info_list(
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let index = crate::le::idx::u32(entry, 0);
         let c = if bus_info_needs_link_caps(index) {
             *read.get_or_insert_with(&mut caps)
         } else {
@@ -256,7 +254,7 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Opt
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let index = crate::le::idx::u32(entry, 0);
         if let Some(v) = gpu_info(index, family) {
             put(entry, v);
         }

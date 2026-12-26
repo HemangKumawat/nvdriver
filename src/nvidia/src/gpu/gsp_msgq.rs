@@ -230,9 +230,7 @@ pub fn gsp_prepare_params_range(
     }
     match escape {
         0x2a if top.len() >= 0x20 => {
-            let addr = u64::from_le_bytes([
-                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
-            ]);
+            let addr = idx::u64(top, 16);
             let len = idx::u32(top, 24) as usize;
             if (len != 0) != (addr != 0) || len > max_params {
                 return Err(NvStatus::INVALID_ARGUMENT);
@@ -240,9 +238,7 @@ pub fn gsp_prepare_params_range(
             Ok(Some((addr, len)))
         }
         0x2b if top.len() >= 0x30 => {
-            let addr = u64::from_le_bytes([
-                top[16], top[17], top[18], top[19], top[20], top[21], top[22], top[23],
-            ]);
+            let addr = idx::u64(top, 16);
             let len = idx::u32(top, 32) as usize;
             if addr == 0 {
                 if len != 0 {

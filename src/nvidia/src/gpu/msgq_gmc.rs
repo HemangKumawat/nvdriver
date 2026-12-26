@@ -76,10 +76,10 @@ impl TxHeader {
         if b.len() < TX_HEADER_BYTES {
             return None;
         }
-        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u32_at = |o: usize| crate::le::idx::u32(b, o);
         Some(Self {
-            version_major: u16::from_le_bytes([b[0], b[1]]),
-            version_minor: u16::from_le_bytes([b[2], b[3]]),
+            version_major: crate::le::idx::u16(b, 0),
+            version_minor: crate::le::idx::u16(b, 2),
             size: u32_at(4),
             msg_size: u32_at(8),
             msg_count: u32_at(12),

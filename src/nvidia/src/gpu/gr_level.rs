@@ -279,8 +279,8 @@ pub fn bit_perf_table_438(image: &[u8], bit: u32) -> Option<u32> {
         if token[0] != 0x50 {
             continue;
         }
-        let size = u32::from(u16::from_le_bytes([token[2], token[3]]));
-        let data = u32::from(u16::from_le_bytes([token[4], token[5]]));
+        let size = u32::from(crate::le::idx::u16(&token, 2));
+        let data = u32::from(crate::le::idx::u16(&token, 4));
         if token[1] != 2 {
             return None;
         }
@@ -292,7 +292,8 @@ pub fn bit_perf_table_438(image: &[u8], bit: u32) -> Option<u32> {
         {
             return None;
         }
-        pointer = u32::from_le_bytes(bytes(image, data + 0x60)?);
+        let raw: [u8; 4] = bytes(image, data + 0x60)?;
+        pointer = crate::le::idx::u32(&raw, 0);
     }
     Some(pointer)
 }

@@ -82,8 +82,7 @@ impl Command {
         if bytes.len() < 4 {
             return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let rd = |o: usize| crate::le::idx::u32(bytes, o);
         let op = rd(0);
         let payload = Self::payload_bytes(op).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let total = 4 + payload;
@@ -220,8 +219,7 @@ pub fn execute_rpc_sequencer(
     if payload.len() < SEQUENCER_HEADER_BYTES {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
-    let rd =
-        |o: usize| u32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    let rd = |o: usize| crate::le::idx::u32(payload, o);
     let buffer_size_dword = rd(0);
     if buffer_size_dword == 0 {
         return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE

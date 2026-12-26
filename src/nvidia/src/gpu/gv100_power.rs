@@ -243,14 +243,14 @@ impl PowerState {
                 .map(|b| *b != 0)
                 .ok_or(NvStatus::INVALID_ARGUMENT)
         }
-        let control = bif.get(0xa38..0xa3c).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let control = crate::le::get::u32(bif, 0xa38).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
             bif_954: bit(bif, 0x954)?,
             bif_955: bit(bif, 0x955)?,
             bif_959: bit(bif, 0x959)?,
             bif_95a: bit(bif, 0x95a)?,
             bif_a34: bit(bif, 0xa34)?,
-            bif_a38: u32::from_le_bytes([control[0], control[1], control[2], control[3]]),
+            bif_a38: control,
             gpu_2068_33f: bit(engine_2068, 0x33f)?,
             gpu_20e0_14e: bit(engine_20e0, 0x14e)?,
         })
@@ -261,10 +261,7 @@ impl PowerState {
 /// reads an already validated initialized VBIOS image, not PCI or MMIO directly.
 pub fn device_id_from_validated_rom(rom: &[u8]) -> Result<u16, NvStatus> {
     fn word(bytes: &[u8], offset: usize) -> Result<u16, NvStatus> {
-        let b = bytes
-            .get(offset..offset + 2)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        crate::le::get::u16(bytes, offset).ok_or(NvStatus::INVALID_ARGUMENT)
     }
     let pcir = usize::from(word(rom, 0x18)?);
     word(rom, pcir + 6)

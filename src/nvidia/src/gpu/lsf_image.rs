@@ -42,7 +42,7 @@ impl<'a> Signature<'a> {
         Ok(signature)
     }
     fn word(&self, offset: usize) -> u32 {
-        u32::from_le_bytes(self.bytes[offset..offset + 4].try_into().unwrap())
+        crate::le::idx::u32(self.bytes, offset)
     }
     pub fn bytes(&self) -> &'a [u8] {
         self.bytes
@@ -121,8 +121,8 @@ impl<'a> Plan<'a> {
         if assets.metadata.len() != 24 {
             return Err(Error::Metadata);
         }
-        let entry = u32::from_le_bytes(assets.metadata[..4].try_into().unwrap()).wrapping_shl(8);
-        let declared = u32::from_le_bytes(assets.metadata[12..16].try_into().unwrap());
+        let entry = crate::le::idx::u32(assets.metadata, 0).wrapping_shl(8);
+        let declared = crate::le::idx::u32(assets.metadata, 12);
         let bootloader_bytes = align256(declared as usize)?;
         if bootloader_bytes == 0 || assets.bootloader.len() < bootloader_bytes as usize {
             return Err(Error::Bootloader);
@@ -161,30 +161,21 @@ impl<'a> Plan<'a> {
         let output = output
             .get_mut(..self.layout.total_bytes as usize)
             .ok_or(Error::Bounds)?;
-        // Opaque byte values keep safe no_std loops from becoming ambient GOT-based
-        // memset/memcpy calls in the production Linux kernel object.
-        for byte in output.iter_mut() {
-            *byte = core::hint::black_box(0);
-        }
-        copy(
+        crate::le::idx::zero(output);
+        crate::le::idx::copy(
             &mut output[..self.layout.bootloader_bytes as usize],
             self.bootloader,
         );
         let code = self.layout.bootloader_bytes as usize;
         let data = code + self.layout.code_bytes as usize;
-        copy(
+        crate::le::idx::copy(
             &mut output[code..code + self.engine.instructions.region.bytes.len()],
             self.engine.instructions.region.bytes,
         );
-        copy(
+        crate::le::idx::copy(
             &mut output[data..data + self.engine.data.region.bytes.len()],
             self.engine.data.region.bytes,
         );
         Ok(())
-    }
-}
-fn copy(output: &mut [u8], source: &[u8]) {
-    for (destination, value) in output.iter_mut().zip(source) {
-        *destination = core::hint::black_box(*value);
     }
 }

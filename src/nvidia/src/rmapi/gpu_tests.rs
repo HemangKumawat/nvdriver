@@ -21885,6 +21885,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             therm_channel_mask: 1,
             indices: [0xff; 4],
             hotspot_offset_fxp: 0xff00,
+            no_thermal_pwr_policy: true,
             entries,
         }
     };

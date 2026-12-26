@@ -248,9 +248,7 @@ fn finalize<B: AsRef<[u8]> + AsMut<[u8]>>(
     )?;
     *data.get_mut(checked(header, 0x15)?).ok_or(Error::Bounds)? |= 0x80;
     if copied < declared {
-        data.get_mut(copied..declared)
-            .ok_or(Error::Bounds)?
-            .fill(0xff);
+        crate::le::idx::fill(data.get_mut(copied..declared).ok_or(Error::Bounds)?, 0xff);
     }
     Ok(if graphics {
         NvStatus::OK

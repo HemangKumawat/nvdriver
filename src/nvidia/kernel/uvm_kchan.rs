@@ -79,6 +79,20 @@ impl Producer {
         let p = Self::lock(port_of(gpu_id)?)?;
         owned_by(p.port, gpu_id).then_some(p)
     }
+
+    /// Shared access to the port state protected by this held producer mutex.
+    fn state(&self) -> &PortState {
+        // SAFETY: `self` proves `self.port`'s producer mutex is held for `&self`, so no other
+        // thread can access `st`, and Rust's borrow rules prevent concurrent `&mut` borrows.
+        unsafe { &*self.port.st.get() }
+    }
+
+    /// Exclusive access to the port state protected by this held producer mutex.
+    fn state_mut(&mut self) -> &mut PortState {
+        // SAFETY: `self` proves `self.port`'s producer mutex is held for `&mut self`, and
+        // requiring `&mut self` prevents creating aliasing `&mut PortState` borrows from one guard.
+        unsafe { &mut *self.port.st.get() }
+    }
 }
 
 impl Drop for Producer {
@@ -176,19 +190,12 @@ fn claim_port(gpu_id: u32) -> Option<Producer> {
     })
 }
 
-/// The state of the port whose mutex `p` holds, for as long as it is held.
-fn state<'a>(p: &'a Producer) -> &'a mut PortState {
-    // SAFETY: `st` is reached only through this function, under the port's mutex the `Producer` token proves is held
-    // for `'a`; the callers take it once per token and do not keep two borrows of it.
-    unsafe { &mut *p.port.st.get() }
-}
-
 /// No push goes on `gpu_id`'s channel any more, and its port is free: called before the channel's pages can be freed or
 /// abandoned; waits for a push in progress on it. Idempotent.
 fn retire_port(gpu_id: u32) {
-    if let Some(p) = Producer::lock_gpu(gpu_id) {
+    if let Some(mut p) = Producer::lock_gpu(gpu_id) {
         p.port.ready.store(false, Ordering::Release);
-        *state(&p) = PortState::NONE;
+        *p.state_mut() = PortState::NONE;
         p.port.used.store(false, Ordering::Release);
     }
 }
@@ -246,7 +253,7 @@ pub(crate) fn ready_gpu(gpu_id: u32) -> bool {
 /// Whether the channel of `gpu_id` has its USERD in video memory: its GP_PUT goes through the GPU's BAR0 window, so
 /// each push needs the GPU's memory and with it the RM API node lock ([`push_on`]). False without a port.
 pub(crate) fn userd_in_video(gpu_id: u32) -> bool {
-    Producer::lock_gpu(gpu_id).is_some_and(|p| !state(&p).userd_sysmem)
+    Producer::lock_gpu(gpu_id).is_some_and(|p| !p.state().userd_sysmem)
 }
 
 /// Builds and initialises the channel once GSP-RM is up (`uvm_kchan=1`), in the boot's best-effort steps before the
@@ -288,22 +295,22 @@ pub(crate) fn bring_up(g: &mut Ga10xGpu) {
         ..PortState::NONE
     };
     let (r, queued) = {
-        let Some(p) = claim_port(g.gpu_id) else {
+        let Some(mut p) = claim_port(g.gpu_id) else {
             ga10x_gsp::error(g.pci, b"uvm kchan: no free push port\0", 0, 0, 0, 0);
             return;
         };
-        *state(&p) = st;
+        *p.state_mut() = st;
         p.port.ready.store(true, Ordering::Release);
         // `channel_init`: the CE's SET_OBJECT, then GP100_UVM_SW on the SW subchannel
         let copy = copy.unwrap_or(0);
-        let r = push_locked(&p, Some(&g.mem), |p| {
+        let r = push_locked(&mut p, Some(&g.mem), |p| {
             p.ce_init(copy)?;
             p.host_init()
         });
         if r.is_err() {
             p.port.ready.store(false, Ordering::Release);
         }
-        (r, state(&p).queued)
+        (r, p.state().queued)
     };
     if r == Err(ETIMEDOUT) {
         crate::uvm_r620::kchan_broken(g.gpu_id);
@@ -342,8 +349,8 @@ pub(crate) fn push_on(
     f: impl FnOnce(&mut Push<Slot<'_>>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
     let r = {
-        let p = Producer::lock_gpu(gpu_id).ok_or(EIO)?;
-        push_locked(&p, vram, f)
+        let mut p = Producer::lock_gpu(gpu_id).ok_or(EIO)?;
+        push_locked(&mut p, vram, f)
     };
     if r == Err(ETIMEDOUT) {
         // no push is served any more: pageable faults on this GPU are off now, not only when its r620 buffer unlinks
@@ -355,7 +362,7 @@ pub(crate) fn push_on(
 /// [`push_wait`] on the port whose mutex `p` holds. `vram` is the GPU's memory, through whose BAR0 window GP_PUT is
 /// written when USERD is in video memory; without it such a channel refuses the push (`EIO`).
 fn push_locked(
-    p: &Producer,
+    p: &mut Producer,
     vram: Option<&Ga10xMem>,
     f: impl FnOnce(&mut Push<Slot<'_>>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
@@ -363,7 +370,7 @@ fn push_locked(
     if !port.ready.load(Ordering::Acquire) {
         return Err(EIO);
     }
-    let u = state(p);
+    let u = p.state_mut();
     let copy = u.copy.ok_or(EIO)?;
     if !u.userd_sysmem && vram.is_none() {
         return Err(EIO);

@@ -427,7 +427,7 @@ fn write_arguments<S: Io>(
     let mode = if protected { PROTECTED } else { 0 };
     io.write32(DMEMC, (offset & 0xffff) | AUTO_WRITE | mode)?;
     for word in bytes.as_chunks::<4>().0 {
-        io.write32(DMEMD, u32::from_le_bytes(*word))?;
+        io.write32(DMEMD, crate::le::idx::u32(word, 0))?;
         if protected {
             io.read32(DMEMC)?;
         }

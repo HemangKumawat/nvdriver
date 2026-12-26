@@ -100,12 +100,12 @@ fn slice(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], Error> {
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, Error> {
     let b = slice(bytes, at, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+    Ok(crate::le::idx::u16(b, 0))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32, Error> {
     let b = slice(bytes, at, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(crate::le::idx::u32(b, 0))
 }
 
 #[derive(Clone, Copy)]

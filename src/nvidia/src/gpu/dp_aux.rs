@@ -77,10 +77,9 @@ pub fn dp_aux_read(
 
     for (idx, chunk) in out.chunks_mut(4).enumerate() {
         let w = io.read32(base + DP_AUX_DATA_IN_0 + (idx as u32) * 4)?;
-        let b = w.to_le_bytes();
-        for (j, dst) in chunk.iter_mut().enumerate() {
-            *dst = b[j];
-        }
+        let mut b = [0u8; 4];
+        crate::le::idx::put_u32(&mut b, 0, w);
+        crate::le::idx::copy(chunk, &b);
     }
     Ok(out.len())
 }
@@ -97,13 +96,9 @@ pub fn dp_aux_write(
     }
     let base = NV_PMGR_DP_AUX_BASE + (port as u32) * NV_PMGR_DP_AUX_STRIDE;
     for (idx, chunk) in data.chunks(4).enumerate() {
-        let mut word = [0u8; 4];
-        for (j, src) in chunk.iter().enumerate() {
-            word[j] = *src;
-        }
         io.write32(
             base + DP_AUX_DATA_OUT_0 + (idx as u32) * 4,
-            u32::from_le_bytes(word),
+            crate::le::u32(chunk, 0),
         )?;
     }
     io.write32(base + DP_AUX_ADDR, dpcd_addr)?;

@@ -110,7 +110,7 @@ pub fn pstate40_header(rom: &[u8], table: usize) -> Option<PState40Header> {
     {
         return None;
     }
-    let d7 = u32::from_le_bytes([head[7], head[8], head[9], head[10]]);
+    let d7 = crate::le::idx::u32(&head, 7);
     let entry_size = usize::from(base_size)
         .checked_add(usize::from(sub_size).checked_mul(usize::from(sub_count))?)?;
     let end = table

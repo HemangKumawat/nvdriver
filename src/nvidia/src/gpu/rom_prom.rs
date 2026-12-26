@@ -148,9 +148,11 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 let mut sum = 0u8;
                 while at < end {
                     let word = self.read(at, 4)?;
-                    for b in word.to_le_bytes() {
-                        sum = sum.wrapping_add(b)
-                    }
+                    sum = sum
+                        .wrapping_add(word as u8)
+                        .wrapping_add((word >> 8) as u8)
+                        .wrapping_add((word >> 16) as u8)
+                        .wrapping_add((word >> 24) as u8);
                     at = add(at, 4)?;
                 }
                 if sum != 0 {

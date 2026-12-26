@@ -458,14 +458,14 @@ fn checked_extent(rom: &[u8], limits: Limits) -> Result<usize, u32> {
 #[inline(never)]
 fn read_and_check_prom<I: Io>(io: &mut I, rom: &mut [u8], limits: Limits) -> Result<usize, u32> {
     for (index, chunk) in rom.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *chunk = read(io, PROM_BASE + (index as u32) * 4)?.to_le_bytes();
+        crate::le::idx::put_u32(chunk, 0, read(io, PROM_BASE + (index as u32) * 4)?);
     }
     let end = checked_extent(rom, limits)?;
     for (index, chunk) in rom[..end].as_chunks::<4>().0.iter().enumerate() {
         let word = read(io, PROM_BASE + (index as u32) * 4)?;
         // Integer compare: a slice compare would become a `memcmp` call, which the kernel
         // object check forbids.
-        if word != u32::from_le_bytes(*chunk) {
+        if word != crate::le::idx::u32(chunk, 0) {
             return Err(why(reason::PROM_MISMATCH, (index * 4) as u32));
         }
     }

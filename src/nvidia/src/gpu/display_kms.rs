@@ -81,10 +81,10 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
     }
 
     let manufacturer_id = u16::from_be_bytes([edid[8], edid[9]]);
-    let product_code = u16::from_le_bytes([edid[10], edid[11]]);
+    let product_code = crate::le::idx::u16(edid, 10);
 
     // Detailed Timing Descriptor #1 at offset 54.
-    let pclk_10khz = u16::from_le_bytes([edid[54], edid[55]]) as u32;
+    let pclk_10khz = crate::le::idx::u16(edid, 54) as u32;
     if pclk_10khz == 0 {
         return Err(NvStatus(0x25));
     }

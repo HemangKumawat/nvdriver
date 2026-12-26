@@ -444,8 +444,8 @@ impl<I: Io> Run<'_, '_, I> {
     fn non_ctx_load(&mut self) -> Step<(), I> {
         let list = self.inputs.non_ctx_load;
         for entry in list.as_chunks::<8>().0 {
-            let address = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-            let data = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let address = crate::le::idx::u32(entry, 0);
+            let data = crate::le::idx::u32(entry, 4);
             self.write(address, data)?;
         }
         Ok(())

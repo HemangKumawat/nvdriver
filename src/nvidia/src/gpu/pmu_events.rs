@@ -124,12 +124,7 @@ impl Default for Statistics {
 impl Statistics {
     /// `now` is the timer value read for this event (_nv059599rm).
     pub fn record(&mut self, now: u32, message: &[u8]) {
-        let stamp = u32::from_le_bytes([
-            message[STAMP_OFFSET],
-            message[STAMP_OFFSET + 1],
-            message[STAMP_OFFSET + 2],
-            message[STAMP_OFFSET + 3],
-        ]);
+        let stamp = crate::le::idx::u32(message, STAMP_OFFSET);
         let delay = now.wrapping_sub(stamp);
         self.count = self.count.wrapping_add(1);
         self.total = self.total.wrapping_add(u64::from(delay));

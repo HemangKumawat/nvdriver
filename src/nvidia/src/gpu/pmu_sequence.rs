@@ -316,8 +316,7 @@ impl Sequences {
 }
 
 fn descriptor(unit: u8, size: u8, command: Submitted) -> [u8; 12] {
-    let [low, mid_low, mid_high, high] = command.offset.to_le_bytes();
-    [
+    let mut out = [
         size,
         12,
         1,
@@ -326,11 +325,13 @@ fn descriptor(unit: u8, size: u8, command: Submitted) -> [u8; 12] {
         unit,
         0,
         0,
-        low,
-        mid_low,
-        mid_high,
-        high,
-    ]
+        0,
+        0,
+        0,
+        0,
+    ];
+    crate::le::idx::put_u32(&mut out, 8, command.offset);
+    out
 }
 
 #[cfg(test)]

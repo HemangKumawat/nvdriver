@@ -85,24 +85,10 @@ pub fn partition_mask<B: PartitionIo>(
     ))
 }
 fn read64(bytes: &[u8], offset: usize) -> Result<u64, NvStatus> {
-    let end = offset.checked_add(8).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    Ok(u64::from_le_bytes(
-        bytes
-            .get(offset..end)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?
-            .try_into()
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-    ))
+    crate::le::get::u64(bytes, offset).ok_or(NvStatus::INVALID_ARGUMENT)
 }
 fn read32(bytes: &[u8], offset: usize) -> Result<u32, NvStatus> {
-    let end = offset.checked_add(4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    Ok(u32::from_le_bytes(
-        bytes
-            .get(offset..end)
-            .ok_or(NvStatus::INVALID_ARGUMENT)?
-            .try_into()
-            .map_err(|_| NvStatus::INVALID_ARGUMENT)?,
-    ))
+    crate::le::get::u32(bytes, offset).ok_or(NvStatus::INVALID_ARGUMENT)
 }
 /// Real borrowed MemorySystem object; all untouched memory remains caller owned.
 pub struct MemoryState<'a> {

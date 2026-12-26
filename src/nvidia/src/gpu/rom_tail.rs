@@ -228,7 +228,7 @@ pub fn finish_selected<
         .as_chunks::<4>()
         .0
         .iter()
-        .fold(0u32, |sum, b| sum.wrapping_add(u32::from_le_bytes(*b)));
+        .fold(0u32, |sum, b| sum.wrapping_add(crate::le::idx::u32(b, 0)));
     let entries = state
         .descriptors
         .as_ref()

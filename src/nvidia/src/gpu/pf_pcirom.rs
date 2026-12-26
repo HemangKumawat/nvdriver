@@ -18,13 +18,7 @@ pub struct Comparison {
     pub status: NvStatus,
 }
 fn word_or_zero(image: &[u8], offset: usize) -> u16 {
-    let Some(end) = offset.checked_add(2) else {
-        return 0;
-    };
-    match image.get(offset..end) {
-        Some(bytes) => u16::from_le_bytes([bytes[0], bytes[1]]),
-        None => 0,
-    }
+    crate::le::get::u16(image, offset).unwrap_or(0)
 }
 /// Owned views have exactly the original declared lengths and cover valid
 /// backing. A present but empty primary has priority over a valid fallback.

@@ -96,7 +96,7 @@ fn decode(payload: &[u8], dmem_bytes: u32) -> Result<Init, Error> {
     if payload[0x22] != 0 {
         return Err(Error::Firmware(payload[0x22]));
     }
-    let word = |offset| u16::from_le_bytes([payload[offset], payload[offset + 1]]);
+    let word = |offset| crate::le::idx::u16(payload, offset);
     let mut offset = u32::from(word(0x18));
     let mut queues = [Queue {
         index: 0,

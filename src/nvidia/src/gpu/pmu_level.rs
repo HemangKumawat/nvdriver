@@ -569,8 +569,7 @@ pub struct BootWords {
 }
 
 fn field(record: &[u8], offset: usize) -> Option<u32> {
-    let bytes = record.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    crate::le::get::u32(record, offset)
 }
 
 /// The boot words of a loader descriptor record as the container stores it.

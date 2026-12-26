@@ -1355,6 +1355,7 @@ pub fn write_volt_device_pwm_entry(
                       // VOLT_DEVICE_SUPER (_nv060674rm): +0x08 switchDelayus, +0x0c voltageMinuV,
                       // +0x10 voltageMaxuV, +0x14 voltStepuV, +0x18/+0x1a u16 overrides (0).
     le::set::u32(buf, 0x08, 128);
+    // stock divergence SD-215: clamp device limits to `[650 mV, 1050 mV]` instead of stock's `[300 mV, 1300 mV]`.
     le::set::u32(buf, 0x0c, MIN_SAFE_VOLT_UV);
     le::set::u32(buf, 0x10, MAX_SAFE_VOLT_UV);
     le::set::u32(buf, 0x14, VOLT_STEP_UV);
@@ -1464,6 +1465,7 @@ pub fn write_volt_policy_grp_hdr(
 /// byte-for-byte against GV100 PMU ucode `0x25f37`).
 pub fn write_volt_policy_single_rail_entry(buf: &mut [u8; VOLT_POLICY_ENTRY_BYTES], rail_idx: u8) {
     le::idx::zero(buf);
+    // stock divergence SD-292: single-rail policy type 1 instead of stock's multi-step type 4.
     buf[0x00] = 0x01; // super.type = VOLT_POLICY_TYPE_SINGLE_RAIL (_nv018080rm)
     buf[0x06] = rail_idx; // railIdx (_nv060721rm: 0x6(%r12), PMU 0x25f39: ld.b [r13 + 6])
 }

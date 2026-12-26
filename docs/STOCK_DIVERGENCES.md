@@ -107,6 +107,26 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`volt_rail_equations`, comment `stock divergence SD-214`), `src/nvidia/src/gpu/pmu_volt.rs` (`VoltRailEquations::NONE`).
 - **Status**: Open.
 
+### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
+
+- **Stock**: 580.178.04 `_nv060674rm` (`0x9cfe55..0x9cfe68`) writes `voltageMinuV = 300,000` and `voltageMaxuV = 1,300,000` in the `VOLT_DEVICE` (`0x0e/0x00` class `0x13`) row (observed in recorded starts on Quadro GV100 and V100 PCIe). PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
+- **nvdriver**: Writes `650,000` and `1,050,000` (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`) while keeping the hardware PWM base and offset scale (`300 mV` / `1,000 mV`).
+- **Why**: Keeps a hard floor and ceiling on the PWM rail inside the PMU even if a limit calculation underflows or requests a higher voltage.
+- **Stock's likely reason**: Guess: stock exposes the full hardware PWM range so lower idle V/F points and higher boost bins round inside the device range without clamping.
+- **Suspect it when**: V/F points computed by `PERF LOAD` below 650 mV round up to 650 mV (producing equal voltages on adjacent low-clock points), or a voltage above 1,050 mV is clamped.
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`).
+- **Status**: Open.
+
+### SD-292 — GV100 `VOLT_POLICY` sends single-rail type 1 instead of stock's multi-step type 4
+
+- **Stock**: 580.178.04 `_nv060722rm` (`0x9d5400..0x9d5460`) builds `VOLT_POLICY` (`0x0e/0x00` class `0x14`) as type `4` (`VOLT_POLICY_TYPE_SINGLE_RAIL_MULTI_STEP`, PMU `0x25f70..0x25f92`), with `interSwitchDelayus = 200` and `rampUpStepSizeuV = 50,000` (observed on Quadro GV100 and V100 PCIe).
+- **nvdriver**: Sends type `1` (`VOLT_POLICY_TYPE_SINGLE_RAIL`, `_nv060721rm` `0x9d4bb0`, PMU `0x25f37`) with `railIdx = 0`.
+- **Why**: The driver already steps the rail in increments of at most 25 mV (`next_volt_step_uv`) with settle waits between RPCs.
+- **Stock's likely reason**: Guess: stock delegates multi-step voltage ramps to the PMU policy in a single `VOLT_SET_VOLTAGE` RPC.
+- **Suspect it when**: A single `VOLT_SET_VOLTAGE` jump larger than 50 mV is issued without host-side stepping, or a PMU consumer inspects `VOLT_POLICY` type `4` ramp fields (none observed after `PMGR LOAD`).
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.

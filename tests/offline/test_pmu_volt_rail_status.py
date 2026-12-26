@@ -43,6 +43,8 @@ FUNCTIONS = [
     "read_vid0_pwm_pair",
     "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
+    "pmu_require_clean_reply",
+    "pmu_exec_clean_rpc",
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
@@ -84,6 +86,7 @@ FUNCTIONS = [
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
+    "runtime_pmu_volt_load_for_power",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -202,6 +205,7 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
+    assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
                   "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",

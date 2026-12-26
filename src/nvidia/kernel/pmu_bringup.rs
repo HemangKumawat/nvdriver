@@ -656,6 +656,12 @@ struct Persist {
     /// The PMU accepted both THERM groups in this session.
     #[cfg(not(nv_rs_edu_guest))]
     therm_loaded: bool,
+    /// Startup VOLT groups (`0x13`, `0x12` twice, `0x14`) and `VOLT_LOAD` (`0x0e/0x03`) in this
+    /// PMU session: `None` = not tried, `Some(true)` = THERM and all five VOLT posts got full
+    /// clean `AckOk` replies, `Some(false)` = failed, unclean, or PMU halted. Kept separate from
+    /// `start_volt_missed`.
+    #[cfg(not(nv_rs_edu_guest))]
+    volt_groups_loaded: Option<bool>,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -718,6 +724,7 @@ impl Persist {
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
+                (&raw mut (*place).volt_groups_loaded).write(None);
                 (&raw mut (*place).fan).write(None);
             }
             Self::initialise_rpc_scratch(place);
@@ -5398,6 +5405,9 @@ fn runtime_startup_pmu_volt_and_pmgr(
         power = runtime_pmu_power_upload_groups(io);
     }
     log_card_rail(io, power.is_some());
+    if power.is_some() {
+        runtime_pmu_volt_load_for_power(io);
+    }
     // stock divergence SD-135: the fan close stages its groups from the image again.
     if field!(io, fan).is_none() {
         drop(field!(io, pmu_vbios).take());
@@ -6554,6 +6564,7 @@ fn cleanup(
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
         (*persist).status_shape = None;
+        (*persist).volt_groups_loaded = None;
         // stock divergence SD-135: a PMU that may still run keeps its fan session.
         if pmu_stopped {
             (*persist).fan = None;
@@ -6934,6 +6945,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Stage 25 (fuse bits, scaled value, version with bit 8 for a wrong one): the speed fuse as the PMU read it. No line:
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
+// Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
+// groups and VOLT_LOAD sent without a voltage raise).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7682,6 +7695,7 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     }
     field!(io, transport).mark_falcon_halted();
     *field!(io, status_shape) = None;
+    *field!(io, volt_groups_loaded) = Some(false);
     field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
     true
 }
@@ -7818,7 +7832,7 @@ fn pmu_read_vid_pwm(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 fn pmu_exec_boardobjgrp_rpc(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
-    rpc: &mut [u8; pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD],
+    rpc: &mut [u8],
     scratch_bytes: usize,
     fixed_surface: Option<pmu_fbq::FixedSurface>,
 ) -> (u32, pmu_fbq::PmuFanLoadReply) {
@@ -7835,6 +7849,33 @@ fn pmu_exec_boardobjgrp_rpc(
         (outcome.status, reply)
     };
     (pmu_finish_rpc_status(io, gpu_id, result), reply)
+}
+
+/// Requires a published, full, regular `AckOk` reply from the PMU. An unclean
+/// or private short reply whose untouched caller status stayed `0` becomes
+/// `0xc0` (`Err(INVALID_STATE)`) and checks for a PMU halt (stock divergence SD-28).
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_require_clean_reply(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    st: u32,
+    reply: pmu_fbq::PmuFanLoadReply,
+) -> u32 {
+    if st != 0 {
+        return st;
+    }
+    if reply == pmu_fbq::PmuFanLoadReply::AckOk {
+        return 0;
+    }
+    pmu_finish_rpc_status(io, gpu_id, Err(pmu_fbq::INVALID_STATE))
+}
+
+/// Executes one low-queue RPC and requires a full, regular `AckOk` reply (SD-28).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_clean_rpc(io: &mut PmuIo<'_, '_>, gpu_id: u32, rpc: &mut [u8]) -> u32 {
+    let (st, reply) = pmu_exec_boardobjgrp_rpc(io, gpu_id, rpc, 0, None);
+    pmu_require_clean_reply(io, gpu_id, st, reply)
 }
 
 /// Sends one board object group RPC. Returns the status, and whether the reply
@@ -7867,15 +7908,15 @@ fn pmu_exec_volt_grp_rpc(
     copy_out: bool,
     scratch_bytes: usize,
 ) -> u32 {
-    pmu_exec_unit_grp_rpc(
+    let (st, reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_VOLT,
         class_id,
         copy_out,
         scratch_bytes,
-    )
-    .0
+    );
+    pmu_require_clean_reply(io, gpu_id, st, reply)
 }
 
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
@@ -9016,6 +9057,7 @@ fn runtime_pmu_volt_ask(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> (u32, u32) {
+    *field!(io, volt_groups_loaded) = Some(false);
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let Some(initial_pwm) = pmu_read_vid_pwm(io) else {
         return (0x80, 0x80);
@@ -9148,12 +9190,37 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     }
 
     let mut load_rpc = pmu_volt::build_volt_load_rpc();
-    let load_res = {
-        let transport = field!(io, transport);
-        transport.execute(io, &mut load_rpc)
-    };
-    let load_st = pmu_finish_rpc_status(io, gpu_id, load_res);
+    let load_st = pmu_exec_clean_rpc(io, gpu_id, &mut load_rpc);
+    if load_st == 0 && *field!(io, therm_loaded) {
+        *field!(io, volt_groups_loaded) = Some(true);
+    }
     (load_st, load_st)
+}
+
+/// Sends the VOLT groups (`0x13`, `0x12`, `0x14`) and `VOLT_LOAD` (`0x0e/0x03`) when the
+/// power groups ran without a startup voltage raise, matching stock (`_nv060701rm`,
+/// `_nv060702rm`) so later `PERF LOAD` has a `VOLT_RAIL` group (PMU `0x204b1`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
+    if field!(io, volt_groups_loaded).is_some() {
+        return;
+    }
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let (load_st, diag_load_st) = runtime_pmu_volt_load(io, None);
+    let st = if load_st != 0 {
+        load_st
+    } else if *field!(io, volt_groups_loaded) != Some(true) {
+        0x20b
+    } else {
+        0
+    };
+    *field!(io, budget) = saved_budget;
+    // SAFETY: the logger consumes only scalar diagnostic values.
+    unsafe { nv_rs_pmu_power_log(gpu_id, 27, 1, st, diag_load_st) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]

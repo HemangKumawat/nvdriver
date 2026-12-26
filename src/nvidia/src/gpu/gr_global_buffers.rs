@@ -8,9 +8,9 @@
 //! (without 3D only indexes 6..9), then calls Graphics+d20:
 //!
 //! * GM107 and GM108 (chip HAL 0x18 and 0x19): `_nv031653rm`;
-//! * GV100 (chip HAL 0x23): `_nv031654rm`, which answers indexes 4 (GFXP pool),
-//!   5 (GFXP control block) and 6 (FECS event, 0x10000) itself and passes every other
-//!   index to `_nv031653rm`.
+//! * GP102/GP104 (chip HAL 0x1e and 0x1f) and GV100 (chip HAL 0x23): `_nv031654rm`,
+//!   which answers indexes 4 (GFXP pool), 5 (GFXP control block) and 6 (FECS event,
+//!   0x10000) itself and passes every other index to `_nv031653rm`.
 //!
 //! `_nv031653rm` by index:
 //!
@@ -24,7 +24,7 @@
 //!
 //! GPU+4110 is GPU+878 `_nv030768rm` (0x80000 on all three chips) rounded up to four.
 //!
-//! Graphics+d88 is `_nv031651rm` on GM107/GM108 and `_nv031652rm` on GV100. Both cache
+//! Graphics+d88 is `_nv031651rm` on GM107/GM108 and `_nv031652rm` on GP102/GP104/GV100. Both cache
 //! their result at GRinfo+8 on the first call. The TPC count they read is Graphics+c90
 //! `_nv033010rm`: the measured count once InitLocked has set GRinfo+530, the product of
 //! GPU+420 ids 0x14 and 0x17 before. The GV100 transcript value 0x982c00 is the result
@@ -121,6 +121,48 @@ pub const GM10X_FAMILY: Family = Family {
     gr_15c1: false,
     kgr_1a8: false,
     attribute: Attribute::Maxwell1,
+};
+
+/// GP102 and GP104 (chip HAL 0x1e and 0x1f): GPU+420 `_nv030622rm` (`.rodata+0x4c67b40`,
+/// bound by `_nv005980rm`, 6 GPCs x 5 TPCs, 3 PPCs/GPC, 2 TPCs/PPC max).
+pub const GP104: Chip = Chip {
+    id_14: 6,
+    id_17: 5,
+    id_1c: 3,
+    id_1e: 2,
+    id_25: 12,
+    // Id 0x2f is outside the table (0x14..=0x2a); `_nv030622rm` returns zero.
+    id_2f: 0,
+};
+
+/// GP102 and GP104 (chip HAL 0x1e and 0x1f): bundle CB `0x3000`, pagepool `0x20000`,
+/// attribute CB `0x627400` before `InitLocked` (30 TPCs, 6 GPCs).
+///
+/// Verified from stock 580.178.04 `nv-kernel.o_binary` disassembly:
+/// - `GR+b00` `_nv031673rm` (`_nv005886rm`) -> `grinfo_14 = 0x320`, `grinfo_c = 0x4b0`,
+///   `grinfo_1c = 0x800`, `grinfo_18 = 0xc00` via `_nv031721rm`;
+/// - `GR+ba0` `_nv031641rm` (`_nv005887rm`) -> `grinfo_34 = 0x30`;
+/// - `GR+10d8` `_nv031620rm` (`_nv005888rm`) -> `grinfo_20 = 0xba8`, `grinfo_28 = 0xba8`,
+///   `grinfo_2c = 0xde0`, `grinfo_40 = 0x200`;
+/// - `GR+d20` `_nv031654rm`, `GR+d80` `_nv033724rm`, `GR+d88` `_nv031652rm` (`_nv005887rm`);
+/// - `GR+15c0 = true`, `GR+15c1 = true` (`_nv005782rm`), `KGR+1a8 = true` (`_nv005795rm`).
+pub const GP104_FAMILY: Family = Family {
+    chip: GP104,
+    buffers: Buffers {
+        grinfo_c: 0x4b0,
+        grinfo_14: 0x320,
+        grinfo_18: 0xc00,
+        grinfo_1c: 0x800,
+        grinfo_20: 0xba8,
+        grinfo_28: 0xba8,
+        grinfo_2c: 0xde0,
+        grinfo_40: 0x200,
+    },
+    grinfo_34: 0x30,
+    gr_15c0: true,
+    gr_15c1: true,
+    kgr_1a8: true,
+    attribute: Attribute::Volta,
 };
 
 /// GP106 (Pascal GP10x, 2 GPCs x 5 TPCs, 2 PPCs/GPC, 3 TPCs/PPC max).

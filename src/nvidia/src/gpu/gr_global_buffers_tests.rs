@@ -51,6 +51,34 @@ fn gm10x_sizes_from_the_original_chip_hal() {
 }
 
 #[test]
+fn gp104_sizes_reproduce_the_580_rules() {
+    let family = GP104_FAMILY;
+    assert_eq!(bundle_cb(&family), Some(size(0x3000, 0x100)));
+    assert_eq!(pagepool(&family, false), Some(size(0x2_0000, 0x100)));
+    assert_eq!(pagepool(&family, true), Some(size(0x1000, 0x100)));
+    let before_init = tpcs_before_init(&family.chip).unwrap();
+    assert_eq!(before_init, 30);
+    // PES capacity = 6 GPCs * 3 PPCs/GPC * 2 TPCs/PPC = 36 > 30 TPCs;
+    // gr_15c1 = true selects grinfo_20 (0xba8); kgr_1a8 = true adds 0x1_0000.
+    let attribute = attribute_cb(&family, before_init, 6).unwrap();
+    assert_eq!(attribute, size(0x62_7400, 0x1000));
+    assert_eq!(0x8000_0000 | (attribute.bytes >> 7), 0x8000_c4e8);
+    assert_eq!(
+        bundle_cb(&family).unwrap().bytes
+            + pagepool(&family, false).unwrap().bytes
+            + attribute.bytes,
+        0x64_a400
+    );
+    // Floorswept Tesla P4 topology (4 GPCs, 20 TPCs -> PES capacity 24):
+    // stock keeps the cached pre-InitLocked 0x627400, while post-InitLocked yields 0x41f800.
+    assert_eq!(attribute_cb(&family, 20, 4), Some(size(0x41_f800, 0x1000)));
+    // Clamping leaves GP104's default GRinfo words unchanged.
+    let mut buffers = family.buffers;
+    assert!(fecs::clamp_buffers(&family.chip, &mut buffers));
+    assert_eq!(buffers, family.buffers);
+}
+
+#[test]
 fn gp106_sizes_reproduce_the_allocation_constants() {
     let family = GP106_FAMILY;
     assert_eq!(bundle_cb(&family), Some(size(0x3000, 0x100)));

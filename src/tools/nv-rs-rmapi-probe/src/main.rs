@@ -61,15 +61,19 @@ const fn iowr_escape(nr: u8, size: usize) -> u64 {
     (IOC_READ_WRITE << 30) | ((size as u64) << 16) | ((ESCAPE_IOC_TYPE as u64) << 8) | (nr as u64)
 }
 
+/// Parses a nonempty ASCII decimal `u32` with no sign or trailing characters.
+fn parse_decimal_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// The `Device Minor: N` value of a GPU's `/proc/driver/nvidia/gpus/<bdf>/information` page.
 fn parse_device_minor(info: &str) -> Option<u32> {
     info.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("Device Minor:")?;
-        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() || !rest.trim().starts_with(|c: char| c.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok()
+        parse_decimal_u32(rest.trim())
     })
 }
 
@@ -103,13 +107,10 @@ fn node_for_minor(minor: u32) -> PathBuf {
     Path::new(DEV_DIR).join(format!("nvidia-rs-rmapi-gpu{minor}"))
 }
 
-/// Name filter for fallback discovery: `nvidia-rs-rmapi-gpu<minor>` with a nonempty
-/// decimal minor, so stale leftovers like `nvidia-rs-rmapi-gpu0.bak` are not selected.
-fn fallback_name_ok(name: &str) -> bool {
-    let Some(suffix) = name.strip_prefix("nvidia-rs-rmapi-gpu") else {
-        return false;
-    };
-    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+/// Parses the decimal minor from `nvidia-rs-rmapi-gpu<minor>`, rejecting stale leftovers
+/// such as `nvidia-rs-rmapi-gpu0.bak` or out-of-range minors.
+fn fallback_minor(name: &str) -> Option<u32> {
+    parse_decimal_u32(name.strip_prefix("nvidia-rs-rmapi-gpu")?)
 }
 
 /// The RMAPI GPU node to probe: `--node` if given; otherwise the node named by a GPU
@@ -133,19 +134,23 @@ fn resolve_node(explicit: Option<&str>) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !fallback_name_ok(name) {
+            let Some(minor) = fallback_minor(name) else {
                 continue;
-            }
+            };
             // Accept only character devices; fs::metadata follows symlinks, so device
             // aliases stay eligible while regular-file leftovers do not.
             match fs::metadata(entry.path()) {
-                Ok(meta) if meta.file_type().is_char_device() => found.push(entry.path()),
+                Ok(meta) if meta.file_type().is_char_device() => {
+                    found.push((minor, entry.path()));
+                }
                 _ => {}
             }
         }
     }
-    found.sort();
-    found.into_iter().next()
+    found.sort_by(|(minor_a, path_a), (minor_b, path_b)| {
+        minor_a.cmp(minor_b).then_with(|| path_a.cmp(path_b))
+    });
+    found.into_iter().next().map(|(_, path)| path)
 }
 
 /// Opens `path` read-only just to prove the node answers the same client; prints one line.
@@ -231,6 +236,8 @@ fn main() -> ExitCode {
     // 2. The first escape of the device node: NV_ESC_QUERY_DEVICE_INTR.
     let mut intr = [0u32; 2];
     let request = iowr_escape(NV_ESC_QUERY_DEVICE_INTR, QUERY_DEVICE_INTR_BYTES);
+    // SAFETY: `session` is an open file descriptor for the GPU session node, `request` encodes
+    // an 8-byte `_IOWR` escape matching `intr`'s `[u32; 2]` layout, and `intr` is writable.
     let rc = unsafe { ioctl(session_fd(&session), request, intr.as_mut_ptr()) };
     if rc < 0 {
         let error = io::Error::last_os_error();
@@ -314,6 +321,9 @@ mod tests {
         );
         assert_eq!(parse_device_minor("Model: \t\t Quadro RTX 6000\n"), None);
         assert_eq!(parse_device_minor("Device Minor: \t N/A\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t 1 (gpu 2)\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t 0x10\n"), None);
+        assert_eq!(parse_device_minor("Device Minor: \t +1\n"), None);
     }
 
     #[test]
@@ -329,12 +339,14 @@ mod tests {
     }
 
     #[test]
-    fn fallback_name_requires_a_decimal_minor() {
-        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu0"));
-        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu12"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu0.bak"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu1~"));
-        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpux"));
+    fn fallback_minor_requires_a_decimal_u32_minor() {
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu0"), Some(0));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu2"), Some(2));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu12"), Some(12));
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu0.bak"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu1~"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpux"), None);
+        assert_eq!(fallback_minor("nvidia-rs-rmapi-gpu999999999999"), None);
     }
 }

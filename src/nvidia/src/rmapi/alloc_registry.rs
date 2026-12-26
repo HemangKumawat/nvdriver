@@ -1200,21 +1200,33 @@ impl DmaMapLedger {
         Self::pop_for_alloc_record(slots, alloc_ptr).map_or(0, |r| r.dm_ptr)
     }
 
+    /// Drain one device starting from `*cursor = 0` while the caller holds the allocation lock
+    /// across all pops. Deletion can backshift another matching record into the vacated slot, so
+    /// `*cursor` advances only when the current slot does not match `dev_ptr`.
+    pub fn pop_for_retirement(
+        slots: &mut [Option<DmaMapRecord>],
+        dev_ptr: usize,
+        cursor: &mut usize,
+    ) -> Option<DmaMapRecord> {
+        if dev_ptr == 0 {
+            return None;
+        }
+        while *cursor < slots.len() {
+            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr) {
+                return Self::remove_at_record(slots, *cursor);
+            }
+            *cursor += 1;
+        }
+        None
+    }
+
     /// Linear in the slot count; it runs only when a device goes away.
     pub fn pop_for_dev_record(
         slots: &mut [Option<DmaMapRecord>],
         dev_ptr: usize,
     ) -> Option<DmaMapRecord> {
-        if dev_ptr == 0 {
-            return None;
-        }
-        match slots
-            .iter()
-            .position(|s| s.is_some_and(|r| r.dev_ptr == dev_ptr))
-        {
-            Some(i) => Self::remove_at_record(slots, i),
-            None => None,
-        }
+        let mut cursor = 0;
+        Self::pop_for_retirement(slots, dev_ptr, &mut cursor)
     }
 
     /// Linear in the slot count; it runs only when a device goes away.
@@ -2528,6 +2540,72 @@ mod tests {
         // Allocation destroy drains remaining map for 0x1000 (0xd2).
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0xa2);
         assert_eq!(DmaMapLedger::pop_for_alloc(&mut slots, 0x1000), 0);
+    }
+
+    #[test]
+    fn dma_map_ledger_pop_for_retirement_drains_wrapped_clusters_and_preserves_other_devices() {
+        extern crate std;
+        use std::vec::Vec;
+
+        const LEN: usize = 16;
+        let mut slots = [None; LEN];
+        let keys: Vec<_> = (1..)
+            .filter(|&k| DmaMapLedger::home(LEN, k) == LEN - 2)
+            .take(8)
+            .collect();
+        for (i, &key) in keys.iter().enumerate() {
+            let dev = if i % 3 == 0 { 1 } else { 2 };
+            let needs_sync = i == 2;
+            assert!(
+                DmaMapLedger::insert_with_sync(&mut slots, key, 1, dev, key, needs_sync).is_ok()
+            );
+        }
+        let mut cursor = 0;
+        let mut drained = Vec::new();
+        let mut synced = 0usize;
+        while let Some(map) = DmaMapLedger::pop_for_retirement(&mut slots, 2, &mut cursor) {
+            if map.needs_sync {
+                synced += 1;
+            }
+            drained.push(map.dm_ptr);
+        }
+        drained.sort_unstable();
+        assert_eq!(drained, [keys[1], keys[2], keys[4], keys[5], keys[7]]);
+        assert_eq!(synced, 1);
+        assert_eq!(cursor, LEN);
+        for i in [0, 3, 6] {
+            assert_eq!(DmaMapLedger::find(&slots, keys[i], 1, 1), keys[i]);
+        }
+    }
+
+    #[test]
+    fn dma_map_ledger_pop_for_retirement_handles_zero_dev_empty_and_exhausted_cursor() {
+        let mut empty: [Option<DmaMapRecord>; 0] = [];
+        let mut cursor = 0;
+        assert_eq!(
+            DmaMapLedger::pop_for_retirement(&mut empty, 1, &mut cursor),
+            None
+        );
+        assert_eq!(cursor, 0);
+
+        let mut slots = [None; 4];
+        assert!(DmaMapLedger::insert(&mut slots, 0x1000, 1, 0xd1, 0xa1));
+
+        let mut zero_cursor = 0;
+        assert_eq!(
+            DmaMapLedger::pop_for_retirement(&mut slots, 0, &mut zero_cursor),
+            None
+        );
+        assert_eq!(zero_cursor, 0);
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 1, 0xd1), 0xa1);
+
+        let mut past_end = slots.len();
+        assert_eq!(
+            DmaMapLedger::pop_for_retirement(&mut slots, 0xd1, &mut past_end),
+            None
+        );
+        assert_eq!(past_end, slots.len());
+        assert_eq!(DmaMapLedger::find(&slots, 0x1000, 1, 0xd1), 0xa1);
     }
 
     #[test]

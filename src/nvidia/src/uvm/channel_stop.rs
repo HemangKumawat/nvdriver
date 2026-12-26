@@ -33,10 +33,11 @@ pub enum ChannelStop {
 
 /// Retention state for a backend with one page tree per GPU VA space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
 pub enum TreeHold {
     /// Every channel stop in the GPU VA space was confirmed.
     #[default]
-    Normal,
+    Normal = 0,
     /// A channel in it was not confirmed stopped while the GPU VA space is still registered
     /// (`va_space::Backend::hold_gpu_va_space`). The tree stays in use as before.
     Unstopped,
@@ -59,6 +60,69 @@ impl TreeHold {
     /// Only registered trees participate in eager managed mappings and their rollback.
     pub fn takes_new_mappings(self) -> bool {
         matches!(self, Self::Normal | Self::Unstopped)
+    }
+}
+
+/// Records one outstanding invalidation against a concrete page-table root and
+/// the acknowledgement epoch it must pass before managed backing is released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootAck {
+    root: u64,
+    acked_before: u64,
+}
+
+impl RootAck {
+    /// Captures the current epoch of `root`; [`Self::waits_for`] stays `true`
+    /// while `root` remains at or before `current_epoch` (including at
+    /// `u64::MAX`, without overflowing).
+    pub fn next(root: u64, current_epoch: u64) -> Self {
+        Self {
+            root,
+            acked_before: current_epoch,
+        }
+    }
+
+    pub fn waits_for(&self, live_root: u64, live_epoch: u64) -> bool {
+        live_root == self.root && live_epoch <= self.acked_before
+    }
+}
+
+/// Pending invalidation state for one concrete page-table root. `Unset` makes
+/// the root unavailable for new PTEs immediately; its backing stays owned
+/// until that root acknowledges the invalidation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TreeRetirement {
+    #[default]
+    Current = 0,
+    FlushPending,
+    Unset,
+}
+
+impl TreeRetirement {
+    pub fn needs_flush(self) -> bool {
+        self != Self::Current
+    }
+
+    pub fn is_unset(self) -> bool {
+        self == Self::Unset
+    }
+
+    pub fn defer_flush(&mut self) {
+        if *self == Self::Current {
+            *self = Self::FlushPending;
+        }
+    }
+
+    pub fn mark_unset(&mut self) {
+        *self = Self::Unset;
+    }
+
+    /// Returns `true` if the confirmed flush allows the root's destruction.
+    pub fn confirm_flush(&mut self) -> bool {
+        let destroy = self.is_unset();
+        *self = Self::Current;
+        destroy
     }
 }
 
@@ -210,5 +274,48 @@ mod tests {
             let (result, _) = run([Ok(0), Ok(0)], subdevice, graphics, false);
             assert_eq!(result.outcome(), ChannelStop::Stopped);
         }
+    }
+
+    #[test]
+    fn unconfirmed_invalidation_and_unset_remain_local_to_the_original_root() {
+        let mut old = TreeRetirement::default();
+        let mut unrelated = TreeRetirement::default();
+        assert!(!old.needs_flush());
+        assert!(!old.is_unset());
+
+        // FlushPending clears back to Current without destroying an active root.
+        old.defer_flush();
+        assert!(old.needs_flush());
+        assert!(!old.is_unset());
+        assert!(!old.confirm_flush());
+        assert!(!old.needs_flush());
+
+        // Unset cannot be downgraded by defer_flush and only allows destruction
+        // once confirm_flush acknowledges the invalidation.
+        old.defer_flush();
+        old.mark_unset();
+        old.defer_flush();
+        assert!(old.is_unset());
+        assert!(old.needs_flush());
+        assert!(!unrelated.needs_flush());
+        assert!(!unrelated.confirm_flush());
+        assert!(old.confirm_flush());
+        assert!(!old.needs_flush());
+        assert!(!old.is_unset());
+    }
+
+    #[test]
+    fn managed_retirement_ignores_replacement_roots_and_later_flushes() {
+        let expected = RootAck::next(17, 4);
+        assert!(expected.waits_for(17, 4));
+        assert!(expected.waits_for(17, 3));
+        assert!(!expected.waits_for(18, 0));
+        assert!(!expected.waits_for(17, 5));
+        assert!(!expected.waits_for(17, 6));
+
+        // Saturation at u64::MAX stays fail-closed rather than overflowing.
+        let max_ack = RootAck::next(17, u64::MAX);
+        assert!(max_ack.waits_for(17, u64::MAX));
+        assert!(!max_ack.waits_for(18, u64::MAX));
     }
 }

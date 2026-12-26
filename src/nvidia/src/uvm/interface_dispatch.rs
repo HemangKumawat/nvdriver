@@ -1792,12 +1792,34 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
+        self.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || Ok(()),
+        )
+    }
+
+    /// Publishes the page directory only after `confirm` succeeds so a failed
+    /// hardware-owner update leaves the previously published root intact.
+    pub fn set_page_directory_after(
+        &mut self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+        vidmem_aperture: bool,
+        pasid: u32,
+        confirm: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<u64, NvStatus> {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.check_address_space_active(va_space)?;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
+                confirm()?;
                 slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
                 slot.page_dir = Some(UvmPageDirectoryRoot {
                     phys: phys_address,
@@ -4866,6 +4888,54 @@ mod tests {
         assert_eq!(
             reg.set_page_directory(vas, 0x10_0000, 512, true, 0),
             Ok(0x10_0000)
+        );
+        // Validation errors reject before invoking the hardware confirmation closure.
+        let mut called = false;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0001, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(!called);
+        assert_eq!(
+            reg.set_page_directory_after(vas + 99, 0x20_0000, 256, false, 1, || {
+                called = true;
+                Ok(())
+            }),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
+        assert!(!called);
+
+        // A failed hardware confirmation leaves the published root and recovery PDE3 intact.
+        let timeout = crate::rmapi::status::TIMEOUT;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0000, 256, false, 1, || Err(timeout)),
+            Err(timeout)
+        );
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(
+            (
+                slot.page_dir,
+                slot.last_vidmem_pde3,
+                slot.page_dir_entries,
+                slot.page_dir_pasid,
+            ),
+            (
+                Some(UvmPageDirectoryRoot {
+                    phys: 0x10_0000,
+                    vidmem: true,
+                }),
+                0,
+                512,
+                0,
+            )
         );
         assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
 

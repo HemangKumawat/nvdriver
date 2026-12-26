@@ -46,6 +46,7 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+const ENOSPC: i32 = -28;
 #[cfg(not(nv_rs_edu_guest))]
 const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
@@ -11175,6 +11176,8 @@ pub struct RmapiGpu {
     pub boot0: u32,
     /// PCI class code (`pdev->class`: base, sub, programming interface).
     pub pci_class: u32,
+    /// Bitmask of minor numbers still draining on the C side; skipped when assigning a minor.
+    pub reserved_minors: u32,
 }
 
 /// One buffer the C side writes to user memory after `nv_rs_rmapi_execute`.
@@ -11729,6 +11732,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         revision: 0xa1,
         boot0: 0x1720_00a1,
         pci_class: 0x0300_00,
+        reserved_minors: 0,
     };
     assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu) }, 0);
     let node = unsafe { &mut *test_node.node };
@@ -12087,7 +12091,8 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 
-/// Gives the GPU the lowest minor number no listed GPU has and returns it.
+/// Gives the GPU the lowest minor number that no listed GPU has and that is not reserved, and returns it.
+/// Returns `-ENOSPC` if there is none.
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `gpu` is readable.
@@ -12104,11 +12109,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             return EINVAL;
         }
         let mut minor = 0u32;
-        while (0..node.gpus.len())
-            .filter_map(|index| node.gpus.card(index))
-            .any(|card| card.info.minor_number == minor)
+        while (minor as usize) < nv_rs_core::rmapi::client::MAX_GPUS
+            && ((gpu.reserved_minors & (1u32 << minor)) != 0
+                || (0..node.gpus.len())
+                    .filter_map(|index| node.gpus.card(index))
+                    .any(|card| card.info.minor_number == minor))
         {
             minor += 1;
+        }
+        if (minor as usize) >= nv_rs_core::rmapi::client::MAX_GPUS {
+            return ENOSPC;
         }
         let card = CardInfo {
             valid: 0,
@@ -12565,9 +12575,65 @@ fn add_test_gpu_with_function(
         revision: 0xa2,
         boot0,
         pci_class: 0x30000,
+        reserved_minors: 0,
     };
     assert!(unsafe { nv_rs_rmapi_gpu_add(node, &gpu) } >= 0);
     u32::from(bus) << 8
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn nv_rs_rmapi_gpu_add_skips_reserved_minors_until_released() {
+    let _lock = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let make_gpu = |bus: u8, reserved_minors: u32| RmapiGpu {
+        domain: 0,
+        bus,
+        slot: 0,
+        function: 0,
+        reserved: 0,
+        vendor: 0x10de,
+        device: 0x1db4,
+        irq: 0,
+        bar0: 0,
+        bar0_size: 0,
+        bar1: 0,
+        bar1_size: 0,
+        bar2: 0,
+        bar2_size: 0,
+        subsystem_vendor: 0x10de,
+        subsystem: 0,
+        revision: 0xa1,
+        boot0: 0x1400_00a1,
+        pci_class: 0x30000,
+        reserved_minors,
+    };
+    // SAFETY: `test_node.node` is initialized and owned by this test under the test engine lock.
+    unsafe {
+        assert_eq!(nv_rs_rmapi_gpu_add(test_node.node, &make_gpu(1, 0)), 0);
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 1, 0), 0);
+        // While minor 0 stays reserved for drain/teardown, a new probe takes minor 1.
+        assert_eq!(nv_rs_rmapi_gpu_add(test_node.node, &make_gpu(2, 1 << 0)), 1);
+        // Once minor 0 is released, a subsequent probe may reuse it.
+        assert_eq!(nv_rs_rmapi_gpu_add(test_node.node, &make_gpu(3, 0)), 0);
+        // When every minor is reserved (with minor 31 unoccupied), adding fails with -ENOSPC.
+        assert_eq!(
+            nv_rs_rmapi_gpu_add(test_node.node, &make_gpu(4, u32::MAX)),
+            ENOSPC
+        );
+        // Minor 31 remains selectable when minors 0..30 are reserved.
+        assert_eq!(
+            nv_rs_rmapi_gpu_add(test_node.node, &make_gpu(5, u32::MAX ^ (1u32 << 31))),
+            31
+        );
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 2, 0), 0);
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 3, 0), 0);
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 5, 0), 0);
+        nv_rs_rmapi_gpu_release_power_slot(0x0100);
+        nv_rs_rmapi_gpu_release_power_slot(0x0200);
+        nv_rs_rmapi_gpu_release_power_slot(0x0300);
+        nv_rs_rmapi_gpu_release_power_slot(0x0500);
+    }
 }
 
 /// An escape or parameter block: its size and the words that are not 0.

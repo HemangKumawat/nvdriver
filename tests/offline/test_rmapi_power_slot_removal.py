@@ -1,11 +1,15 @@
 """Check both removal phases at the C and Rust entrypoint boundary."""
 
 import re
+import subprocess
+import tempfile
 import unittest
 
 if __package__:
+    from .test_drm_master_lifecycle import cc_cmd
     from .test_rmapi_workqueues import ROOT, function
 else:
+    from test_drm_master_lifecycle import cc_cmd
     from test_rmapi_workqueues import ROOT, function
 
 
@@ -92,3 +96,106 @@ class PowerSlotRemovalTests(unittest.TestCase):
         self.assertEqual(body.count(call), 1)
         self.assertLess(body.index(call), body.index("power_limit_slot(gpu_id, false)"))
         self.assertEqual(node_rs.count("release_live_state("), 2)
+
+    def test_minor_stays_reserved_until_drain_and_teardown_finish(self):
+        reserve = "nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;"
+        release = "nv_rs_rmapi_release_minor(minor);"
+
+        remove = function("rmapi_node.c", "nv_rs_rmapi_node_gpu_remove_dev")
+        self.assertIn(
+            "minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live",
+            remove[: remove.index(reserve)],
+        )
+        self.assertEqual(remove.count(reserve), 1)
+        self.assertEqual(remove.count(release), 1)
+        first_unlock = remove.index("mutex_unlock(&nv_rs_rmapi_lock);")
+        self.assertLess(remove.index(reserve), first_unlock)
+        for step in (
+            "nv_rs_rmapi_drain_starts(minor);",
+            "nv_rs_gpu_owner_runtime_stop(owner);",
+            "proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);",
+            "device_destroy(nv_rs_compat_class,",
+            "misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);",
+        ):
+            self.assertLess(remove.index(step), remove.index(release))
+
+        source = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        add = re.search(r"^int nv_rs_rmapi_node_gpu_add_desc\(.*?^\}", source, re.M | re.S)
+        self.assertIsNotNone(add)
+        body = add.group()
+        sample = body.index("gpu.reserved_minors = nv_rs_rmapi_reserved_minors;")
+        self.assertLess(body.index("nv_rs_rmapi_lock_acquire();"), sample)
+        self.assertLess(sample, body.index("mutex_unlock(&nv_rs_rmapi_lock);"))
+        self.assertLess(
+            sample,
+            body.index("minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);"),
+        )
+        _, late_failure = body.split("result = misc_register(&node->misc);\n    if (result) {", 1)
+        late_failure = late_failure.split("\n    }", 1)[0]
+        parts = (
+            reserve,
+            "nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);",
+            "mutex_unlock(&nv_rs_rmapi_lock);",
+            "nv_rs_rmapi_drain_starts(minor);",
+            release,
+            "return result;",
+        )
+        self.assertEqual([late_failure.index(p) for p in parts],
+                         sorted(late_failure.index(p) for p in parts))
+
+        rel_fn = function("rmapi_node.c", "nv_rs_rmapi_release_minor")
+        rel_parts = (
+            "nv_rs_rmapi_lock_acquire();",
+            "nv_rs_rmapi_reserved_minors &= ~(1u << (unsigned int)minor);",
+            "mutex_unlock(&nv_rs_rmapi_lock);",
+        )
+        self.assertEqual([rel_fn.index(p) for p in rel_parts],
+                         sorted(rel_fn.index(p) for p in rel_parts))
+
+    def test_stale_generation_escapes_do_not_touch_reused_minor(self):
+        source = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        intr_fn = re.search(r"^static int nv_rs_rmapi_query_device_intr\(.*?^\}", source, re.M | re.S).group()
+        numa_fn = re.search(r"^static int nv_rs_rmapi_set_numa_status\(.*?^\}", source, re.M | re.S).group()
+        harness = "\n".join([
+            "#include <assert.h>", "#include <stdbool.h>", "#include <stdint.h>", "#include <string.h>",
+            "typedef uint8_t u8; typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64;",
+            "#define EINVAL 22", "#define EPERM 1", "#define CAP_SYS_ADMIN 21", "#define NV_RS_RMAPI_MAX_GPUS 4",
+            "struct file { void *private_data; };",
+            "struct nv_rs_rmapi_file { int gpu; unsigned int generation; };",
+            "struct nv_rs_rmapi_gpu_node { bool live; unsigned int generation;",
+            "    int (*read32)(void *, u64, u32 *); void *cookie; };",
+            "static int nv_rs_rmapi_lock, read_calls, numa_calls; static s32 last_numa = -1;",
+            "static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];",
+            "static void nv_rs_rmapi_lock_acquire(void) { assert(nv_rs_rmapi_lock++ == 0); }",
+            "static void mutex_unlock(int *l) { assert(--(*l) == 0); }",
+            "static bool capable(int cap) { (void)cap; return true; }",
+            "static bool nv_rs_gpu_slot_is_live_gen(u32 m, u32 g) {",
+            "    assert(nv_rs_rmapi_lock == 1);",
+            "    return m < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[m].live &&",
+            "           nv_rs_rmapi_gpu_nodes[m].generation == g; }",
+            "static bool nv_rs_gpu_slot_set_numa(u32 m, s32 st) {",
+            "    (void)m; assert(nv_rs_rmapi_lock == 1); numa_calls++; last_numa = st; return true; }",
+            "static int fake_rd(void *c, u64 off, u32 *v) {",
+            "    (void)c; assert(off == 0x100 && nv_rs_rmapi_lock == 1); read_calls++; *v = 0x55; return 0; }",
+            intr_fn, numa_fn,
+            "int main(void) {",
+            "    nv_rs_rmapi_gpu_nodes[0] = (struct nv_rs_rmapi_gpu_node){true, 2, fake_rd, NULL};",
+            "    struct nv_rs_rmapi_file stale = {0, 1}, live = {0, 2};",
+            "    struct file f_stale = {&stale}, f_live = {&live};",
+            "    u8 intr_buf[8] = {0xff}; s32 numa = 3;",
+            "    assert(nv_rs_rmapi_query_device_intr(&f_stale, intr_buf, 8) == 0);",
+            "    assert(read_calls == 0 && intr_buf[0] == 0);",
+            "    assert(nv_rs_rmapi_set_numa_status(&f_stale, (const u8 *)&numa, 4) == 0);",
+            "    assert(numa_calls == 0 && last_numa == -1);",
+            "    assert(nv_rs_rmapi_query_device_intr(&f_live, intr_buf, 8) == 0);",
+            "    assert(read_calls == 1 && intr_buf[0] == 0x55);",
+            "    assert(nv_rs_rmapi_set_numa_status(&f_live, (const u8 *)&numa, 4) == 0);",
+            "    assert(numa_calls == 1 && last_numa == 3);",
+            "    return 0; }",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = f"{tmp}/t.c", f"{tmp}/t"
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(harness)
+            subprocess.run(cc_cmd() + ["-O2", "-Wall", "-Wextra", src, "-o", exe], check=True)
+            subprocess.run([exe], check=True)

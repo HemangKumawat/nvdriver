@@ -162,7 +162,11 @@ check:
 	else \
 		echo "NOTE: skipping maintainer binary/header oracles (set NV_RS_ANALYSIS_ROOT to run 'make check-maintainer')"; \
 	fi
+# The Kepler 470 slot-map check needs the 470 nv-kernel.o_binary
+# (NV_RS_KEPLER_470_OBJECT); exit code 77 (SKIP) is accepted when that oracle is absent.
 check-maintainer:
+	cd $(ROOT) && test -f tools/generate_kepler_hal_slot_map.py
+	cd $(ROOT) && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 77
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check

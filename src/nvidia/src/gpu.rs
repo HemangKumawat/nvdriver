@@ -177,7 +177,10 @@ pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
+#[rustfmt::skip]
 pub mod kepler_hal_slot_map;
+#[cfg(test)]
+mod kepler_hal_slot_map_tests;
 pub mod kepler_pclock_1371c4;
 pub mod kernel_mc;
 pub mod l2_cache;

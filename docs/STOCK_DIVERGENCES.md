@@ -3473,13 +3473,21 @@ Existing entries keep their original numbers.
 - **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
   chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
   (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose `INTR_0` word is a PRI fault.
-  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. Stock's accessors do not test the words.
+  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. At runtime on GV100,
+  `gv100_irq_service::StormGuardedServicer::thread_service_into_with_sink` retries a PRI-fault word once via
+  `read_non_pri_fault` across `PFIFO_INTR_0`, `PFIFO_INTR_RUNLIST`, `PFIFO_INTR_PBDMA_ID`, `NV_PPBDMA_INTR_0/1`,
+  `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
+  writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
+  accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
-  read and write back error words at registers that may not exist.
+  read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
+  would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
 - **Stock's likely reason:** guess: stock never expects this register read to fail.
-- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
-  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
-- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit,
+  more than 16 PBDMAs exist and units above 15 are not cleared, or a persistently unreadable PFIFO status register
+  is quarantined by the storm breaker instead of written back.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`), `src/nvidia/src/gpu/gv100_irq_service.rs`
+  (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`).
 - **Status:** open.
 
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept

@@ -5,6 +5,7 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "sleep_buffer.h"
@@ -29,7 +30,21 @@ struct nv_rs_sleep_buffer {
 	struct nv_rs_retained retained;
 };
 
+static DEFINE_SPINLOCK(nv_rs_sleep_abandoned_lock);
 static LIST_HEAD(nv_rs_sleep_abandoned);
+
+static void nv_rs_sleep_abandoned_splice(u32 gpu_id, struct list_head *out)
+{
+	struct nv_rs_sleep_buffer *b, *next;
+
+	spin_lock(&nv_rs_sleep_abandoned_lock);
+	list_for_each_entry_safe(b, next, &nv_rs_sleep_abandoned, abandoned) {
+		if (b->gpu_id != gpu_id)
+			continue;
+		list_move_tail(&b->abandoned, out);
+	}
+	spin_unlock(&nv_rs_sleep_abandoned_lock);
+}
 
 void nv_rs_sleep_buffer_free(void *handle)
 {
@@ -52,17 +67,21 @@ void nv_rs_sleep_buffer_abandon(void *handle, u32 gpu_id)
 {
 	struct nv_rs_sleep_buffer *b = handle;
 
+	if (!b)
+		return;
+	spin_lock(&nv_rs_sleep_abandoned_lock);
 	b->gpu_id = gpu_id;
 	list_add(&b->abandoned, &nv_rs_sleep_abandoned);
+	spin_unlock(&nv_rs_sleep_abandoned_lock);
 }
 
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id)
 {
+	LIST_HEAD(batch);
 	struct nv_rs_sleep_buffer *b, *next;
 
-	list_for_each_entry_safe(b, next, &nv_rs_sleep_abandoned, abandoned) {
-		if (b->gpu_id != gpu_id)
-			continue;
+	nv_rs_sleep_abandoned_splice(gpu_id, &batch);
+	list_for_each_entry_safe(b, next, &batch, abandoned) {
 		list_del(&b->abandoned);
 		nv_rs_sleep_buffer_free(b);
 	}
@@ -75,13 +94,13 @@ static void nv_rs_sleep_buffer_free_retained(struct nv_rs_retained *r)
 
 void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id)
 {
+	LIST_HEAD(batch);
 	struct nv_rs_sleep_buffer *b, *next;
 
-	list_for_each_entry_safe(b, next, &nv_rs_sleep_abandoned, abandoned) {
+	nv_rs_sleep_abandoned_splice(gpu_id, &batch);
+	list_for_each_entry_safe(b, next, &batch, abandoned) {
 		struct nv_rs_pci *pci = b->pci;
 
-		if (b->gpu_id != gpu_id)
-			continue;
 		list_del(&b->abandoned);
 		/* The buffer belongs to the other list from here on. */
 		b->pci = NULL;
@@ -93,21 +112,29 @@ void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id)
 int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 {
 	struct nv_rs_sleep_buffer *b;
+	struct device *dev;
 	unsigned int order = NV_RS_SLEEP_MAX_ORDER;
 	u64 total = PAGE_ALIGN(bytes), left = total;
 
-	if (!pci || !left || !out)
+	if (!out)
 		return -EINVAL;
 	*out = NULL;
+	if (!pci || !bytes || !left)
+		return -EINVAL;
 	if (!nv_rs_pci_get(pci))
 		return -ENODEV;
+	dev = nv_rs_pci_device(pci);
+	if (!dev || nv_rs_pci_is_removed(pci)) {
+		nv_rs_pci_put(pci);
+		return -ENODEV;
+	}
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b) {
 		nv_rs_pci_put(pci);
 		return -ENOMEM;
 	}
 	b->pci = pci;
-	b->dev = nv_rs_pci_device(pci);
+	b->dev = dev;
 	/* enough for a buffer of single pages */
 	b->chunks = kvcalloc(left >> PAGE_SHIFT, sizeof(*b->chunks), GFP_KERNEL);
 	if (!b->chunks)
@@ -152,7 +179,7 @@ u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
 {
 	const struct nv_rs_sleep_buffer *b = handle;
 
-	if (!b || index >= b->count)
+	if (!b || !dma || index >= b->count)
 		return 0;
 	*dma = b->chunks[index].dma;
 	return PAGE_SIZE << b->chunks[index].order;

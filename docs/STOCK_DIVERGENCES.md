@@ -939,16 +939,14 @@ Existing entries keep their original numbers.
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
   subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
 - **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
-  each `partition/subpartition` whose count is above its last known value (physical partition numbers, as in stock), or
-  `unknown` if there is none. Known values are those at the start and at each line. A new error at the last address is
-  reported again; errors from before the runtime started are not, unless the partition could not be read then.
+  each `partition/subpartition` whose count is above its last readable value (physical partition numbers, as in stock).
+  Sampling starts before any startup memory-clock raise. An unreadable subpartition keeps its previous count.
+  A first readable count establishes a baseline without Xid 48 or clock backoff.
 - **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
   clock once per Xid 48 line, so one poll must not print several.
 - **Stock's likely reason:** guess: the address is needed to retire the page.
-- **Suspect it when:** a script finds no `physAddr` or no Xid 171, a line comes late or lists several places, the place
-  reads `unknown` (the total rose only because a partition with known counts could be read again), or a place is missing
-  (its count fell after the last line and rose again, but not above its known value).
-- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_risen_dbe`), `kernel-open/nvidia/gpu_owner.c`
+- **Suspect it when:** a script finds no `physAddr` or no Xid 171, or a line comes late or lists several places.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_dbe_increases`), `kernel-open/nvidia/gpu_owner.c`
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
@@ -957,8 +955,8 @@ Existing entries keep their original numbers.
   single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes
   `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
 - **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
-  so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
-  maximum. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
+  so a second overflow makes the count fall by 2^32 without reporting a rise on that poll. Later increases compare with
+  the new reading. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
   to its new reading if smaller (too low, never too high), and an already-established subpartition preserves its runtime
   delta even on a poll where a previously unreadable sibling subpartition is first observed and baselined at 0 (matching
   stock's per-subpartition session start without exposing pre-start errors). Counts from before the start are only in

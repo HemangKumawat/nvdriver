@@ -410,10 +410,7 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
-/* One line per poll, whatever the number of subpartitions: nvdriver-tune lowers the memory clock once per line.
- * Bit 2 * partition + subpartition of risen_subps is set where the count is above its last known value. The total can
- * rise without such a count, when a partition can be read again. If it could not be read at the start either, its old
- * counts are named without a new error. There is no address to print (stock divergence SD-112). */
+/* One line per poll for DBE increases over known baselines, without addresses (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
                            u32 active_ndiv, u32 risen_subps)
 {

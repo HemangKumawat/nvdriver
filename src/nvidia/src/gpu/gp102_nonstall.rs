@@ -133,26 +133,14 @@ impl Routing {
     /// transport/PRI fault and `Err(PtopError::IncompleteChain)` on a truncated chain so callers
     /// never mistake a failed probe for an unowned empty routing table.
     pub fn from_ptop(io: &mut impl Bar0, ce_present: u32) -> Result<Self, PtopError> {
-        let mut failed = false;
-        let words: [u32; 64] = core::array::from_fn(|i| {
-            if failed {
-                return 0;
-            }
-            match rd_checked(io, PTOP_DEVICE_INFO + (i as u32) * 4) {
-                Some(d) => d,
-                None => {
-                    failed = true;
-                    0
-                }
-            }
-        });
-        if failed {
-            return Err(PtopError::Bar0Failed);
-        }
         let mut r = Self::NONE;
-        for chain in crate::mmu::engine_discovery::Chains::new(&words) {
-            let Ok(chain) = chain else {
-                return Err(PtopError::IncompleteChain);
+        let mut cur = crate::mmu::engine_discovery::Chain::EMPTY;
+        for i in 0..64u32 {
+            let Some(d) = rd_checked(io, PTOP_DEVICE_INFO + i * 4) else {
+                return Err(PtopError::Bar0Failed);
+            };
+            let Some(chain) = cur.push(d) else {
+                continue;
             };
             let Some(enum_word) = chain.enumeration else {
                 continue;
@@ -176,6 +164,9 @@ impl Routing {
                 }
                 _ => {}
             }
+        }
+        if !cur.empty() {
+            return Err(PtopError::IncompleteChain);
         }
         Ok(r)
     }

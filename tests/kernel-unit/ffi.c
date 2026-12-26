@@ -46,7 +46,12 @@ void fixture_gpu_owner_retry(void *owner) { (void)owner; }
 int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
 void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
 
-struct nv_rs_irq_ops;
+struct nv_rs_irq_ops {
+    int (*mask)(void *context);
+    int (*unmask)(void *context);
+    unsigned int (*top)(void *context, unsigned int vector);
+    void (*thread)(void *context, unsigned int vector);
+};
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -89,6 +94,24 @@ void nv_rs_gpu_registry_unlock(size_t flags)
     if (flags || pthread_mutex_unlock(&registry_lock))
         abort();
 }
+
+static pthread_mutex_t gp102_events_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t nv_rs_gp102_events_lock(void)
+{
+    if (pthread_mutex_lock(&gp102_events_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_gp102_events_unlock(size_t flags)
+{
+    if (flags || pthread_mutex_unlock(&gp102_events_lock))
+        abort();
+}
+
+static u32 fixture_gp102_events_mask;
+void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
+u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
 
 /* The waits of the code under test do not sleep; the clock counts them as if they had. */
 static u64 fixture_waited_ns;
@@ -391,8 +414,31 @@ void *nv_rs_rmapi_current_tgid(bool retain)
     (void)retain;
     return &nv_rs_test_tgid_sentinel;
 }
-int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
-void nv_rs_rmapi_engine_events_later(void) {}
+static int fixture_gp102_ee_rc;
+static u32 fixture_gp102_ee_posts;
+static u32 fixture_gp102_ee_last_mask;
+static u32 fixture_gp102_ee_later;
+void fixture_gp102_engine_events_set(int rc)
+{
+    fixture_gp102_ee_rc = rc;
+    fixture_gp102_ee_posts = 0;
+    fixture_gp102_ee_last_mask = 0;
+    fixture_gp102_ee_later = 0;
+}
+void fixture_gp102_engine_events_counts(u32 *posts, u32 *last_mask, u32 *later)
+{
+    *posts = fixture_gp102_ee_posts;
+    *last_mask = fixture_gp102_ee_last_mask;
+    *later = fixture_gp102_ee_later;
+}
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    (void)gpu;
+    fixture_gp102_ee_posts++;
+    fixture_gp102_ee_last_mask = mask;
+    return fixture_gp102_ee_rc;
+}
+void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
@@ -1004,10 +1050,125 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     if (irq)
         *irq = 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
+static bool fixture_gp102_irq_on;
+static int fixture_gp102_irq_prepare_rc;
+static int fixture_gp102_irq_arm_rc;
+static int fixture_gp102_irq_close_rc;
+static u32 fixture_gp102_irq_prepares;
+static u32 fixture_gp102_irq_arms;
+static u32 fixture_gp102_irq_closes;
+static u32 fixture_gp102_irq_closes_lost;
+static u32 fixture_gp102_irq_unmasks;
+static u32 fixture_gp102_irq_masks;
+static u32 fixture_gp102_irq_allowed;
+static u32 fixture_gp102_irq_max_vectors;
+static const struct nv_rs_irq_ops *fixture_gp102_irq_ops;
+static void *fixture_gp102_irq_ctx;
+static int fixture_gp102_irq_sentinel;
+
+void fixture_gp102_irq_mock(bool enable, int prepare_rc, int arm_rc, int close_rc)
+{
+    fixture_gp102_irq_on = enable;
+    fixture_gp102_irq_prepare_rc = prepare_rc;
+    fixture_gp102_irq_arm_rc = arm_rc;
+    fixture_gp102_irq_close_rc = close_rc;
+    fixture_gp102_irq_prepares = 0;
+    fixture_gp102_irq_arms = 0;
+    fixture_gp102_irq_closes = 0;
+    fixture_gp102_irq_closes_lost = 0;
+    fixture_gp102_irq_unmasks = 0;
+    fixture_gp102_irq_masks = 0;
+    fixture_gp102_irq_allowed = 0;
+    fixture_gp102_irq_max_vectors = 0;
+    fixture_gp102_irq_ops = NULL;
+    fixture_gp102_irq_ctx = NULL;
+}
+void fixture_gp102_irq_close_rc_set(int close_rc)
+{
+    fixture_gp102_irq_close_rc = close_rc;
+}
+void fixture_gp102_irq_counts(u32 *prepares, u32 *arms, u32 *closes)
+{
+    *prepares = fixture_gp102_irq_prepares;
+    *arms = fixture_gp102_irq_arms;
+    *closes = fixture_gp102_irq_closes;
+}
+void fixture_gp102_irq_callback_counts(u32 *unmasks, u32 *masks)
+{
+    *unmasks = fixture_gp102_irq_unmasks;
+    *masks = fixture_gp102_irq_masks;
+}
+void fixture_gp102_irq_prepare_params(u32 *allowed, u32 *max_vectors)
+{
+    *allowed = fixture_gp102_irq_allowed;
+    *max_vectors = fixture_gp102_irq_max_vectors;
+}
+u32 fixture_gp102_irq_close_lost_count(void) { return fixture_gp102_irq_closes_lost; }
+void *fixture_gp102_irq_last_ctx(void) { return fixture_gp102_irq_ctx; }
+
+int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_rs_irq_ops *ops,
+                      void *ctx, void **out)
+{
+    (void)pci;
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_prepare\n", stderr);
+        abort();
+    }
+    if (!ops || !ops->mask || !ops->unmask || !ops->top || !ops->thread || !ctx || !out)
+        return -EINVAL;
+    fixture_gp102_irq_prepares++;
+    fixture_gp102_irq_allowed = allowed;
+    fixture_gp102_irq_max_vectors = max_vectors;
+    fixture_gp102_irq_ops = ops;
+    fixture_gp102_irq_ctx = ctx;
+    if (fixture_gp102_irq_prepare_rc == 0)
+        *out = &fixture_gp102_irq_sentinel;
+    return fixture_gp102_irq_prepare_rc;
+}
+int nv_rs_irq_arm(void *irq)
+{
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_arms++;
+    if (fixture_gp102_irq_arm_rc != 0)
+        return fixture_gp102_irq_arm_rc;
+    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
+        fixture_gp102_irq_unmasks++;
+        return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
+    }
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
+int nv_rs_irq_close(void *irq)
+{
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_close\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_closes++;
+    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->mask) {
+        fixture_gp102_irq_masks++;
+        (void)fixture_gp102_irq_ops->mask(fixture_gp102_irq_ctx);
+    }
+    return fixture_gp102_irq_close_rc;
+}
+int nv_rs_irq_close_lost(void *irq)
+{
+    if (!fixture_gp102_irq_on) {
+        fputs("unexpected kernel call: nv_rs_irq_close_lost\n", stderr);
+        abort();
+    }
+    if (irq != &fixture_gp102_irq_sentinel)
+        return -EINVAL;
+    fixture_gp102_irq_closes_lost++;
+    return fixture_gp102_irq_close_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
@@ -1025,7 +1186,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, co
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
-#define NV_RS_TEST_GSP_REGS 64u
+#define NV_RS_TEST_GSP_REGS 256u
 static bool gsp_regs_on;
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;

@@ -76,6 +76,7 @@ struct nv_rs_gpu_owner {
 #define NV_RS_RUNTIME_TICK_MS 200
 #define NV_RS_RUNTIME_FAST_TICK_MS 50
 static DEFINE_SPINLOCK(registry_lock);
+static DEFINE_SPINLOCK(gp102_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -235,6 +236,10 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static unsigned int gp102_events = 3;
+module_param(gp102_events, uint, 0444);
+MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool uvm_pma_window = false;
 module_param(uvm_pma_window, bool, 0444);
 MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
@@ -2225,6 +2230,10 @@ unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
+unsigned long nv_rs_gp102_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
+void nv_rs_gp102_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&gp102_events_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);

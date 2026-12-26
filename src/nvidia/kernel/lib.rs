@@ -70,6 +70,8 @@ mod ga10x_scrub;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp102_events;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]

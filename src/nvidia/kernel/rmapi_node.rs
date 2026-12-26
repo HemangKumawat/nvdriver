@@ -8496,6 +8496,28 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
+/// Drops `nv_rs_rm_api_lock`, runs `op` under `nv_rs_rmapi_node_lock`, and re-acquires
+/// `nv_rs_rm_api_lock` in the same order as `deactivate_runtime` (preserving lock ordering with
+/// `ga10x::open`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` and no other locks.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
+    // SAFETY: Caller holds `nv_rs_rm_api_lock` and no other locks; releasing it around
+    // `nv_rs_rmapi_node_lock` preserves lock ordering with `ga10x::open`.
+    unsafe {
+        nv_rs_rm_api_unlock();
+        nv_rs_rmapi_node_lock();
+    }
+    op();
+    // SAFETY: Balances the `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_unlock` calls above.
+    unsafe {
+        nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_lock();
+    }
+}
+
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
@@ -8510,6 +8532,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             nv_rs_rm_api_unlock();
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -8571,6 +8595,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::gp102_events::awaits_release(pci) {
+                with_rmapi_node_lock_from_api(&mut || {
+                    crate::gp102_events::release_stopped(pci);
+                });
+            }
         }
         Ok(())
     }
@@ -8987,6 +9018,8 @@ pub(crate) mod test_locks {
         pub(super) static LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(super) static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(crate) static TRYLOCK_BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(crate) static TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(crate) static AFTER_TRYLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         /// A signal is pending.
         pub(super) static INTERRUPTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -9012,7 +9045,18 @@ pub(crate) mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
-        i32::from(!TRYLOCK_BUSY.replace(false))
+        let rem = TRYLOCK_BUSY_COUNT.get();
+        if rem > 0 {
+            TRYLOCK_BUSY_COUNT.set(rem - 1);
+            return 0;
+        }
+        if TRYLOCK_BUSY.replace(false) {
+            return 0;
+        }
+        if let Some(hook) = AFTER_TRYLOCK.take() {
+            hook();
+        }
+        1
     }
 
     #[unsafe(no_mangle)]

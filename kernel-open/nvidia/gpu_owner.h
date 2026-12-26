@@ -173,4 +173,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
+unsigned int nv_rs_gp102_events(void);
+unsigned long nv_rs_gp102_events_lock(void);
+void nv_rs_gp102_events_unlock(unsigned long flags);
 #endif

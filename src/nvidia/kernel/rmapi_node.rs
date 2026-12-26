@@ -6849,6 +6849,9 @@ unsafe fn finish_runtime_activation(
         if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
             log.clear();
         }
+        if let Some(log) = node.gpus.power_log_mut(gpu_id) {
+            log.clear();
+        }
         if let Some(log) = node.gpus.util_log_mut(gpu_id) {
             log.clear();
         }
@@ -7590,11 +7593,9 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (100..=450_000).contains(mw)) {
-            f.live_power_mw = mw;
-        } else {
-            f.live_power_mw = 0;
-        }
+        let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
+        f.live_power_mw = power_mw.unwrap_or(0);
+        let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
         #[cfg(test)]
         let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
         #[cfg(not(test))]
@@ -7640,6 +7641,11 @@ pub(crate) unsafe fn update_live_telemetry(
             && let Some(log) = node.gpus.clock_log_mut(gpu_id)
         {
             log.note(gpc_khz, mclk_khz, || now);
+        }
+        if let (Some(time), Some(mw)) = (now, gv100_power_mw)
+            && let Some(log) = node.gpus.power_log_mut(gpu_id)
+        {
+            log.note(time, mw);
         }
         if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
             log.note(mem_pct, gpu_pct, video_util, now);
@@ -7806,6 +7812,19 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
         assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
         assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
+
+        fixture_mmio_set(0x9400, 0x6000_0000);
+        update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
+        fixture_mmio_set(0x9400, 0x7000_0000);
+        update_live_telemetry(pci, 850_000, None, Some(0), None, true);
+        fixture_mmio_set(0x9400, 0x21);
+        update_live_telemetry(pci, 850_000, None, Some(43_000), None, true);
+        let mut powers = [0u8; 1928];
+        let log = (*node).gpus.power_log(gv100).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
+        assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
+        assert_eq!(idx::u32(&powers, 20), 42_000);
 
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
@@ -8358,6 +8377,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         {
             activate_live_fan_slot_locked(facts, gpu_id);
             if let Some(log) = (&mut *node).gpus.clock_log_mut(gpu_id) {
+                log.clear();
+            }
+            if let Some(log) = (&mut *node).gpus.power_log_mut(gpu_id) {
                 log.clear();
             }
             if let Some(log) = (&mut *node).gpus.util_log_mut(gpu_id) {

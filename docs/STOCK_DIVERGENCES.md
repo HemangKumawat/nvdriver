@@ -3015,6 +3015,16 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
+### SD-282: GV100 board-power samples come from the runtime worker
+
+- **Stock:** 580.178.04 returns `0x2080a60b` from a 120-record PMU ring (`_nv058571rm` at `0x94e630`, `_nv052318rm`, `_nv052317rm`). Each record has a PTIMER timestamp, a validity word and power in milliwatts. The Falcon power policy code writes it after an evaluation.
+- **nvdriver:** records the valid board-power measurements of the GV100 runtime tick using its existing PTIMER reading. It leaves an empty ring before a usable reading. The driver adds no reading if board power or PTIMER could not be read.
+- **Why:** we do not send PMGR LOAD (SD-213), so stock's PMU ring is not populated. The available data is the board-power reading used in our telemetry.
+- **Stock's likely reason:** guess: recording each firmware evaluation keeps the times and the power-policy samples together.
+- **Suspect it when:** the sample rate differs from stock or a card with no valid measurement returns an empty history.
+- **Code:** `src/nvidia/src/rmapi/power_log.rs`, stock divergence SD-282.
+- **Status:** open.
+
 ### SD-254: Maxwell, Pascal and GV100 report utilisation readings from the runtime worker
 
 - **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,

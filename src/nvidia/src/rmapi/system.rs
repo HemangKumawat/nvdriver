@@ -10,6 +10,7 @@ use crate::rmapi::client::{
 };
 use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
+use crate::rmapi::power_log::PowerLog;
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
 use crate::rmapi::util_log::UtilLog;
@@ -79,6 +80,8 @@ pub struct GpuTable {
     pbl_entries: [PblEntries; MAX_GPUS],
     /// Per-GPU clock changes since the last activation (`0x20809040`).
     clock_logs: [ClockLog; MAX_GPUS],
+    /// Per-GPU board power readings since the last activation (0x2080a60b).
+    power_logs: [PowerLog; MAX_GPUS],
     /// Per-slot `bInitAttempted` / `initStatus` of the probed-GPU table (620.85.02 `gpu_mgr.c:2845-2864`):
     /// recorded when the first open attaches (initializes) the GPU, cleared when a GPU is added to the slot
     /// (`gpumgrRegisterGpuId`, `gpu_mgr.c:788`), and, as in stock, kept by the last close and by removal
@@ -114,6 +117,7 @@ impl GpuTable {
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
+            power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
             init_status: [None; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
@@ -150,6 +154,7 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.power_logs[slot].clear();
         self.init_status[slot] = None;
         self.util_logs[slot].clear();
         Ok(position)
@@ -179,6 +184,7 @@ impl GpuTable {
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
         self.pbl_entries[slot].clear();
         self.clock_logs[slot].clear();
+        self.power_logs[slot].clear();
         self.util_logs[slot].clear();
         let position = self
             .order
@@ -527,6 +533,13 @@ impl GpuTable {
     pub fn clock_log_mut(&mut self, gpu_id: u32) -> Option<&mut ClockLog> {
         let slot = self.slot_of_gpu(gpu_id)?;
         Some(&mut self.clock_logs[slot])
+    }
+    pub fn power_log(&self, gpu_id: u32) -> Option<&PowerLog> {
+        Some(&self.power_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn power_log_mut(&mut self, gpu_id: u32) -> Option<&mut PowerLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.power_logs[slot])
     }
     pub fn util_log(&self, gpu_id: u32) -> Option<&UtilLog> {
         Some(&self.util_logs[self.slot_of_gpu(gpu_id)?])

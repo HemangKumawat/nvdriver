@@ -16122,6 +16122,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
+            ctrl_ext4::CMD_PMGR_A60B if gpu.is_gv100() && gpu.is_physical() => {
+                match self.gpus.power_log(entry.gpu_id) {
+                    Some(log) => log.reply(params),
+                    None => status::INVALID_STATE,
+                }
+            }
             CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK

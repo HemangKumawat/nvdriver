@@ -19393,6 +19393,60 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
     assert_eq!(gsp.control(CMD, &mut std::vec![0; 55888]), 0x56);
 }
 
+#[test]
+fn gv100_board_power_samples_answer_an_empty_ring_before_the_first_reading() {
+    use crate::le::idx;
+    use crate::rmapi::ctrl_ext4::CMD_PMGR_A60B;
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    // All three stock GV100 captures return unsigned-milliwatt samples via this
+    // 1,928-byte control. An initialized but empty ring leaves the first word.
+    let mut reply = std::vec![0xa5; 1928];
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 0), 0xa5a5_a5a5);
+    assert!(reply[4..].iter().all(|&byte| byte == 0));
+
+    // The 04 stock capture reported 41,760 mW idle and 71,404 mW under load.
+    // The record timestamps are synthetic.
+    let log = sub.node.gpus.power_log_mut(sub.gpu_id).unwrap();
+    log.note(0x7_1000_0000, 41_760);
+    log.note(0x7_2000_0000, 71_404);
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 4), 32);
+    assert_eq!(
+        (idx::u64(&reply, 8), word(&reply, 16), word(&reply, 20)),
+        (0x7_1000_0000, 1, 41_760)
+    );
+    assert_eq!(
+        (idx::u64(&reply, 24), word(&reply, 32), word(&reply, 36)),
+        (0x7_2000_0000, 1, 71_404)
+    );
+    assert!(reply[40..].iter().all(|&byte| byte == 0));
+
+    let log = sub.node.gpus.power_log_mut(sub.gpu_id).unwrap();
+    log.clear();
+    for i in 1..=121 {
+        log.note(0x8_0000_0000 + u64::from(i), 41_760 + i);
+    }
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(
+        (word(&reply, 4), word(&reply, 20), word(&reply, 36)),
+        (16, 41_881, 41_762)
+    );
+    // RM_CONTROL enforces the fixed method size before the ring encoder.
+    let mut short = std::vec![0; 1920];
+    assert_eq!(
+        sub.control(CMD_PMGR_A60B, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+
+    let mut pascal = Gp100Subdevice::new();
+    assert_eq!(
+        pascal.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+}
+
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
 /// and an unchanged buffer without an InfoROM, OK and two zero bytes with one.
 #[test]

@@ -3143,6 +3143,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
+        // Devinit sets up the memory of a P100. While `0x2240c` does not say that it ran, a size
+        // in `0x100ce0` is no reason to use that memory.
+        if profile.id == ChipId::Gp100 {
+            return nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard);
+        }
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
@@ -4482,6 +4487,35 @@ mod pm_verify_tests {
         }
     }
 
+    /// A P100 that reads a memory size, but not as initialized, is refused before the start writes a
+    /// register.
+    #[test]
+    fn a_gp100_with_a_memory_size_but_without_devinit_does_not_start() {
+        use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let start = |posted| {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, posted, 0x1300_0000);
+            let before = gpu.writes();
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile_for_chip(ChipId::Gp100),
+                1,
+                true,
+            );
+            (result, gpu.writes() - before)
+        };
+
+        for posted in [0, u32::MAX, 0xbadf_5040] {
+            assert_eq!(start(posted), (Err(-5), 0), "{posted:#x}");
+        }
+        // Control: an initialized card gets as far as the activation, which this fixture has no RM
+        // node for.
+        let (control, writes) = start(2);
+        assert_eq!(control, Err(-19));
+        assert_ne!(writes, 0);
+    }
+
     /// A fixture GPU at bus 0x7a and `slot` that `gp100_cold_post` started, with its latch.
     fn started_p100(slot: u32) -> (GpuFixture, nv_rs_core::gpu::gp100_cold_post::DeviceLatch) {
         use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
@@ -4569,7 +4603,7 @@ mod pm_verify_tests {
         start: impl FnOnce(&GpuFixture) -> Result<(), i32>,
     ) -> (Result<(), i32>, u32) {
         let _pool = crate::rmapi_node::lock_test_engine_pool();
-        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, device);
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, device);
         let before = gpu.writes();
         let result = start(&gpu);
         (result, gpu.writes() - before)

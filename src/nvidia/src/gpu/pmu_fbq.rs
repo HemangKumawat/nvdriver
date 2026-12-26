@@ -621,11 +621,15 @@ impl Elements {
         1 << (index % ELEMENTS)
     }
 
+    const fn is_in_use(&self, index: u32) -> bool {
+        self.in_use & Self::bit(index) != 0
+    }
+
     /// The advance of `_nv013390rm`: the tail passes free elements until it
     /// meets the head or an element still in use.
     fn advance(&mut self, head: u32) {
         for _ in 0..ELEMENTS {
-            if self.tail == head || self.in_use & Self::bit(self.tail) != 0 {
+            if self.tail == head || self.is_in_use(self.tail) {
                 return;
             }
             self.tail = (self.tail + 1) % ELEMENTS;
@@ -1162,7 +1166,11 @@ impl Transport {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
-            if head == io.read32(MSGQ_TAIL)? {
+            let tail = io.read32(MSGQ_TAIL)?;
+            if head >= ELEMENTS || tail >= ELEMENTS {
+                return Err(INVALID_STATE);
+            }
+            if head == tail {
                 return Ok(());
             }
             if taken_messages >= RECEIVE_LIMIT {
@@ -1170,14 +1178,19 @@ impl Transport {
             }
             taken_messages += 1;
             let position = io.read32(MSGQ_TAIL)?;
-            if position >= ELEMENTS {
+            if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
-            io.read32(MSGQ_HEAD)?;
+            Self::check_msgq_head_nonempty(io, position)?;
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             let expected_number = self.next_number;
+            let before = (
+                expected_number,
+                self.irregular_messages,
+                self.execute_irregular,
+            );
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
@@ -1191,7 +1204,7 @@ impl Transport {
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
             if rejected {
                 self.execute_irregular = true;
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 self.rejected_messages = self.rejected_messages.saturating_add(1);
                 return Ok(());
             }
@@ -1205,7 +1218,8 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
-                io.read32(MSGQ_HEAD)?;
+                Self::check_msgq_head_nonempty(io, position)
+                    .map_err(|status| self.keep_queued(before, status))?;
             }
             // Byte by byte through opaque values: the kernel module cannot
             // call the compiler's copy routine.
@@ -1214,10 +1228,10 @@ impl Transport {
             }
             let declared = usize::from(message.length) + 4;
             if declared > taken {
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 return Err(NOT_SUPPORTED);
             }
-            io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
+            self.store_msgq_tail(io, (position + 1) % ELEMENTS, before)?;
             // Stock divergence SD-36: count a bad-checksum frame only after
             // consuming its slot, using the expected number as the basis.
             if !message.checksum_ok {
@@ -1342,6 +1356,36 @@ impl Transport {
             io.surface_read(source, target)?;
             Ok(ReplyCopy::CallerFull)
         }
+    }
+
+    fn check_msgq_head_nonempty<S: Io>(io: &mut S, position: u32) -> Result<(), NvStatus> {
+        let head = io.read32(MSGQ_HEAD)?;
+        if head >= ELEMENTS || head == position {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// Stock divergence SD-36: the message is still queued after a failed check or store of its
+    /// position. Restore the expected number and the irregularity bookkeeping (`before`), so a
+    /// retry reads it as the same frame and a clean reply can retire.
+    fn keep_queued(&mut self, before: (u16, u32, bool), status: NvStatus) -> NvStatus {
+        (
+            self.next_number,
+            self.irregular_messages,
+            self.execute_irregular,
+        ) = before;
+        status
+    }
+
+    fn store_msgq_tail<S: Io>(
+        &mut self,
+        io: &mut S,
+        tail: u32,
+        before: (u16, u32, bool),
+    ) -> Result<(), NvStatus> {
+        io.write32(MSGQ_TAIL, tail)
+            .map_err(|status| self.keep_queued(before, status))
     }
 
     /// `_nv028653rm` for a reply, in time or late: the command memory, then
@@ -1737,9 +1781,9 @@ impl Transport {
         let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
         let index = io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        if index >= ELEMENTS {
+        let second = io.read32(head_reg)?;
+        let third = io.read32(head_reg)?;
+        if index >= ELEMENTS || second != index || third != index {
             return Err(INVALID_STATE);
         }
         // Only this function moves the head, so `index` stays valid while
@@ -1754,6 +1798,9 @@ impl Transport {
             if waited != NvStatus::OK {
                 return Ok(None);
             }
+        }
+        if self.elements[queue as usize].is_in_use(index) {
+            return Err(INVALID_STATE);
         }
         let (header, _) =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)

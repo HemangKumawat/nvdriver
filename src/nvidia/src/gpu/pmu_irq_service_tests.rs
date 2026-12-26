@@ -570,7 +570,7 @@ fn mixed_irq_message_failure_keeps_first_error_and_allows_retry() {
             assert_eq!(runtime_pass(&mut model, &mut transport), Err(INVALID_STATE));
             assert_eq!(
                 model.joined(),
-                "r:10a008:50 r:10a018:387d r:10a01c:10072 r:10a094:0 r:10a4c8:1 r:10a4cc:10 r:10a4cc:10 halt"
+                "r:10a008:50 r:10a018:387d r:10a01c:10072 r:10a094:0 r:10a4c8:1 r:10a4cc:10 halt"
             );
         }
         model.reads.insert(IRQSTAT, vec![BIT_MESSAGE]);

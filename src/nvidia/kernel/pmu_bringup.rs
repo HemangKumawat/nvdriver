@@ -3201,6 +3201,7 @@ fn run_runtime_engines(
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
                                     let is_1hz_tick = tick_aux.tick_pace.start();
+                                    let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3794,7 +3795,7 @@ fn run_runtime_engines(
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 if ok {
-                                                    pmu_pmgr::reset_hw_idle_counters(regs);
+                                                    work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 ok
@@ -3898,9 +3899,6 @@ fn run_runtime_engines(
                                     } else if deferred_out.is_some() || !active_quiesce {
                                         tick_aux.hbm_deferred.clear_quiesce_abort();
                                     }
-                                    if hw_idle_sample.is_some() {
-                                        pmu_pmgr::reset_hw_idle_counters(regs);
-                                    }
                                     tick_aux.live_mclk_khz = tick_aux.hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged
@@ -3955,6 +3953,9 @@ fn run_runtime_engines(
                                         &mut tick_aux.pending_idle_volt_ndiv,
                                         &mut tick_aux.pending_volt_drop_uv,
                                     );
+                                    if hw_idle_sample.is_some() {
+                                        work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
+                                    }
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
@@ -4712,15 +4713,20 @@ fn run_runtime_engines(
                                     // retry can block this thread for seconds (SD-186).
                                     let unwatched_cap = inputs_unwatched
                                         .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc));
+                                    let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() };
+                                    let gov = &mut tick_aux.power_cap_gov;
                                     let power_cap = if !power_capping {
+                                        if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err {
+                                            gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0);
+                                        }
                                         u16::MAX
                                     } else if let Some(cap) = unwatched_cap {
                                         cap
                                     } else if power_not_asked {
                                         // Not read: the cap stays, unless the last read failed.
-                                        tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed)
+                                        gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us)
                                     } else {
-                                        tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
+                                        gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us)
                                     };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
@@ -5185,6 +5191,7 @@ fn run_runtime_engines(
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
+    busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5280,6 +5287,7 @@ fn runtime_init_tick_aux(
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
+        busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,

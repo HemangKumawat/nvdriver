@@ -713,6 +713,40 @@ const fn is_bad_read(val: u32) -> bool {
     val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
 }
 
+/// Graphics/copy busy time since the last read from counter 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusyWatch(Option<u32>);
+impl Default for BusyWatch {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+impl BusyWatch {
+    const COUNTS_PER_US: u32 = 540; // 540 MHz counter (112.2M counts in 208 ms on two Quadros).
+    /// Microseconds worked (>= 1 if any). Failed reads return a full tick and drop the baseline.
+    pub fn work_us_since_last<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
+        let now = match regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) {
+            Ok(raw) if !is_bad_read(raw) => raw & PMU_IDLE_COUNT_MASK,
+            _ => {
+                self.0 = None;
+                return super::thermal_power::TickPace::NORMAL_TICK_US;
+            }
+        };
+        let Some(prev) = self.0.replace(now) else {
+            return 0;
+        };
+        (now - if now < prev { 0 } else { prev }).div_ceil(Self::COUNTS_PER_US)
+    }
+    /// Collects busy time since the last read, then resets the hardware idle counters.
+    pub fn reset_hw_idle_counters<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
+        let extra = self.work_us_since_last(regs);
+        if reset_hw_idle_counters(regs) {
+            self.0 = Some(0);
+        }
+        extra
+    }
+}
+
 /// Raw + percentage sample of GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HwIdleSample {
@@ -762,14 +796,17 @@ pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample
 }
 
 /// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), 2 (FB) and the video counters for
-/// the next 1 Hz window.
-pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
+/// the next 1 Hz window. Returns whether counter 1's reset succeeded.
+pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> bool {
+    let mut gr_ok = false;
     for i in (0..3).chain(VIDEO_IDLE.map(|(counter, _)| counter)) {
-        let _ = regs.write32(
+        let res = regs.write32(
             PMU_IDLE_COUNT_BASE + i * PMU_IDLE_STRIDE,
             PMU_IDLE_COUNT_RESET,
         );
+        gr_ok |= i == 1 && res.is_ok();
     }
+    gr_ok
 }
 
 /// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
@@ -1016,6 +1053,39 @@ mod tests {
         }
         assert_eq!(started.map.range(fb_alone).count(), 0);
         assert_eq!(peek_video_idle_counters(&mut started), VideoUtil::default());
+    }
+
+    #[test]
+    fn work_since_last_is_found_also_across_a_reset() {
+        let map = BTreeMap::new();
+        let (mut r, mut w) = (MockRegs { map }, BusyWatch::default());
+        let step = |r: &mut MockRegs, w: &mut BusyWatch, c| {
+            *r.map.entry(0x10_a528).or_insert(0) += 9;
+            r.map.insert(0x10_a518, c);
+            w.work_us_since_last(r)
+        };
+        let a = [0x8000_0000, 486_000, 486_000, 0x8000_0000, 486_000, 3];
+        let b = [3, 0xbadf_1100, u32::MAX, 108_000_000, 108_000_540];
+        assert_eq!(a.map(|c| step(&mut r, &mut w, c)), [0, 900, 0, 0, 900, 1]);
+        let r2 = b.map(|c| step(&mut r, &mut w, c));
+        assert_eq!(r2, [0, 200_000, 200_000, 0, 1]);
+        r.map.insert(0x10_a518, 108_027_540);
+        assert_eq!(w.reset_hw_idle_counters(&mut r), 50);
+        assert_eq!(r.map[&0x10_a518], PMU_IDLE_COUNT_RESET);
+        assert_eq!(step(&mut r, &mut w, 5_400), 10);
+        struct Fail<'a>(&'a mut MockRegs);
+        impl RegisterIo for Fail<'_> {
+            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                self.0.read32(o)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                Err(NvStatus(1))
+            }
+        }
+        r.map.insert(0x10_a518, 64_800_000);
+        assert_eq!(w.reset_hw_idle_counters(&mut Fail(&mut r)), 119_990);
+        let r3 = [64_800_000, 64_802_700].map(|c| step(&mut r, &mut w, c));
+        assert_eq!(r3, [0, 5]);
     }
 
     #[test]

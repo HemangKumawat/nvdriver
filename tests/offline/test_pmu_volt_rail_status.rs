@@ -130,6 +130,7 @@ fn set_parts_budget(state: &State, budget: Option<level_guard::Budget>) {
 }
 
 const GPC_REQUEST: u32 = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
+const GR_BUSY: u32 = 0x10_a518;
 
 struct Reg {
     retained_volt: Vec<gpu::PendingPmuVoltRestore>,
@@ -172,6 +173,10 @@ impl RegisterIo for Reg {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
+            if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
+            return Ok(());
+        }
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
@@ -218,6 +223,7 @@ impl Reg {
             (gv100_p0_boost::LDIV_1, 0x8710_0404),
             (gv100_p0_boost::THERM_TEMP_C, 50),
             (0x2_0460, 0),
+            (GR_BUSY, 0),
         ]);
         for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC] {
             self.clocks.insert(base, gv100_p0_boost::NAFLL_LOCKED_MASK);
@@ -3709,6 +3715,7 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     SHORT_WAIT.set(false);
     let mut tick_aux = TickAux {
         tick_pace: Default::default(),
+        busy_watch: Default::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -3733,6 +3740,8 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
 /// One tick, after the wait that the last one asked for. Returns how long it takes.
 fn tick_once(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u64 {
     let start = clock::NS.get() + if SHORT_WAIT.get() { S / 20 } else { S / 5 };
+    let counts = (start - clock::NS.get()) * 54 / 100 * u64::from(ASKED.get().gpu_pct) / 100;
+    *io.registers.clocks.get_mut(&GR_BUSY).unwrap() += counts as u32;
     clock::NS.set(start);
     tick(io, run);
     assert_eq!(*io.state.budget.borrow(), None);
@@ -4120,6 +4129,26 @@ fn a_tick_over_the_power_limit_asks_for_a_short_wait() {
             cap -= if short { 2 } else { 0 };
             assert_eq!((SHORT_WAIT.get(), io.registers.gpc_ndiv()), (short, cap), "{mw}");
         }
+    });
+}
+
+#[test]
+fn a_lowered_power_cap_waits_for_work() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 324_000)]; tick_once(io, &mut run);
+        ask(|a| a.gpu_pct = 0); io.copy_out_power = vec![(0, 40_000)];
+        *io.registers.clocks.get_mut(&GR_BUSY).unwrap() += 540 * 199_999;
+        tick_once(io, &mut run); seconds(io, &mut run, 20);
+        assert_eq!((run.tick_aux.power_cap_gov.ceiling(300_000), io.registers.gpc_ndiv()), (166, 40));
+        io.copy_out_read_fails = Some(0); tick_once(io, &mut run);
+        io.copy_out_read_fails = None; seconds(io, &mut run, 2); assert!(!io.state.power_pacing.borrow().has_failed());
+        ask(|a| a.activity += 1);
+        while run.tick_aux.idle_gov.mode() != pmu_pmgr::IdlePstateMode::Active { *io.registers.clocks.get_mut(&GR_BUSY).unwrap() += 540; tick_once(io, &mut run); }
+        assert_eq!(io.registers.gpc_ndiv(), 166);
+        io.copy_out_power = vec![(0, 285_000)];
+        for b in [0xbadf_1100, 108_000_000] { io.registers.clocks.insert(GR_BUSY, b); tick_once(io, &mut run); assert_eq!(io.registers.gpc_ndiv(), 168); }
+        ask(|a| a.gpu_pct = 100); assert_eq!([0; 3].map(|_| { tick_once(io, &mut run); io.registers.gpc_ndiv() }), [170, 172, 172]);
     });
 }
 
@@ -4588,6 +4617,7 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
         assert_eq!((io.posts.len(), run.tick_aux.wake_fallback_cap), (posts + 2, u16::MAX));
         assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (750_000, ceiling));
         assert!(!io.state.power_pacing.borrow().has_failed());
+        tick_once(io, &mut run);
         tick_once(io, &mut run);
         assert!(io.registers.gpc_ndiv() > ceiling);
     });

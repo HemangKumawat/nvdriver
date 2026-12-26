@@ -316,10 +316,14 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
-            "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() }; "
+            "let gov = &mut tick_aux.power_cap_gov; let power_cap = if !power_capping { "
+            "if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err { "
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0); } u16::MAX } "
+            "else if let Some(cap) = unwatched_cap { cap } "
             "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
-            "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
-            "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us) } "
+            "else { gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us) };",
             source,
         )
         # The governor sets the pace, and a change of it reaches the wait of the worker.
@@ -329,6 +333,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
+        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
+        self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

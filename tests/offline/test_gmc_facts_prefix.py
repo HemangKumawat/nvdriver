@@ -119,6 +119,59 @@ class PrefixFilter(unittest.TestCase):
         self.assertEqual(values["layout.fmc.gsp_tdisp_params"], 32)
         self.assertEqual(values["layout.fmc.boot_gsp_rm_params"], 8)
 
+    def test_source_expr_fields_resolve_through_safe_evaluator(self):
+        write(
+            self.root,
+            "src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c",
+            "queueElementSizeMin = RM_PAGE_SIZE;\n"
+            "queueElementSizeMax = RM_PAGE_SIZE * 16;\n"
+            "queueElementAlign = RM_PAGE_SHIFT;\n",
+        )
+        write(
+            self.root,
+            "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+            "NvU32 maxStaticInfoDataSize = 48 * 1024;\n",
+        )
+        facts = {"RM_PAGE_SIZE": 4096, "RM_PAGE_SHIFT": 12}
+        values, missing = gmc_facts.profile_values(self.root, facts, "layout.queue.element_")
+        for key, expected in (
+            ("layout.queue.element_size_min", 4096),
+            ("layout.queue.element_size_max", 65536),
+            ("layout.queue.element_align", 12),
+        ):
+            self.assertEqual(values[key], expected)
+            self.assertNotIn(key, missing)
+        gmc_vals, gmc_missing = gmc_facts.profile_values(self.root, facts, "layout.gmc.gsp_init_max_response")
+        self.assertEqual(gmc_missing, {})
+        self.assertEqual(gmc_vals, {"layout.gmc.gsp_init_max_response": 48 * 1024})
+
+
+class SafeFactExprEval(unittest.TestCase):
+    def test_evaluates_integer_arithmetic_and_fact_names(self):
+        facts = {"RM_PAGE_SIZE": 4096, "RM_PAGE_SHIFT": 12}
+        self.assertEqual(gmc_facts._eval_fact_expr("RM_PAGE_SIZE", facts), 4096)
+        self.assertEqual(gmc_facts._eval_fact_expr("RM_PAGE_SIZE*16", facts), 65536)
+        self.assertEqual(gmc_facts._eval_fact_expr("48 * 1024", facts), 49152)
+        self.assertEqual(gmc_facts._eval_fact_expr("(1 << RM_PAGE_SHIFT) + 8 - 4", facts), 4100)
+        self.assertEqual(gmc_facts._eval_fact_expr("-RM_PAGE_SHIFT // 3", facts), -4)
+
+    def test_rejects_missing_non_int_and_unsafe_expressions(self):
+        facts = {"RM_PAGE_SIZE": 4096, "FLAG": True, "TEXT": "4096"}
+        for bad in (
+            "UNKNOWN_FACT",
+            "FLAG + 1",
+            "TEXT",
+            "True",
+            "().__class__.__mro__",
+            "__import__('os').system('id')",
+            "1 << 65",
+            "1 << -1",
+            "[1, 2][0]",
+        ):
+            with self.subTest(expr=bad):
+                with self.assertRaises(ValueError):
+                    gmc_facts._eval_fact_expr(bad, facts)
+
 
 if __name__ == "__main__":
     unittest.main()

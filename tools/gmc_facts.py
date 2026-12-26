@@ -21,7 +21,9 @@ Usage:
 Exit status 0 = every invariant holds; 1 = an invariant differs (listed); 2 = no tree.
 """
 import argparse
+import ast
 import json
+import operator
 import os
 from pathlib import Path
 import re
@@ -575,11 +577,49 @@ def profile_values(root: Path, facts: dict, prefix: str = "") -> tuple:
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0
         if n == 1:
-            values[field] = eval(expr, {"__builtins__": {}}, facts)  # names of header facts only
+            values[field] = _eval_fact_expr(expr, facts)
         else:
             missing[field] = (f"{rel}: /{pattern}/ matches {n} times" if n
                               else f"{rel}: /{pattern}/ not found (the expression changed)")
     return values, missing
+
+
+_EXPR_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_EXPR_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+}
+
+
+def _eval_fact_expr(expr: str, facts: dict) -> int:
+    """Safely evaluate an integer arithmetic expression over `facts` without eval()."""
+    def _eval(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in facts or type(facts[node.id]) is not int:
+                raise ValueError(f"missing integer fact {node.id!r} in {expr!r}")
+            return facts[node.id]
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _EXPR_UNARY_OPS:
+            return _EXPR_UNARY_OPS[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _EXPR_BIN_OPS:
+            lhs, rhs = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, (ast.LShift, ast.RShift)) and not (0 <= rhs <= 64):
+                raise ValueError(f"shift count {rhs} out of range 0..64 in {expr!r}")
+            return _EXPR_BIN_OPS[type(node.op)](lhs, rhs)
+        raise ValueError(f"unsupported expression node {type(node).__name__} in {expr!r}")
+
+    return _eval(ast.parse(expr.strip(), mode="eval"))
+
 
 
 def identity(root: Path) -> dict:

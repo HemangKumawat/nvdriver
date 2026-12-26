@@ -4083,7 +4083,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
     //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
     //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
+    //   ENTRY1's PRIMARY_OUTPUT is word 21 (0x15), so the entry stride is 8 words (`nvEvoQueryHeadCRC32_C3`).
+    // The status is always word 0, and a query reads one entry (`nvReadCRC32Evo` passes entry_count 1), also when
+    // a second vblank appended another before the capture stopped.
     let count_f = Crc32BitField {
         word_offset: 0,
         base_bit: 16,
@@ -4109,17 +4111,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         base_bit: 0,
         extent_bit: 31,
     };
-    let raw_count = (raw[0] >> 16) & 0xfff;
-    let entry_index: usize = if raw_count == 0 {
-        0
-    } else {
-        (raw_count - 1).min(31) as usize
-    };
     match decode_crc32_notifier(
         raw,
-        10,
-        32,
-        entry_index,
+        8,
+        1,
+        0,
         count_f,
         overflow_f,
         comp_f,
@@ -4140,6 +4136,34 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         }
         Ok((_, None)) => -11,
         Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod crc32_notifier_tests {
+    use super::nv_rs_nvkms_decode_crc32_notifier;
+
+    fn decode(words: &[u32; 336]) -> (i32, [u32; 3]) {
+        let [mut comp, mut rg, mut out] = [0u32; 3];
+        // SAFETY: `words` has the 336 words the decoder reads, and the outputs are live locals.
+        let rc = unsafe {
+            nv_rs_nvkms_decode_crc32_notifier(words.as_ptr(), &mut comp, &mut rg, &mut out)
+        };
+        (rc, [comp, rg, out])
+    }
+
+    #[test]
+    fn a_second_entry_does_not_move_the_status_word() {
+        let mut words = [0u32; 336];
+        assert_eq!(decode(&words).0, -11);
+        words[11..14].copy_from_slice(&[0x11, 0x22, 0x33]); // entry 0
+        words[19..22].copy_from_slice(&[0x44, 0x55, 0x66]); // entry 1, 8 words on
+        for count in 1..=3 {
+            words[0] = (count << 16) | 1;
+            assert_eq!(decode(&words), (0, [0x11, 0x22, 0x33]), "COUNT {count}");
+        }
+        words[0] |= 1 << 3; // COMPOSITOR_OVERFLOW
+        assert_eq!(decode(&words).0, -11);
     }
 }
 

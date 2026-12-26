@@ -21,7 +21,16 @@ class C9CoreDefaults(unittest.TestCase):
     def test_no_crc_notifier_on_c9(self):
         self.assertRegex(self.src, r"if \(!nvdisp_core_is_c9_plus\(dev\) &&\s*nv_rs_modeset_dma_alloc\("
                                    r"\s*dev->gpu_id, PAGE_SIZE,\s*&dev->heads\[h\]\.crc_notifier_buf\)")
+        # the CRC query refuses these chips before it pushes anything
+        first, last = (self.src.index(f"static {f}(struct nv_rs_kms_device *dev, u32 h")
+                       for f in ("bool kms_crc_stop", "int kms_capture_crc32"))
+        self.assertLess(first, last)
+        query = self.src[last:self.src.index("\n}\n", last)]
+        self.assertRegex(query.split("nvdisp_pb_push1(")[0], r"if \(nvdisp_core_is_c9_plus\(dev\)\)\s*return -EOPNOTSUPP;")
+        self.assertEqual(self.src.count("kms_capture_crc32("), 2)
         for m in re.finditer(r"hbase \+ NVDISP_HEAD_SET_CONTEXT_DMA_CRC", self.src):
+            if first < m.start() < last + len(query):
+                continue
             self.assertIn("if (hs->crc_notifier_ready", self.src[max(0, m.start() - 900):m.start()])
 
     def test_a_modeset_never_arms_crc_capture(self):

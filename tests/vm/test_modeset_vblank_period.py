@@ -312,7 +312,8 @@ class VblankPeriodTests(unittest.TestCase):
         # vblank-sem helpers sit between the virtual clock and the unicast signal
         end = source.index("struct nv_rs_kms_vblank_sem_data_one_head {", start)
         enable = source.index("static int kms_enable_vblank(", end)
-        disable = source.index("static int kms_get_crc32(", enable)
+        # up to the closing brace of kms_disable_vblank, whatever follows it
+        disable = source.index("\n}\n", source.index("static void kms_disable_vblank(", enable)) + 3
         program = MOCK + source[start:end] + source[enable:disable] + WRAPPER
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "period"

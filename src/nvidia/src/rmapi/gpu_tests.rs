@@ -21161,6 +21161,27 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
+/// GV100 registers hold hotspot thresholds; with the 15 C VBIOS offset stock 580.178.04 answers
+/// 90, 89 and 87 C and shutdown 90 C on a Tesla V100 PCIe [O].
+#[test]
+#[rustfmt::skip]
+fn gv100_thermal_thresholds_count_from_the_average_temperature() {
+    use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+    const EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
+    static TABLE: VbiosThermalPolicy = VbiosThermalPolicy { hotspot_offset_fxp: 0xf00, ..EMPTY };
+    const REGS: ThermalEventRegs = ThermalEventRegs { shutdown_20054: 0x0864_6900, offset_204a0: 0x1600, evt_ext_overt_2070c: 0x0e60_6900, evt_thermal0_20714: 0x0e60_6800, evt_thermal1_20718: 0, offset_206f8: 0 };
+    let (v, p) = (GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1), GpuFacts::new(0x1370_00a1, 0x1c81_10de, 0, 0xa1));
+    for (mut gpu, table, t1, event, hot, want) in [
+        (v, Some(&TABLE), 0x0260_6600, 0x0a, 0, (90, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0c, 0, (89, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0d, 0, (87, 7)),
+        (v, Some(&TABLE), 0x0260_6600, 0x16, 0, (90, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0d, 1, (102, 6)), (v, Some(&TABLE), 0x0270_5700, 0x0d, 1, (102, 6)),
+        (v, Some(&TABLE), 0x0240_6600, 0x0d, 0, (87, 5)), (v, Some(&TABLE), 0x0250_5700, 0x0d, 1, (102, 4)), (v, None, 0x0260_6600, 0x0d, 0, (102, 6)),
+        (v, Some(&EMPTY), 0x0260_6600, 0x0d, 0, (102, 6)), (p, Some(&TABLE), 0x0260_6600, 0x0d, 0, (102, 6)),
+    ] {
+        gpu.vbios_thermal_policy = table.map(VbiosTableRef::Static); gpu.thermal_event_regs = Some(ThermalEventRegs { evt_thermal1_20718: t1, ..REGS });
+        let mut p = [0u8; 24]; (p[0], p[8]) = (event, hot); let _ = nvml_ctrl::thermal_event_temp_for_gpu(&gpu, &mut p); assert_eq!((word(&p, 4) >> 8, p[0x14]), want);
+    }
+}
+
 /// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that
 /// stock lists. Stock 580.178.04 answers 0 on a Tesla M10 and `0x01000001` on a Quadro K1200 [O]. The
 /// project, SKU, build and flag byte of each row are those of a VBIOS image, except where noted.
@@ -21785,6 +21806,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             policy_mask: 1,
             therm_channel_mask: 1,
             indices: [0xff; 4],
+            hotspot_offset_fxp: 0xff00,
             entries,
         }
     };

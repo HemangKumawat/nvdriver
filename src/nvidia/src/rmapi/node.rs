@@ -4845,7 +4845,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(lock) => lock,
             Err(status::INVALID_ADDRESS) => {
                 // Not pageable memory: an I/O mapping of the process, which this driver
-                // does not turn into an object.
+                // does not turn into an object (stock divergence SD-323); anything else is
+                // stock's INVALID_ADDRESS.
                 let result = os.lookup_user_io(address, request.pages);
                 return if result == status::OK {
                     status::NOT_SUPPORTED

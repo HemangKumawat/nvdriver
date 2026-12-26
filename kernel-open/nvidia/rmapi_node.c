@@ -3994,6 +3994,7 @@ void nv_rs_rmapi_os_release_retained(u64 token);
 void nv_rs_rmapi_os_abandon_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
+static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
@@ -5838,6 +5839,33 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     alloc->token = tok;
     *token = tok;
     return 0;
+}
+
+/* The VMA test of os_lookup_user_io_memory (620.85.02 os-mlock.c:165-215), which RmCreateOsDescriptor (escape.c:
+ * 165-179) asks when os_lock_user_pages answers NV_ERR_INVALID_ADDRESS: 0 when [address, address + count pages) lies
+ * in one VM_IO or VM_PFNMAP mapping of the caller, NV_ERR_INVALID_ADDRESS (0x1e) otherwise - for example a mapping
+ * that is not writable for a pin that needs to write. Asked before the node mutex is taken, as the pin is: a fault
+ * or mmap of this driver's nodes takes that mutex under the mmap lock. The original then follows the PFNs; here a
+ * range that passes is refused with NOT_SUPPORTED by the core (stock divergence SD-323). */
+static u32 nv_rs_rmapi_os_lookup_user_io(u64 address, u64 count)
+{
+    struct mm_struct *mm = current->mm;
+    struct vm_area_struct *vma;
+    unsigned long start = (unsigned long)address;
+    u32 status = NV_RS_STATUS_INVALID_ADDRESS;
+
+#ifdef lockdep_assert_not_held
+    lockdep_assert_not_held(&nv_rs_rmapi_lock);
+#endif
+    if (!mm || !count)
+        return status;
+    mmap_read_lock(mm);
+    vma = find_vma_intersection(mm, start, start + 1);
+    if (vma && (vma->vm_flags & (VM_IO | VM_PFNMAP)) && vma->vm_start <= start &&
+        ((vma->vm_end - start) >> PAGE_SHIFT) >= count)
+        status = 0;
+    mmap_read_unlock(mm);
+    return status;
 }
 
 void nv_rs_rmapi_os_unlock_user_pages(u64 token)
@@ -12964,6 +12992,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, control_node,
                                     &pp)) {
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
+        /* NV_ESC_RM_ALLOC_MEMORY's RmCreateOsDescriptor looks for an I/O mapping where the pin fails: a range in one
+         * is NOT_SUPPORTED here (SD-323), any other stays NV_ERR_INVALID_ADDRESS, as stock answers it. The core's
+         * own lookup (rmapi_memory.rs) then only sees ranges this one did not find in an I/O mapping. */
+        if (request.command == 0x27 && pp.status == NV_RS_STATUS_INVALID_ADDRESS &&
+            !nv_rs_rmapi_os_lookup_user_io(pp.address, pp.pages))
+            pp.status = NV_RS_STATUS_NOT_SUPPORTED;
         /* Rejections need only ordinary copyout, including to writable I/O mappings.
          * Successful imports must secure the reply before RM can take the token. */
         if (request.command == 0x4a && !pp.status &&

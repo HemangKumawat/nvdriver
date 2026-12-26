@@ -237,6 +237,23 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
 - **Status:** Open. Tested with simulated registers only.
 
+### SD-323: An OS descriptor of user I/O memory is refused with NOT_SUPPORTED
+
+- **Stock:** `RmCreateOsDescriptor` (620.85.02 `escape.c:165-179`) asks `os_lookup_user_io_memory`
+  (`os-mlock.c:165-215`) when `os_lock_user_pages` cannot pin the range. A range in one `VM_IO` or `VM_PFNMAP`
+  mapping whose PFNs are contiguous and have no `struct page` becomes an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` of
+  type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`; any other range is refused with `NV_ERR_INVALID_ADDRESS`.
+- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` asks the same VMA question before the node mutex is taken
+  (`nv_rs_rmapi_os_lookup_user_io`). A range outside such a mapping gets stock's `NV_ERR_INVALID_ADDRESS`. A range in
+  one is refused with `NV_ERR_NOT_SUPPORTED`, without following its PFNs, and no object is made.
+- **Why:** This driver does not build objects over I/O memory of a process.
+- **Stock's likely reason:** Guess: lets a process hand device memory it has mapped (another device's BAR) to the GPU.
+- **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterIoMemory`, or another OS-descriptor import of a
+  device mapping, fails with `cudaErrorNotSupported` where stock succeeds.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_lookup_user_io`, its call in `nv_rs_rmapi_ioctl`),
+  `src/nvidia/src/rmapi/node.rs` (`alloc_os_descriptor`), `src/nvidia/kernel/rmapi_memory.rs` (`lookup_user_io`).
+- **Status:** Open.
+
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.

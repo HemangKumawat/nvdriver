@@ -1425,7 +1425,7 @@ impl StormGuardedServicer {
                 let mut defer_pbdma = false;
                 if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
                     if let Some(pbdma_ids) = read_non_pri_fault(io, PFIFO_INTR_PBDMA_ID)? {
-                        let (mut pbdma_serviced, mut pbdma_unreadable) = (false, false);
+                        let mut pbdma_unreadable = false;
                         let mut rem = pbdma_ids & ((1u32 << GV100_PBDMA_COUNT) - 1);
                         while rem != 0 {
                             let p = rem.trailing_zeros();
@@ -1452,7 +1452,6 @@ impl StormGuardedServicer {
                                 0
                             };
                             if valid_i0 != 0 || valid_i1 != 0 {
-                                pbdma_serviced = true;
                                 outcome.pbdma_id_mask |= 1u32 << p;
                             }
                             let mut w_err =
@@ -1490,7 +1489,7 @@ impl StormGuardedServicer {
                                 return Err(e);
                             }
                         }
-                        if pbdma_unreadable && !pbdma_serviced {
+                        if pbdma_unreadable {
                             unserviced_fifo |= PFIFO_INTR_0_PBDMA_INTR;
                         }
                     } else {
@@ -4494,6 +4493,7 @@ mod tests {
             let mut g = mk_pri(&[(r, v)], Some((flt, bf, 8)));
             let (o, _) = run_pri(&mut g, PMC_BIT_PFIFO).unwrap();
             assert!((o.pbdma_intr0, o.pbdma_intr1, o.fatal_xid) == w && g.0.get(r) == 0);
+            assert_eq!(o.pfifo_serviced & PFIFO_INTR_0_PBDMA_INTR, 0);
             assert!(!g.2.contains(&flt) && g.0.get(PPBDMA_METHOD0_BASE) == 0x1234_5678);
         }
         let mut g = mk_pri(&[(i0, 0x20_0000), (i1, 1)], Some((i1, bf, 1)));

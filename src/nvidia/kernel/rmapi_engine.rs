@@ -1042,6 +1042,7 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: The adapter pins the context and PCI handle across IRQ arm.
     unsafe {
         if ctx.is_null() {
             return -22;
@@ -1049,8 +1050,8 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         let irq = &*ctx.cast::<LiveIrqContext>();
         let pci = irq.pci.load(Ordering::Acquire);
         let active = irq.active_mask.load(Ordering::Acquire);
-        let stuck = irq.stuck_mask.load(Ordering::Acquire);
-        if pci.is_null() || active == 0 || stuck != 0 {
+        // The active mask excludes quarantined sources (stock divergence SD-80).
+        if pci.is_null() || active == 0 {
             return -5;
         }
         let mut irq_io = IrqTopIo(pci);
@@ -2435,16 +2436,16 @@ impl LiveEngine {
         }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
-        if let Some(batch) = follow_up {
+        let masked = StormGuardedServicer::mask_all(self).is_ok();
+        let drained = if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
-            let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+            servicer.thread_service_into_with_sink(self, &mut outcome, batch).is_ok()
         } else {
-            let _ = servicer.thread_service(self);
-        }
+            servicer.thread_service(self).is_ok()
+        };
         self.irq_servicer = servicer;
-        if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
+        if servicer.active_mask != 0 && (servicer.stuck_mask == 0 || masked && drained) {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null() && r#gen != 0 {
                 let Some(irq_ctx) = self.live_irq_ctx() else {
@@ -2501,7 +2502,8 @@ impl LiveEngine {
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
                 }
             }
-        } else {
+        }
+        if servicer.stuck_mask != 0 {
             let pmc0 = self.rd32(u64::from(PMC_INTR_0));
             let outcome = ServiceOutcome {
                 stuck_mask: self.irq_servicer.stuck_mask,
@@ -14783,6 +14785,35 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pfifo_quarantine_preserves_pgraph_rearm_after_quiesce() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+        }
+        with_uflush_pci(|_, pci| {
+            let irq = LiveIrqContext::new();
+            let ctx = core::ptr::from_ref(&irq).cast_mut().cast();
+            irq.pci.store(pci, Ordering::Relaxed);
+            irq.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
+            irq.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Relaxed);
+            // SAFETY: The callbacks use the live fixture lease and the local context.
+            let (rc, enabled) = unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                assert_eq!(live_irq_mask(ctx), 0);
+                let rc = live_irq_unmask(ctx);
+                let enabled = IrqTopIo(pci).read32(PMC_INTR_EN_SET_0);
+                fixture_gsp_regs(false);
+                (rc, enabled)
+            };
+            assert_eq!((rc, enabled), (0, Ok(PMC_BIT_PGRAPH)));
+            assert!(irq.armed.load(Ordering::Acquire));
+            assert_eq!(irq.stuck_mask.load(Ordering::Acquire), PMC_BIT_PFIFO);
+        });
+    }
 
     #[test]
     fn eviction_requires_exclusive_scrub_channel() {

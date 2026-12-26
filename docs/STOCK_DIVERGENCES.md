@@ -3490,6 +3490,7 @@ Existing entries keep their original numbers.
   `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
+  A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
@@ -3498,7 +3499,8 @@ Existing entries keep their original numbers.
   more than 16 PBDMAs exist and units above 15 are not cleared, or a persistently unreadable PFIFO status register
   is quarantined by the storm breaker instead of written back.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`), `src/nvidia/src/gpu/gv100_irq_service.rs`
-  (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`).
+  (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`) and
+  `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept

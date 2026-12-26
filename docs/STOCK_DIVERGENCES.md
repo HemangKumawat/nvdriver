@@ -1998,6 +1998,19 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
 - **Status**: Open.
 
+### SD-311: On Turing, GSP-RM that did not suspend is not saved
+
+- **Stock:** 580.178.04 `kgspUnloadRm_IMPL` (`kernel_gsp.c`) goes on when `UNLOADING_GUEST_DRIVER` fails, and
+  `kgspTeardown_TU102` ignores the result of its wait for the suspended core. Booter Unload gets the address of
+  `GspFwSRMeta` in every case.
+- **nvdriver:** Booter Unload gets it only when the RPC succeeded and the core reported that it is suspended. Otherwise
+  the save fails and the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this on Turing so far.
+- **Why:** a state that GSP-RM did not finish must not be booted again.
+- **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
+- **Suspect it when:** a save on Turing fails with `GSP-RM did not save itself` where stock sleeps and resumes.
+- **Code:** `src/nvidia/kernel/ga10x_gsp/sleep.rs` (`sleep_unload`).
+- **Status:** open.
+
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
 
 - **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs

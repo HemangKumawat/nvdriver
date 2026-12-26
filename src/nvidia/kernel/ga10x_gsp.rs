@@ -4884,6 +4884,18 @@ impl Ga10xGsp {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
     }
 
+    /// `kmemsysProgramSysmemFlushBuffer_HAL`: the registers of [`Self::setup_sysmem_flush`].
+    fn program_sysmem_flush(&mut self, addr: u64) -> Result<(), i32> {
+        if fsp::boots_through_cot(self.fw_family) {
+            return fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO);
+        }
+        if !self.turing() {
+            self.wr(0x10_0c40, (addr >> 40) as u32);
+        }
+        self.wr(0x10_0c10, (addr >> 8) as u32);
+        Ok(())
+    }
+
     /// Allocates and programs a persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c40`/`0x100c10`, matching `kmemsysProgramSysmemFlushBuffer_GA100`; on Turing
     /// `kmemsysProgramSysmemFlushBuffer_GM107` uses `0x100c10` only and requires a 40-bit DMA
@@ -4910,14 +4922,7 @@ impl Ga10xGsp {
             }
         }
         self.sysmem_flush_programmed = true;
-        if turing {
-            self.wr(0x10_0c10, (addr >> 8) as u32);
-        } else if fsp::boots_through_cot(self.fw_family) {
-            fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
-        } else {
-            self.wr(0x10_0c40, (addr >> 40) as u32);
-            self.wr(0x10_0c10, (addr >> 8) as u32);
-        }
+        self.program_sysmem_flush(addr)?;
         self.note(
             b"sysmem flush buffer programmed (dma, hi, lo)\0",
             addr,
@@ -5147,6 +5152,37 @@ impl Ga10xGsp {
                 0,
             );
         }
+    }
+
+    /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
+    /// or `GspFwSRMeta`, then the check that GSP-RM runs.
+    #[inline(never)]
+    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+        let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
+        if m0 != 0 {
+            self.error(
+                b"booter-load: mailbox (mbox0, mbox1)\0",
+                u64::from(m0),
+                u64::from(m1),
+                0,
+                0,
+            );
+            self.dump(b"booter-load failed\0");
+            return Err(EIO);
+        }
+        self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
+        // Running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED; 615 tests the bit of
+        // MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
+        let suspended = if self.gmc {
+            self.gsp_suspended()
+        } else {
+            self.frd(GSP, 0x040) == 0x8000_0000
+        };
+        if !self.riscv_active() && !suspended {
+            self.dump(b"RISC-V not active after booter-load\0");
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -5408,30 +5444,7 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
-            if m0 != 0 {
-                self.error(
-                    b"booter-load: mailbox (mbox0, mbox1)\0",
-                    u64::from(m0),
-                    u64::from(m1),
-                    0,
-                    0,
-                );
-                self.dump(b"booter-load failed\0");
-                return Err(EIO);
-            }
-            self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
-                                     // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED;
-                                     // 615 tests the bit of MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
-            let suspended = if self.gmc {
-                self.gsp_suspended()
-            } else {
-                self.frd(GSP, 0x040) == 0x8000_0000
-            };
-            if !self.riscv_active() && !suspended {
-                self.dump(b"RISC-V not active after booter-load\0");
-                return Err(EIO);
-            }
+            self.booter_load(meta_dma)?;
         }
         self.running = true;
         if self.gmc {
@@ -5603,6 +5616,73 @@ impl Ga10xGsp {
 
     // ---- unload ----
 
+    /// `kgspTeardown_TU102` once GSP-RM has stopped: GSP reset, FWSEC-SB, Booter Unload with `mbox`. Returns whether
+    /// Booter Unload succeeded and WPR2 is down.
+    #[inline(never)]
+    fn wpr2_down(&mut self, mbox: [u32; 2]) -> bool {
+        let mut clean = true;
+        self.running = false; // also when a step below fails: the teardown has nobody to ask for a stop
+        let _ = self.reset(GSP);
+        if self.fwsec_sb.buf.live {
+            let r = self.run(2, GSP, 0, None);
+            self.note(
+                b"fwsec-sb: result, status\0",
+                r.err().unwrap_or(0) as u64,
+                u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
+                0,
+                0,
+            );
+        }
+        let r = self.run(1, SEC2, mbox[0], Some(mbox[1]));
+        let wpr2_lo = self.rd(0x1f_a824);
+        let wpr2_hi = self.rd(0x1f_a828);
+        // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down.
+        match r {
+            Err(e) => {
+                clean = false;
+                self.error(
+                    b"booter-unload: transport failed (errno, WPR2 lo, hi)\0",
+                    e as u64,
+                    u64::from(wpr2_lo),
+                    u64::from(wpr2_hi),
+                    0,
+                );
+            }
+            Ok((m0, m1)) => match fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi) {
+                fw::BooterUnloadOutcome::Clean => {
+                    self.note(
+                        b"booter-unload: result, WPR2 lo, hi\0",
+                        0,
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                        0,
+                    );
+                }
+                fw::BooterUnloadOutcome::MailboxError(code) => {
+                    clean = false;
+                    self.error(
+                        b"booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
+                        u64::from(code),
+                        u64::from(m1),
+                        u64::from(wpr2_lo),
+                        u64::from(wpr2_hi),
+                    );
+                }
+                fw::BooterUnloadOutcome::Wpr2StillUp { lo, hi } => {
+                    clean = false;
+                    self.error(
+                        b"booter-unload: WPR2 still up after unload (lo, hi)\0",
+                        u64::from(lo),
+                        u64::from(hi),
+                        0,
+                        0,
+                    );
+                }
+            },
+        }
+        clean
+    }
+
     /// GSP-RM unload, FWSEC-SB, Booter Unload; then both falcons are reset. Returns whether the falcons are known
     /// to be stopped (only then may the system memory they used be freed).
     #[inline(never)]
@@ -5665,64 +5745,7 @@ impl Ga10xGsp {
             && (self.rd(0x1f_a828) >> 4) != 0
             && (self.tu_falcons() || self.booter_unload.buf.live)
         {
-            let _ = self.reset(GSP);
-            if self.fwsec_sb.buf.live {
-                let r = self.run(2, GSP, 0, None);
-                self.note(
-                    b"fwsec-sb: result, status\0",
-                    r.err().unwrap_or(0) as u64,
-                    u64::from(self.rd(0x1400 + 0x15 * 4) & 0xffff),
-                    0,
-                    0,
-                );
-            }
-            let r = self.run(1, SEC2, 0xff, Some(0xff));
-            let wpr2_lo = self.rd(0x1f_a824);
-            let wpr2_hi = self.rd(0x1f_a828);
-            // kgspExecuteBooterUnloadIfNeeded_TU102: mailbox 0 is 0 and WPR2 is down.
-            match r {
-                Err(e) => {
-                    booter_unload_ok = false;
-                    self.error(
-                        b"booter-unload: transport failed (errno, WPR2 lo, hi)\0",
-                        e as u64,
-                        u64::from(wpr2_lo),
-                        u64::from(wpr2_hi),
-                        0,
-                    );
-                }
-                Ok((m0, m1)) => match fw::classify_booter_unload(m0, wpr2_lo, wpr2_hi) {
-                    fw::BooterUnloadOutcome::Clean => {
-                        self.note(
-                            b"booter-unload: result, WPR2 lo, hi\0",
-                            0,
-                            u64::from(wpr2_lo),
-                            u64::from(wpr2_hi),
-                            0,
-                        );
-                    }
-                    fw::BooterUnloadOutcome::MailboxError(code) => {
-                        booter_unload_ok = false;
-                        self.error(
-                            b"booter-unload: failed (mbox0, mbox1, WPR2 lo, hi)\0",
-                            u64::from(code),
-                            u64::from(m1),
-                            u64::from(wpr2_lo),
-                            u64::from(wpr2_hi),
-                        );
-                    }
-                    fw::BooterUnloadOutcome::Wpr2StillUp { lo, hi } => {
-                        booter_unload_ok = false;
-                        self.error(
-                            b"booter-unload: WPR2 still up after unload (lo, hi)\0",
-                            u64::from(lo),
-                            u64::from(hi),
-                            0,
-                            0,
-                        );
-                    }
-                },
-            }
+            booter_unload_ok = self.wpr2_down([0xff; 2]);
         }
         if fsp::boots_through_cot(self.fw_family) {
             // kgspTeardown_GH100: the FMC ends GSP-RM and halts the core (RISCV_CPUCTL.HALTED); nothing is reset here

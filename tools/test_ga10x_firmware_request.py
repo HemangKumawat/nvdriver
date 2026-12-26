@@ -1032,7 +1032,9 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
-        "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
+        "@SETUP_SYSMEM_FLUSH@": "\n".join(
+            extract_item(source, rf"^[ \t]*fn {name}\(") for name in ("program_sysmem_flush", "setup_sysmem_flush")
+        ),
         "@IS_TURING@": extract_item(core, r"^pub const fn is_turing\("),
         "@USES_TU_FALCONS@": extract_item(core, r"^pub const fn uses_tu_falcons\("),
         "@RELEASE_ENUM@": release, "@PATH_FUNCTION@": path, "@LOAD_METHOD@": method,

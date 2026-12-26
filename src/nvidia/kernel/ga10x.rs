@@ -4729,6 +4729,10 @@ impl Ga10xGpu {
 
     /// [`Self::sleep_allocate_gsp`] before the freeze.
     pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        if self.gsp.is_null() || !unsafe { (*self.gsp).sleep_supported() } {
+            return Err(EOPNOTSUPP);
+        }
         let i = &self.mem.info;
         self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
@@ -4800,13 +4804,21 @@ impl Ga10xGpu {
             Ok(request) => request,
             Err(e) => {
                 ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-                return if e == EBUSY { Err(e) } else { Ok(()) };
+                if e == EBUSY {
+                    return Err(e);
+                }
+                self.sleep_release_gsp();
+                return Ok(());
             }
         };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
-        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request) != Ok(0) {
+        let kept = unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request);
+        if kept != Ok(0) {
+            let code = kept.map_or_else(|e| e as u64, u64::from);
+            ga10x_gsp::error(self.pci, b"sleep self-test: object not made, skipped (status or errno)\0", code, 0, 0, 0);
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
+            self.sleep_release_gsp();
             return Ok(());
         }
         // SAFETY: as above
@@ -4825,7 +4837,12 @@ impl Ga10xGpu {
             0,
             0,
         );
-        if same && freed == Ok(0) { Ok(()) } else { Err(EIO) }
+        if same && freed == Ok(0) {
+            self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
+            Ok(())
+        } else {
+            Err(EIO)
+        }
     }
 
     #[inline(never)]

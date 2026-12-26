@@ -1237,6 +1237,9 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
+        rust_ko = ROOT / _rvg().LIVE_RUST_MODULE
+        if not rust_ko.is_file():
+            ap.error(f"missing Rust driver module {rust_ko}; build it (`make modules`) before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}

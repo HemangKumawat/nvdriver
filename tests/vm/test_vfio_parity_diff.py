@@ -314,6 +314,7 @@ class VfioParityDiffTests(unittest.TestCase):
                      mock.patch.object(vdiff, "resolve_default_workload_cmd", return_value="x"), \
                      mock.patch.object(vdiff, "ROOT", Path(td)):
                     (Path(td) / rvg.USERSPACE_DIR).mkdir(parents=True)
+                    self._stage_rust_ko(Path(td))
                     with self.assertRaises(RuntimeError):
                         vdiff.main(["--bdf", "0000:fe:00.0", *extra, "--out-dir", str(Path(td) / "o")])
                 self.assertIs(seen["stock"], want)
@@ -331,9 +332,37 @@ class VfioParityDiffTests(unittest.TestCase):
                                    arm_dir=Path("/nonexistent/arm"), require_uvm=True)
             self.assertEqual("--require-uvm" in seen["cmd"], want)
 
+    @staticmethod
+    def _stage_rust_ko(repo: Path) -> None:
+        ko = repo / vdiff._rvg().LIVE_RUST_MODULE
+        ko.parent.mkdir(parents=True, exist_ok=True)
+        ko.write_bytes(b"KO")
+
+    @classmethod
+    def _fake_repo_with_rust_ko(cls, td: str) -> Path:
+        repo = Path(td) / "repo"
+        cls._stage_rust_ko(repo)
+        return repo
+
+    def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "empty-repo"
+            repo.mkdir()
+            out = Path(td) / "o"
+            err = io.StringIO()
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("nvidia_rs.ko", err.getvalue())
+            self.assertFalse(out.exists())
+
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             alias = Path(td) / "alias"
             alias.symlink_to(".", target_is_directory=True)  # Like macOS /var -> /private/var.
             out = alias / "o"
@@ -342,7 +371,8 @@ class VfioParityDiffTests(unittest.TestCase):
             def arm(driver, *a, **k):
                 seen.append((driver, k["arm_dir"]))
                 raise RuntimeError("child refused")
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None):
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(seen, [("stock", Path(td).resolve() / "o" / "stock")])
@@ -354,13 +384,15 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             out = Path(td) / "o"
             seen = {}
 
             def arm(driver, *a, **k):
                 seen["report"] = json.loads((out / "parity.json").read_text())
                 raise RuntimeError("stop")
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None):
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual((seen["report"]["state"], seen["report"]["passed"]), ("started", False))
@@ -368,6 +400,9 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_signal_around_out_dir_never_leaves_directory_without_parity_json(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            live = mock.patch.object(vdiff, "ROOT", self._fake_repo_with_rust_ko(td))  # live mode needs nvidia_rs.ko
+            live.start()
+            self.addCleanup(live.stop)
             # Signal before make_out_dir: exits 128+15 without creating the directory.
             out_early = Path(td) / "early"
             flag_early = rvg.SignalFlag()
@@ -409,12 +444,14 @@ class VfioParityDiffTests(unittest.TestCase):
         rvg = vdiff._rvg()
         log = "PASS smoke ok\n" + _smi_block("1530 MHz")
         with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
             out = Path(td) / "o"
 
             def arm(driver, *a, **k):
                 cfg = {**_CFG, "kernel_sha256": "a" * 64 if driver == "stock" else "b" * 64}
                 return ({"passed": True, "state": "passed", "driver": driver, "bdfs": ["0000:fe:00.0"], "config": cfg}, log)
-            with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None), \
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(vdiff, "run_vfio_arm", arm), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)]), 1)
             rep = json.loads((out / "parity.json").read_text())

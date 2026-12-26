@@ -5125,14 +5125,23 @@ fn run_runtime_engines(
                                  -> bool {
                                     runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                 };
+                                let fan_alive = pmu_fan_startup_pmu_alive(io);
                                 let ce_ready = runtime_prepare_ce_and_video(
                                     io,
                                     nvlink_ready,
                                     skip_nvdec,
                                     hbm_verified,
+                                    fan_alive,
                                     runtime_result,
                                 );
                                 if ce_ready {
+                                    let on_active = |registers: &mut LockedGpuRegisters| {
+                                        // SAFETY: only this worker uses `Parts`, which outlives the
+                                        // runtime, and no other borrow is live where this is called.
+                                        let parts = unsafe { &mut *parts_ptr };
+                                        let pio = PmuIo { registers, parts };
+                                        pmu_fan_startup_pmu_alive(&pio)
+                                    };
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
@@ -5142,6 +5151,7 @@ fn run_runtime_engines(
                                         nvlink_ready,
                                         &loaded.golden,
                                         &mut on_gr_reset,
+                                        &on_active,
                                         &mut on_tick,
                                         &mut on_hshub_update,
                                     );
@@ -5409,14 +5419,10 @@ fn runtime_startup_pmu_volt_and_pmgr(
         (false, None)
     };
     // Before the optional power groups: their polls take seconds, and their failure must not cost the fan.
-    if !runtime_pmu_fan_start(io) {
-        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
-        // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
-        st.touched |= st.pending_pmu_volt.is_some();
-    }
+    let fan_ok = runtime_pmu_fan_start(io);
     let mut power = None;
     // SAFETY: the parameter getter takes no arguments and only reads a flag.
-    if runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
+    if fan_ok && runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
     log_card_rail(io, power.is_some());
@@ -5430,6 +5436,11 @@ fn runtime_startup_pmu_volt_and_pmgr(
     if let Some((mask, count, done)) = power {
         runtime_pmu_power_poll_status(io, mask, count, done);
     }
+    if runtime_result.is_ok() && (!fan_ok || !pmu_fan_startup_pmu_alive(io)) {
+        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+        // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
+        st.touched |= st.pending_pmu_volt.is_some();
+    }
     result
 }
 
@@ -5440,11 +5451,12 @@ fn runtime_prepare_ce_and_video(
     nvlink_ready: bool,
     skip_nvdec: bool,
     hbm_verified: bool,
+    fan_alive: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
     // No client can use the GPU before this check. The video and NVLink processors run by then, as after a
     // failed fan start: they load from the memory that the PMU and the graphics engine already use.
-    if runtime_result.is_ok() && !hbm_verified {
+    if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {
         *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
     }
     // A failed start leaves the existing teardown to restore the saved clocks.
@@ -8143,6 +8155,16 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     Ok(())
 }
 
+/// Returns `false` when this board has an active PMU-controlled fan session and
+/// the PMU transport has already failed (for example after a Falcon halt, stock
+/// divergence SD-185). Passive boards, unknown tables, and `v100_fan_control=0`
+/// have no fan session and keep their fallback.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_fan_startup_pmu_alive(io: &PmuIo<'_, '_>) -> bool {
+    field!(io, fan).is_none() || !field!(io, transport).has_failed()
+}
+
 /// Turns the fan control of the PMU on and logs the result. False: the first open has to
 /// fail: any status but 0 and 0x56 (stock's rule, `0x5dc4d8`; for THERM see SD-185), or a timeout.
 #[cfg(not(nv_rs_edu_guest))]
@@ -8172,10 +8194,11 @@ fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
         Err(NoFanSession::RegisterUnreadable) => (2, pmu_fbq::INVALID_STATE.0),
         Err(NoFanSession::Unknown | NoFanSession::Passive) => (2, pmu_fbq::NOT_SUPPORTED.0),
     };
-    let goes_on = status == 0 || status == pmu_fbq::NOT_SUPPORTED.0;
-    if !goes_on {
+    let status_ok = status == 0 || (status == pmu_fbq::NOT_SUPPORTED.0 && step != 3);
+    if !status_ok || (status != 0 && field!(io, fan).is_some()) {
         pmu_handle_if_halted(io, gpu_id);
     }
+    let goes_on = status_ok && pmu_fan_startup_pmu_alive(io);
     // SAFETY: the logger consumes only scalar values.
     unsafe { nv_rs_fan_start_log(gpu_id, step, status, !goes_on) };
     goes_on

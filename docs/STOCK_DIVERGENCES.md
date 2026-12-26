@@ -3072,6 +3072,10 @@ Existing entries keep their original numbers.
   - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
   - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
     commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.
+  - If the driver has recorded a PMU halt at any later step of the start (after a fan reply, during the power groups or
+    initial power read, or right before the worker parks), an open on a board with an active PMU-controlled fan fails
+    before clocks rise or before the opener is let go, and runs teardown. Passive boards, unknown tables, and
+    `v100_fan_control=0` keep their fallback.
 - **Why:** a card under load whose fan stands at one speed can overheat. Devinit sets bit 27 on cards with a fan: read as
   1 on two Quadro GV100 and as 0 on a passive Tesla V100.
 - **Without control for a moment:** from the stop of the ROM's image, in the ACR load, to FAN_LOAD(1), the fan keeps its
@@ -3085,7 +3089,8 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a first open or a resume fails with -5 and the log has `GV100 fan ... so the open fails`.
   `v100_fan_control=0` lets it go on without fan control. Status 0xc0: the PMU had stopped or its queue had failed
   before the named step, which was not sent. The voltage line above it has the cause.
-- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_start`, `pmu_fan_start_commands`), comment `stock
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_fan_startup_pmu_alive`, `runtime_pmu_fan_start`,
+  `pmu_fan_start_commands`) and `src/nvidia/kernel/bar1_bringup.rs` (`run_runtime_hold`), comment `stock
   divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
   of date.
 

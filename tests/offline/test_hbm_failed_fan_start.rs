@@ -257,3 +257,19 @@ fn after_a_verified_restore_only_a_new_failed_clock_change_refuses_work() {
         assert_eq!((UNKNOWN.get(), r.retained), (!restored, (!restored).then_some(HbmCoeff(STOCK))));
     }
 }
+
+#[test]
+fn a_dead_active_fan_refuses_work_even_with_a_verified_hbm_clock() {
+    REQUESTED.set(0);
+    UNKNOWN.set(false);
+    let mut regs = LockedGpuRegisters::with_stock_clock();
+    let (session, _) = runtime_hbm_startup(&mut regs, true, true);
+    let mut ok = Ok(());
+    assert!(hbm_work_allowed_with_fan(&session, &regs, true, &mut ok));
+    assert_eq!(ok, Ok(()));
+    assert!(!hbm_work_allowed_with_fan(&session, &regs, false, &mut ok));
+    assert_eq!(ok, Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
+    let mut prior = Err(bar1_bringup::RuntimeHoldError::Startup(-12));
+    assert!(!hbm_work_allowed_with_fan(&session, &regs, false, &mut prior));
+    assert_eq!(prior, Err(bar1_bringup::RuntimeHoldError::Startup(-12)));
+}

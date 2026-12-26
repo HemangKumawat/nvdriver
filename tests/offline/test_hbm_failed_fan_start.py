@@ -24,10 +24,12 @@ class HbmFailedFanStartTests(unittest.TestCase):
         admission = admission.split(") -> bool {", 1)[1].split("\n    if nvlink_ready", 1)[0]
         chunks.append(
             "#[allow(unused_variables)]\n"
-            "fn hbm_work_allowed(hbm_session: &HbmSession, regs: &LockedGpuRegisters, "
+            "fn hbm_work_allowed_with_fan(hbm_session: &HbmSession, regs: &LockedGpuRegisters, fan_alive: bool, "
             "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {"
-            + "\n    let hbm_verified = hbm_session.is_clock_verified(UNKNOWN.get())"
-            " && regs.retained_gv100_hbm().is_none();" + admission + "\n    true\n}"
+            + "\n    let hbm_verified = hbm_session.is_clock_verified(UNKNOWN.get()) && regs.retained_gv100_hbm().is_none();" + admission + "\n    true\n}\n"
+            "fn hbm_work_allowed(hbm_session: &HbmSession, regs: &LockedGpuRegisters, "
+            "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {\n"
+            "    hbm_work_allowed_with_fan(hbm_session, regs, true, runtime_result)\n}"
         )
         # Reuse the core's model of the memory clock registers.
         core = (ROOT / "src/nvidia/src/gpu/hbm_clock.rs").read_text(encoding="utf-8")

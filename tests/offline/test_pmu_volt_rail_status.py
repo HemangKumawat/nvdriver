@@ -51,6 +51,7 @@ FUNCTIONS = [
     "run_pmu_sequence",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "pmu_fan_startup_pmu_alive",
     "runtime_pmu_fan_start",
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
@@ -207,9 +208,33 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
-    for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
+    for check in ("if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {\n"
+                  "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"
+                  "    // A failed start leaves the existing teardown to restore the saved clocks.\n"
+                  "    if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
+                  "let fan_alive = pmu_fan_startup_pmu_alive(io);\n"
+                  "                                let ce_ready = runtime_prepare_ce_and_video(\n"
+                  "                                    io,\n"
+                  "                                    nvlink_ready,\n"
+                  "                                    skip_nvdec,\n"
+                  "                                    hbm_verified,\n"
+                  "                                    fan_alive,\n"
+                  "                                    runtime_result,\n"
+                  "                                );",
                   "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),"):
         assert source.count(check) == 1, check
+    bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
+    gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
+    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    chunks.append(
+        "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
+        "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
+        + gate + "        startup\n}"
+    )
+    on_active_src = source[source.index("                                    let on_active = |"):]
+    on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
+    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
+    assert "&on_active," in source
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
@@ -224,12 +249,12 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("    if field!(io, fan).is_none() {")
     chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
-    # The fan start in the start-up, up to the point where the image is dropped.
-    start = source.index("    if !runtime_pmu_fan_start(io) {")
-    tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    # The fan start in the start-up, through the shared failure assignment after power polling.
+    start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
+    tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
-        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "power }"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
     )
 
     # The made-up voltage curve of the core's tests, and the clock tables under it.

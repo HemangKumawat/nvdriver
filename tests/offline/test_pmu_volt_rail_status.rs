@@ -754,6 +754,7 @@ struct PmuIo<'a, 'b> {
     set_lands: Option<(u32, u32)>,
     halt_after_get: bool,
     halt_on_fan_status: bool,
+    halt_after_reply_to: Option<[u8; 4]>,
     sync_pwm: bool,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
@@ -878,6 +879,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             set_lands: None,
             halt_after_get: false,
             halt_on_fan_status: false,
+            halt_after_reply_to: None,
             sync_pwm: false,
             fail_on_func: None,
             fw_on_func: None,
@@ -1299,6 +1301,12 @@ impl Io for PmuIo<'_, '_> {
                 self.next_ack_error = Some(error);
             }
             self.enqueue_raw(&frame);
+        }
+        if self
+            .halt_after_reply_to
+            .is_some_and(|cmd| self.posts.last().is_some_and(|post| post.command == cmd))
+        {
+            self.registers.cpuctl.set(0x10);
         }
         match self.claim_loss_on_reply {
             Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
@@ -2337,9 +2345,9 @@ fn start_fan(io: &mut PmuIo<'_, '_>) -> (usize, Option<(u32, u32, bool)>, bool) 
 }
 
 #[test]
-fn only_0_and_0x56_let_the_open_go_on() {
-    let commands = [(THERM[0], 3), (THERM[1], 3), (FAN_ON, 6)];
-    for (mode, status, fails) in [
+fn fan_start_permits_0x56_only_after_therm_is_loaded() {
+    let commands = [(THERM[0], 3), (THERM[1], 3), (COOLERS, 4), (POLICIES, 5), (FAN_ON, 6)];
+    for (mode, status, base_fails) in [
         (Mode::Ack, 0, false),
         (Mode::Fw(1), 0x56, false),
         (Mode::Fw(2), 0x1f, true),
@@ -2348,16 +2356,107 @@ fn only_0_and_0x56_let_the_open_go_on() {
         (Mode::Unclean(0, 1, 1), 0x8000_0056, true),
     ] {
         commands.into_iter().for_each(|(command, step)| with_fan_image(Some(PmuVbios::with_fan()), |io| {
-            let step = if status == 0 { 6 } else { step };
+            let log_step = if status == 0 { 6 } else { step };
+            let fails = base_fails || (status == 0x56 && step == 3);
             io.therm_set_mode = Some((command[2], mode));
-            // Only a failure looks for a halted PMU, so that the close does not wait for it. A SET looks by itself.
-            io.registers.cpuctl.set(if command == FAN_ON { 0x10 } else { 0 });
+            // Only a non-OK FAN_ON reply looks for a halted PMU on a live card; keep cpuctl=0 for clean 0x56.
+            let inject_halt = command == FAN_ON && status != 0x56;
+            io.registers.cpuctl.set(if inject_halt { 0x10 } else { 0 });
             let (_, log, open_fails) = start_fan(io);
-            assert_eq!((log, open_fails), (Some((step, status, fails)), fails), "{command:x?} {mode:?}");
-            assert_eq!(io.state.transport.borrow().is_falcon_halted(), fails && command == FAN_ON, "{command:x?} {mode:?}");
+            assert_eq!((log, open_fails), (Some((log_step, status, fails)), fails), "{command:x?} {mode:?}");
+            assert_eq!(io.state.transport.borrow().is_falcon_halted(), fails && inject_halt, "{command:x?} {mode:?}");
             // Both the session and the image are there for the close.
             assert!(io.state.fan.borrow().is_some() && io.state.pmu_vbios.borrow().is_some());
         }));
+    }
+}
+
+#[test]
+fn a_halt_latched_after_a_fan_start_reply_refuses_open() {
+    for (command, step, posts) in [(THERM[1], 3, 2), (COOLERS, 4, 3), (POLICIES, 5, 4), (FAN_ON, 6, 5)] {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            io.therm_set_mode = Some((command[2], Mode::Fw(1)));
+            io.halt_after_reply_to = Some(command);
+            let result = start_fan(io);
+            assert!(io.state.transport.borrow().is_falcon_halted(), "{command:x?}");
+            assert_eq!(result, (posts, Some((step, 0x56, true)), true), "{command:x?}");
+        });
+    }
+}
+
+#[test]
+fn a_pmu_halt_after_fan_start_fails_active_open_and_keeps_passive_fallback() {
+    let mut passive = PmuVbios::with_fan();
+    (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
+    let power_cmd = [0x18, 0, gv100_pmu_tables::COPY_OUT.class, 1];
+    for (name, image, control, halt, expect_err) in [
+        ("active healthy", PmuVbios::with_fan(), true, false, false),
+        ("active halt during power poll", PmuVbios::with_fan(), true, true, true),
+        ("passive halt during power poll", passive, true, true, false),
+        ("opt-out halt during power poll", PmuVbios::with_fan(), false, true, false),
+    ] {
+        runtime_case(800_000, |io| {
+            io.state.pmu_vbios.replace(Some(image));
+            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+            let mut st = RuntimeP0State {
+                baseline: None,
+                touched: false,
+                boost_dirty: false,
+                pending_pmu_volt: Some(gpu::PendingPmuVoltRestore { cur_uv: 800_000, target_uv: 750_000 }),
+                pmu_volt_loaded: false,
+                start_volt_missed: false,
+                start_volt_tries: 0,
+                start_volt_pacing: pmu_volt::VoltAskPacing::new(),
+                restore: None,
+                clamp_notice: nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
+            };
+            POWER_ACCEPTED.set(Some(Some((1, 1, gv100_pmu_tables::GROUPS.len() as u32))));
+            FAN_CONTROL.set(control);
+            if halt {
+                io.halt_after_reply_to = Some(power_cmd);
+            } else {
+                io.copy_out_power = vec![(0, 45_000)];
+            }
+            let mut result = Ok(());
+            runtime_startup_pmu_volt_and_pmgr(io, 0, true, &mut st, &mut result);
+            FAN_CONTROL.set(true);
+            POWER_ACCEPTED.set(None);
+            assert_eq!(io.state.transport.borrow().is_falcon_halted(), halt, "{name}");
+            assert_eq!(result.is_err(), expect_err, "{name}");
+            assert_eq!(st.touched, expect_err, "{name}");
+        });
+    }
+}
+
+#[test]
+fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() {
+    let passive = || {
+        let mut img = PmuVbios::with_fan();
+        (img.0[0x204], img.0[0x304], img.0[0x37c]) = (0, 0, 0xff);
+        img
+    };
+    for (name, image, state, expect_ok) in [
+        ("active healthy", Some(PmuVbios::with_fan()), 0u8, true),
+        ("active failed", Some(PmuVbios::with_fan()), 1, false),
+        ("active halted", Some(PmuVbios::with_fan()), 2, false),
+        ("passive failed", Some(passive()), 1, true),
+        ("passive halted", Some(passive()), 2, true),
+        ("no image halted", None, 2, true),
+    ] {
+        with_fan_image(image, |io| {
+            let _ = pmu_fan_session_open(io);
+            if state == 1 {
+                io.state.transport.borrow_mut().mark_failed();
+                assert!(!io.state.transport.borrow().is_falcon_halted(), "{name}");
+            } else if state == 2 {
+                io.state.transport.borrow_mut().mark_falcon_halted();
+            }
+            assert_eq!(pmu_fan_startup_pmu_alive(io), expect_ok, "{name}");
+            let got = bar1_pre_park_gate(Ok(()), io, &|pio| pmu_fan_startup_pmu_alive(pio));
+            assert_eq!(got, if expect_ok { Ok(()) } else { Err(-5) }, "{name}");
+            // An already-failed activate_runtime error is preserved without running on_active.
+            assert_eq!(bar1_pre_park_gate(Err(-12), io, &|_| panic!("must not run")), Err(-12), "{name}");
+        });
     }
 }
 
